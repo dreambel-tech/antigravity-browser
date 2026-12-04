@@ -77,6 +77,14 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
+function normalizeConsoleLevel(raw: unknown): string {
+  const normalized = String(raw ?? 'log').trim().toLowerCase();
+  if (normalized === 'warning') {
+    return 'warn';
+  }
+  return normalized || 'log';
+}
+
 function parseTabId(args: Record<string, unknown>): number {
   const raw = args.tabId;
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw <= 0) {
@@ -396,7 +404,7 @@ export function registerCdpListeners(): void {
     if (method === 'Log.entryAdded') {
       const entry = asRecord(params.entry);
       pushBounded(consoleLogs, tabId, {
-        level: String(entry.level ?? 'info'),
+        level: normalizeConsoleLevel(entry.level ?? 'info'),
         text: String(entry.text ?? ''),
         timestamp: typeof entry.timestamp === 'number' ? entry.timestamp : Date.now(),
       });
@@ -413,7 +421,7 @@ export function registerCdpListeners(): void {
         })
         .join(' ');
       pushBounded(consoleLogs, tabId, {
-        level: String(params.type ?? 'log'),
+        level: normalizeConsoleLevel(params.type ?? 'log'),
         text,
         timestamp: typeof params.timestamp === 'number' ? params.timestamp : Date.now(),
       });
@@ -789,14 +797,17 @@ export async function executeBrowserTool(
       }
 
       case 'browser_console_logs': {
-        const level = typeof args.level === 'string' ? args.level : 'all';
+        const rawLevel = typeof args.level === 'string' ? args.level : 'all';
+        const level = rawLevel === 'all' ? 'all' : normalizeConsoleLevel(rawLevel);
         const limit =
           typeof args.limit === 'number' && args.limit > 0
             ? Math.min(args.limit, 500)
             : 100;
         const all = consoleLogs.get(tabId) ?? [];
         const filtered =
-          level === 'all' ? all : all.filter((entry) => entry.level === level);
+          level === 'all'
+            ? all
+            : all.filter((entry) => normalizeConsoleLevel(entry.level) === level);
         return {
           data: { tabId, origin, logs: filtered.slice(-limit) },
           origin,
