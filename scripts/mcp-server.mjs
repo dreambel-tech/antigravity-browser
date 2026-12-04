@@ -490,6 +490,17 @@ if (isMain) {
   const stateDir =
     process.env.ANTIGRAVITY_BROWSER_STATE_DIR || path.dirname(getHubStatePath());
 
+  ensureBridgeHub({
+    hubHost: DEFAULT_HUB_HOST,
+    hubPort,
+    stateDir,
+    autoSpawn: true,
+  }).catch((err) => {
+    process.stderr.write(
+      `Background Bridge Hub warm-up failed: ${err instanceof Error ? err.message : String(err)}\n`
+    );
+  });
+
   const send = (payload) => {
     process.stdout.write(`${JSON.stringify(payload)}\n`);
   };
