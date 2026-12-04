@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Browser community plugin icon">
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="#0F172A" stroke="#38BDF8" stroke-width="4"/>
+  <rect x="28" y="34" width="72" height="60" rx="10" fill="none" stroke="#F8FAFC" stroke-width="5"/>
+  <line x1="28" y1="50" x2="100" y2="50" stroke="#F8FAFC" stroke-width="4"/>
+  <rect x="36" y="39" width="22" height="7" rx="3.5" fill="#38BDF8"/>
+  <circle cx="90" cy="42.5" r="2.5" fill="#818CF8"/>
+  <path d="M56 62l22 10-9 3.5-3.5 9L56 62Z" fill="#38BDF8" stroke="#F8FAFC" stroke-width="2.5" stroke-linejoin="round"/>
+  <circle cx="84" cy="64" r="3" fill="#818CF8"/>
+</svg>

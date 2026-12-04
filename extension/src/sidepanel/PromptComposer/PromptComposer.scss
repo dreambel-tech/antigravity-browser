@@ -1,0 +1,86 @@
+.prompt-composer {
+  position: relative;
+  width: 100%;
+
+  &--readonly {
+    display: flex;
+    justify-content: center;
+  }
+
+  &__readonly-button {
+    appearance: none;
+    width: 100%;
+    height: 44px;
+    padding: 0 var(--s-4);
+    border: 0;
+    border-radius: var(--r-pill);
+    background-color: var(--ink);
+    color: var(--canvas);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+
+    &:active {
+      transform: scale(0.98);
+    }
+  }
+
+  &__pill {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: var(--s-2);
+    min-height: 54px;
+    padding: 8px 8px 8px 18px;
+    border-radius: 27px;
+    background-color: var(--elevated);
+    border: 1px solid var(--hairline);
+    box-shadow: var(--shadow-2);
+  }
+
+  &__input {
+    flex: 1;
+    min-width: 0;
+    max-height: 112px;
+    padding: 6px 0;
+    border: 0;
+    outline: 0;
+    resize: none;
+    background: transparent;
+    color: var(--ink);
+    font-family: inherit;
+    font-size: 14px;
+    line-height: 20px;
+
+    &::placeholder {
+      color: var(--ink-3);
+    }
+  }
+
+  &__send-button {
+    appearance: none;
+    width: 36px;
+    height: 36px;
+    border: 0;
+    border-radius: var(--r-pill);
+    background-color: var(--ink);
+    color: var(--canvas);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: pointer;
+    transition:
+      opacity var(--dur-short) var(--ease-standard),
+      transform var(--dur-micro) var(--ease-standard);
+
+    &:active:not(:disabled) {
+      transform: scale(0.95);
+    }
+
+    &:disabled {
+      opacity: 0.38;
+      cursor: default;
+    }
+  }
+}

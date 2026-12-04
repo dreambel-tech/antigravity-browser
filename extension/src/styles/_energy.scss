@@ -1,0 +1,137 @@
+/*
+ * Énergie v0.2 optical light primitives & shared action buttons.
+ * One active element carries .en-lit at a time; light recedes when idle.
+ */
+
+.en-lit {
+  position: relative;
+  --lit: linear-gradient(
+    90deg,
+    oklch(0.63 0.19 258),
+    oklch(0.74 0.15 175) 26%,
+    oklch(0.86 0.15 95) 50%,
+    oklch(0.74 0.18 45) 72%,
+    oklch(0.70 0.19 355)
+  );
+  --lit-size: 220% 100%;
+}
+
+.en-lit--blue {
+  --lit: linear-gradient(
+    90deg,
+    oklch(0.62 0.19 262 / 0) 0%,
+    oklch(0.62 0.19 262) 22%,
+    oklch(0.76 0.15 238) 50%,
+    oklch(0.62 0.19 262) 78%,
+    oklch(0.62 0.19 262 / 0) 100%
+  );
+  --lit-size: 100% 100%;
+}
+
+.en-lit__glow {
+  position: absolute;
+  inset: -24px;
+  pointer-events: none;
+  -webkit-mask: linear-gradient(to bottom, transparent 40%, #000 72%);
+  mask: linear-gradient(to bottom, transparent 40%, #000 72%);
+
+  i {
+    position: absolute;
+    inset: 26px 10px 20px;
+    border-radius: var(--r-pill);
+    background: var(--lit);
+    background-size: var(--lit-size);
+    filter: blur(10px);
+    opacity: var(--lit-glow-opacity);
+    mix-blend-mode: var(--blend-light);
+    animation: en-lit 9s var(--ease-breath) infinite alternate;
+  }
+}
+
+.en-rim {
+  position: relative;
+
+  &::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1.5px;
+    background: var(--lit);
+    background-size: var(--lit-size);
+    pointer-events: none;
+    animation: en-lit 9s var(--ease-breath) infinite alternate;
+    -webkit-mask:
+      linear-gradient(to bottom, transparent 30%, #000 75%),
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: source-in, xor;
+    mask:
+      linear-gradient(to bottom, transparent 30%, #000 75%),
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    mask-composite: intersect, exclude;
+  }
+}
+
+@keyframes en-lit {
+  from {
+    background-position: 0% 0;
+  }
+  to {
+    background-position: 100% 0;
+  }
+}
+
+.en-capsule {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: var(--r-pill);
+  background: var(--elevated);
+  color: var(--capsule-blue-ink);
+  box-shadow: var(--shadow-1);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.en-stop-iconbtn {
+  appearance: none;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r-pill);
+  border: 0;
+  background: var(--tonal);
+  color: var(--critical);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+  transition:
+    background var(--dur-short) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
+
+  &:hover:not(:disabled) {
+    background: var(--critical-soft);
+  }
+
+  &:active:not(:disabled) {
+    transform: scale(0.95);
+  }
+
+  &:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .en-lit__glow i,
+  .en-rim::before {
+    animation: none;
+  }
+}

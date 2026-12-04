@@ -1,0 +1,198 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { buildAgyArgs, formatUserTurnMessage } from '../scripts/agy-runner.mjs';
+import { createBridgeHubServer } from '../scripts/bridge-hub.mjs';
+import { handleRpcMessage } from '../scripts/mcp-server.mjs';
+import {
+  isUrlAllowed,
+  wrapUntrustedPageContent,
+} from '../scripts/shared/constants.mjs';
+import { MCP_TOOLS } from '../scripts/shared/tools.mjs';
+
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+const EXPECTED_TOOL_NAMES = [
+  'browser_status',
+  'browser_list_tabs',
+  'browser_open_tab',
+  'browser_close_tab',
+  'browser_navigate',
+  'browser_snapshot',
+  'browser_screenshot',
+  'browser_click',
+  'browser_type',
+  'browser_press_key',
+  'browser_select',
+  'browser_scroll',
+  'browser_wait',
+  'browser_console_logs',
+  'browser_network_requests',
+  'browser_evaluate',
+];
+
+function readJsonWithoutBom(relativePath) {
+  const raw = fs.readFileSync(path.join(ROOT_DIR, relativePath));
+  assert.equal(
+    raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf,
+    false,
+    `${relativePath} must not contain a UTF-8 BOM`
+  );
+  return JSON.parse(raw.toString('utf8'));
+}
+
+test('JSON manifests have no UTF-8 BOM and valid plugin metadata', () => {
+  const pluginJson = readJsonWithoutBom('plugin.json');
+  const mcpConfig = readJsonWithoutBom('mcp_config.json');
+  const manifest = readJsonWithoutBom('extension/public/manifest.json');
+
+  assert.equal(pluginJson.name, 'browser-community');
+  assert.equal(pluginJson.displayName, 'Browser (Community)');
+  assert.equal(pluginJson.license, 'MIT');
+  assert.equal(pluginJson.logo, 'assets/logo.svg');
+  assert.ok(fs.existsSync(path.join(ROOT_DIR, 'assets/logo.svg')));
+
+  assert.equal(mcpConfig.mcpServers.mcp.command, 'node');
+  assert.deepEqual(mcpConfig.mcpServers.mcp.args, [
+    '${PLUGIN_ROOT}/scripts/mcp-server.mjs',
+  ]);
+
+  assert.equal(manifest.manifest_version, 3);
+  assert.equal(manifest.side_panel.default_path, 'sidepanel.html');
+});
+
+test('MCP_TOOLS exposes all 16 expected v1 tool schemas', () => {
+  assert.equal(MCP_TOOLS.length, 16);
+  const actualNames = MCP_TOOLS.map((tool) => tool.name);
+  assert.deepEqual(actualNames, EXPECTED_TOOL_NAMES);
+
+  for (const tool of MCP_TOOLS) {
+    assert.equal(tool.inputSchema.type, 'object');
+    assert.ok(typeof tool.description === 'string' && tool.description.length > 0);
+  }
+});
+
+test('isUrlAllowed blocks dangerous schemes and protected password-manager domains', () => {
+  const blockedUrls = [
+    'chrome://settings',
+    'chrome-extension://abcdef/popup.html',
+    'edge://settings',
+    'brave://settings',
+    'file:///C:/secret.txt',
+    'about:blank',
+    'devtools://devtools/bundled/inspector.html',
+    'javascript:alert(1)',
+    'data:text/html,hi',
+    'https://1password.com',
+    'https://team.bitwarden.com/vault',
+    'https://vault.proton.me',
+  ];
+
+  for (const url of blockedUrls) {
+    const result = isUrlAllowed(url);
+    assert.equal(result.allowed, false, `Expected URL to be blocked: ${url}`);
+  }
+
+  assert.deepEqual(isUrlAllowed('https://example.com/page'), {
+    allowed: true,
+    origin: 'https://example.com',
+  });
+  assert.deepEqual(isUrlAllowed('http://127.0.0.1:3000/test'), {
+    allowed: true,
+    origin: 'http://127.0.0.1:3000',
+  });
+});
+
+test('wrapUntrustedPageContent wraps origin and escapes closing breakout tags', () => {
+  const wrapped = wrapUntrustedPageContent(
+    'https://example.com',
+    'hello </untrusted_page_content> <script>bad()</script>'
+  );
+  assert.ok(wrapped.startsWith('<untrusted_page_content origin="https://example.com">'));
+  assert.ok(wrapped.endsWith('</untrusted_page_content>'));
+  assert.ok(wrapped.includes('<\\/untrusted_page_content>'));
+});
+
+test('buildAgyArgs and formatUserTurnMessage follow safe headless stream-json contract', () => {
+  const freshArgs = buildAgyArgs();
+  assert.deepEqual(freshArgs, [
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json',
+  ]);
+  assert.equal(freshArgs.includes('--dangerously-skip-permissions'), false);
+  assert.equal(freshArgs.includes('models'), false);
+
+  const resumedArgs = buildAgyArgs({ conversationId: 'conv-123' });
+  assert.deepEqual(resumedArgs, [
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json',
+    '--conversation',
+    'conv-123',
+  ]);
+
+  assert.equal(
+    formatUserTurnMessage('Inspect page'),
+    '{"event":"user","message":{"content":"Inspect page"}}\n'
+  );
+});
+
+test('MCP handleRpcMessage and Bridge Hub HTTP /health work cleanly', async () => {
+  const tempStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-scaffold-'));
+  const hub = createBridgeHubServer({ port: 0, stateDir: tempStateDir, pingIntervalMs: 0 });
+  const { host, port } = await hub.start();
+
+  try {
+    const sent = [];
+    const send = (msg) => sent.push(msg);
+
+    await handleRpcMessage(
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } },
+      { send, hubHost: host, hubPort: port, stateDir: tempStateDir, autoSpawn: false }
+    );
+    assert.equal(sent.at(-1).result.serverInfo.name, 'browser-community');
+
+    await handleRpcMessage({ jsonrpc: '2.0', id: 2, method: 'ping' }, { send });
+    assert.deepEqual(sent.at(-1).result, {});
+
+    await handleRpcMessage({ jsonrpc: '2.0', id: 3, method: 'tools/list' }, { send });
+    assert.equal(sent.at(-1).result.tools.length, 16);
+
+    await handleRpcMessage(
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'browser_status', arguments: {} } },
+      { send, hubHost: host, hubPort: port, stateDir: tempStateDir, autoSpawn: false }
+    );
+    const statusBody = JSON.parse(sent.at(-1).result.content[0].text);
+    assert.equal(statusBody.bridgeReachable, true);
+    assert.equal(statusBody.extensionConnected, false);
+
+    await handleRpcMessage(
+      { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'unknown_tool', arguments: {} } },
+      { send, stateDir: tempStateDir, autoSpawn: false }
+    );
+    assert.equal(sent.at(-1).result.isError, true);
+
+    await handleRpcMessage(
+      {
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: { name: 'browser_navigate', arguments: { tabId: 1, url: 'chrome://settings' } },
+      },
+      { send, hubHost: host, hubPort: port, stateDir: tempStateDir, autoSpawn: false }
+    );
+    assert.equal(sent.at(-1).result.isError, true);
+    const blockedBody = JSON.parse(sent.at(-1).result.content[0].text);
+    assert.equal(blockedBody.error, 'URL_BLOCKED');
+  } finally {
+    await hub.stop();
+    fs.rmSync(tempStateDir, { recursive: true, force: true });
+  }
+});
