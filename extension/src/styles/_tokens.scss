@@ -119,14 +119,14 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --canvas: #000000;
-    --surface: #0f1013;
-    --elevated: #17181c;
+    --canvas: #0b0c10;
+    --surface: #12141a;
+    --elevated: #171a22;
     --glass: rgba(24, 25, 30, 0.46);
-    --ink: #eceef1;
-    --ink-2: #b3b8c0;
-    --ink-3: #8c929b;
-    --hairline: rgba(255, 255, 255, 0.07);
+    --ink: #eef0f4;
+    --ink-2: #b8bec9;
+    --ink-3: #7f8794;
+    --hairline: rgba(255, 255, 255, 0.08);
     --tonal: rgba(255, 255, 255, 0.08);
     --tonal-hover: rgba(255, 255, 255, 0.14);
     --critical: oklch(0.74 0.15 22);

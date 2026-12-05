@@ -8,6 +8,7 @@ import {
 } from './tab-group';
 
 const MAX_LOG_ENTRIES = 200;
+const IDLE_DETACH_MS = 12_000;
 
 export class BrowserControlError extends Error {
   readonly code: string;
@@ -49,6 +50,26 @@ const tabRefs = new Map<number, Map<string, number>>();
 const consoleLogs = new Map<number, ConsoleLogEntry[]>();
 const networkLogs = new Map<number, NetworkRequestEntry[]>();
 const activeAborts = new Set<AbortController>();
+const idleDetachTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+function clearIdleDetachTimer(tabId: number): void {
+  const existing = idleDetachTimers.get(tabId);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+    idleDetachTimers.delete(tabId);
+  }
+}
+
+function scheduleIdleDetach(tabId: number): void {
+  clearIdleDetachTimer(tabId);
+  const timer = setTimeout(() => {
+    idleDetachTimers.delete(tabId);
+    if (attachedTabs.has(tabId) && activeAborts.size === 0) {
+      void detachDebugger(tabId);
+    }
+  }, IDLE_DETACH_MS);
+  idleDetachTimers.set(tabId, timer);
+}
 
 let listenersRegistered = false;
 
@@ -65,6 +86,7 @@ function pushBounded<T>(map: Map<number, T[]>, tabId: number, item: T): void {
 }
 
 function clearTabState(tabId: number): void {
+  clearIdleDetachTimer(tabId);
   attachedTabs.delete(tabId);
   tabRefs.delete(tabId);
   consoleLogs.delete(tabId);
@@ -135,12 +157,30 @@ function attachDebugger(tabId: number): Promise<void> {
 }
 
 function detachDebugger(tabId: number): Promise<void> {
+  clearIdleDetachTimer(tabId);
+  void hideOverlay(tabId);
   return new Promise((resolve) => {
     chrome.debugger.detach({ tabId }, () => {
       attachedTabs.delete(tabId);
       resolve();
     });
   });
+}
+
+export async function detachAllDebuggers(): Promise<void> {
+  for (const tabId of [...idleDetachTimers.keys()]) {
+    clearIdleDetachTimer(tabId);
+  }
+  const tabsToRelease = new Set(attachedTabs);
+  await Promise.all([...tabsToRelease].map((tabId) => detachDebugger(tabId)));
+}
+
+export async function releaseTabControl(tabId: number): Promise<void> {
+  clearIdleDetachTimer(tabId);
+  await hideOverlay(tabId);
+  if (attachedTabs.has(tabId)) {
+    await detachDebugger(tabId);
+  }
 }
 
 async function assertTabIsolated(tabId: number): Promise<chrome.tabs.Tab> {
@@ -204,6 +244,24 @@ async function showOverlay(tabId: number, label: string): Promise<void> {
 async function hideOverlay(tabId: number): Promise<void> {
   try {
     await chrome.tabs.sendMessage(tabId, { type: 'OVERLAY_HIDE' });
+  } catch {
+    // Ignore when tab has no active content listener.
+  }
+}
+
+async function sendOverlayAction(
+  tabId: number,
+  action: 'click' | 'focus',
+  x: number,
+  y: number
+): Promise<void> {
+  try {
+    await chrome.tabs.sendMessage(tabId, {
+      type: 'OVERLAY_ACTION',
+      action,
+      x,
+      y,
+    });
   } catch {
     // Ignore when tab has no active content listener.
   }
@@ -542,6 +600,7 @@ export async function executeBrowserTool(
 
     const tabId = parseTabId(args);
     targetTabForOverlay = tabId;
+    clearIdleDetachTimer(tabId);
 
     if (tool === 'browser_close_tab') {
       const tab = await assertTabIsolated(tabId);
@@ -600,25 +659,31 @@ export async function executeBrowserTool(
 
       case 'browser_screenshot': {
         const fullPage = Boolean(args.fullPage);
-        const shot = await sendCdp<{ data: string }>(tabId, 'Page.captureScreenshot', {
-          format: 'png',
-          captureBeyondViewport: fullPage,
-        });
-        return {
-          data: {
-            tabId,
+        await hideOverlay(tabId);
+        try {
+          const shot = await sendCdp<{ data: string }>(tabId, 'Page.captureScreenshot', {
+            format: 'png',
+            captureBeyondViewport: fullPage,
+          });
+          return {
+            data: {
+              tabId,
+              origin,
+              fullPage,
+              base64Png: shot.data,
+            },
             origin,
-            fullPage,
-            base64Png: shot.data,
-          },
-          origin,
-        };
+          };
+        } finally {
+          await showOverlay(tabId, label);
+        }
       }
 
       case 'browser_click': {
         const backendNodeId = resolveRefBackendNodeId(tabId, args.ref);
         const { x, y } = await getElementCenter(tabId, backendNodeId);
         throwIfAborted(controller.signal);
+        await sendOverlayAction(tabId, 'click', x, y);
         await sendCdp(tabId, 'Input.dispatchMouseEvent', {
           type: 'mouseMoved',
           x,
@@ -644,6 +709,12 @@ export async function executeBrowserTool(
       case 'browser_type': {
         const backendNodeId = resolveRefBackendNodeId(tabId, args.ref);
         const text = String(args.text ?? '');
+        try {
+          const { x, y } = await getElementCenter(tabId, backendNodeId);
+          await sendOverlayAction(tabId, 'focus', x, y);
+        } catch {
+          // Best-effort visual focus ripple.
+        }
         await sendCdp(tabId, 'DOM.focus', { backendNodeId });
         throwIfAborted(controller.signal);
 
@@ -702,6 +773,12 @@ export async function executeBrowserTool(
       case 'browser_select': {
         const backendNodeId = resolveRefBackendNodeId(tabId, args.ref);
         const value = String(args.value ?? '');
+        try {
+          const { x, y } = await getElementCenter(tabId, backendNodeId);
+          await sendOverlayAction(tabId, 'focus', x, y);
+        } catch {
+          // Best-effort visual focus ripple.
+        }
         const resolved = await sendCdp<{ object?: { objectId?: string } }>(
           tabId,
           'DOM.resolveNode',
@@ -861,7 +938,12 @@ export async function executeBrowserTool(
     cleanup();
     onActivity?.(null);
     if (targetTabForOverlay !== null) {
-      await hideOverlay(targetTabForOverlay);
+      if (attachedTabs.has(targetTabForOverlay)) {
+        await showOverlay(targetTabForOverlay, t('overlay.statusLabel'));
+        scheduleIdleDetach(targetTabForOverlay);
+      } else {
+        await hideOverlay(targetTabForOverlay);
+      }
     }
   }
 }

@@ -1069,3 +1069,153 @@ test('Side Panel list_models caches list and model switches restart runner prese
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('Bridge Hub humanizes call_mcp_tool steps, hides internal schema reads, and sends turn_finished to extension', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-steps-human-'));
+
+  class NestedToolMockRunner extends EventEmitter {
+    constructor() {
+      super();
+      this.conversationId = null;
+      this.running = true;
+      this.busy = false;
+    }
+
+    async sendTurn() {
+      this.busy = true;
+      this.conversationId = 'conv-human-steps';
+      queueMicrotask(() => {
+        this.emit('init', { conversationId: this.conversationId });
+        this.emit('step_update', {
+          stepIndex: 1,
+          state: 'DONE',
+          toolName: 'read_file',
+          toolInfo: {
+            name: 'read_file',
+            parameters: {
+              Path: 'C:\\Users\\example\\.gemini\\antigravity-cli\\mcp\\browser-community_mcp\\browser_screenshot.json',
+            },
+          },
+        });
+        this.emit('step_update', {
+          stepIndex: 2,
+          state: 'ACTIVE',
+          toolName: 'call_mcp_tool',
+          toolInfo: {
+            name: 'call_mcp_tool',
+            parameters: {
+              ServerName: 'browser-community_mcp',
+              ToolName: 'browser_screenshot',
+              Arguments: { tabId: 42 },
+            },
+          },
+        });
+        this.emit('step_update', {
+          stepIndex: 2,
+          state: 'DONE',
+          toolName: 'call_mcp_tool',
+          toolInfo: {
+            name: 'call_mcp_tool',
+            parameters: {
+              ServerName: 'browser-community_mcp',
+              ToolName: 'browser_screenshot',
+              Arguments: { tabId: 42 },
+            },
+          },
+        });
+        this.busy = false;
+        this.emit('result', {
+          conversationId: this.conversationId,
+          status: 'SUCCESS',
+          response: 'Captured cleanly.',
+          durationSeconds: 2.5,
+        });
+      });
+    }
+
+    async abortTurn() {
+      this.busy = false;
+    }
+
+    async stop() {
+      this.running = false;
+      this.busy = false;
+    }
+  }
+
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    pingIntervalMs: 0,
+    runnerFactory: () => new NestedToolMockRunner(),
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairCode = hub.getPairingCode();
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: pairCode }),
+    });
+    const pairData = await pairRes.json();
+
+    const extWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/extension',
+      origin: VALID_EXT_ORIGIN,
+    });
+    extWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(extWs, (m) => m.type === 'auth_ok');
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+
+    const spToolEvents = [];
+    spWs.sendJson({ type: 'chat_send', content: 'Take screenshot' });
+
+    const deadline = Date.now() + 3000;
+    let resultMsg = null;
+    while (Date.now() < deadline && !resultMsg) {
+      const msg = await nextJsonFrame(spWs, () => true, 2000);
+      if (msg.type === 'chat_tool') {
+        spToolEvents.push(msg);
+      } else if (msg.type === 'chat_result') {
+        resultMsg = msg;
+      }
+    }
+
+    assert.ok(resultMsg);
+    assert.equal(spToolEvents.some((e) => e.toolName === 'read_file'), false);
+    assert.equal(spToolEvents.length, 2);
+    assert.equal(spToolEvents[0].toolName, 'browser_screenshot');
+    assert.equal(spToolEvents[0].toolLabel, 'Capturing screenshot');
+    assert.equal(resultMsg.tools.length, 1);
+    assert.equal(resultMsg.tools[0].label, 'Capturing screenshot');
+    assert.equal(resultMsg.durationSeconds, 2.5);
+
+    const extTurnFinished = await nextJsonFrame(
+      extWs,
+      (m) => m.type === 'turn_finished'
+    );
+    assert.equal(extTurnFinished.type, 'turn_finished');
+
+    spWs.close();
+    extWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});

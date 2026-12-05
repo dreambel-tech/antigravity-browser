@@ -1,6 +1,8 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { Icon } from '../../components/Icon';
 import { t } from '../../i18n';
-import type { ChatMessage } from '../../shared/messages';
+import type { ChatMessage, ChatToolStep } from '../../shared/messages';
+import { MarkdownText } from '../MarkdownText';
 import './MessageStream.scss';
 
 export interface MessageStreamProps {
@@ -11,32 +13,42 @@ export interface MessageStreamProps {
   onReconnect: () => void;
 }
 
-type ToolHue = 'read' | 'search' | 'act';
+function getStepDisplayText(step: ChatToolStep): string {
+  if (step.label && step.label.trim()) {
+    return step.label.trim();
+  }
+  const readable = step.name.replace(/_/g, ' ').trim();
+  if (!readable) return 'Working';
+  return `${readable[0].toUpperCase()}${readable.slice(1)}`;
+}
 
-function classifyToolHue(toolName: string): ToolHue {
-  const lower = toolName.toLowerCase();
-  if (
-    lower.includes('list') ||
-    lower.includes('console') ||
-    lower.includes('network') ||
-    lower.includes('wait') ||
-    lower.includes('search')
-  ) {
-    return 'search';
+function getActiveStepLabel(tools?: ChatToolStep[]): string {
+  if (!tools || tools.length === 0) {
+    return t('sidePanel.thinkingLabel');
   }
-  if (
-    lower.includes('click') ||
-    lower.includes('type') ||
-    lower.includes('press') ||
-    lower.includes('select') ||
-    lower.includes('scroll') ||
-    lower.includes('navigate') ||
-    lower.includes('open_tab') ||
-    lower.includes('close_tab')
-  ) {
-    return 'act';
+  const running = [...tools].reverse().find((step) => step.status === 'running');
+  if (running) {
+    return getStepDisplayText(running);
   }
-  return 'read';
+  return t('sidePanel.thinkingLabel');
+}
+
+function formatWorkedSummary(
+  stepCount: number,
+  durationSeconds?: number
+): string {
+  const secs =
+    typeof durationSeconds === 'number' && Number.isFinite(durationSeconds)
+      ? Math.max(1, Math.round(durationSeconds))
+      : null;
+
+  if (stepCount > 0 && secs !== null) {
+    return t('sidePanel.workedSteps', { count: stepCount, seconds: secs });
+  }
+  if (secs !== null) {
+    return t('sidePanel.workedFor', { seconds: secs });
+  }
+  return t('sidePanel.stepsCompleted', { count: stepCount });
 }
 
 export function MessageStream({
@@ -47,10 +59,33 @@ export function MessageStream({
   onReconnect,
 }: MessageStreamProps) {
   const endRef = useRef<HTMLDivElement | null>(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages, isStreaming]);
+
+  useEffect(() => {
+    if (!isStreaming) {
+      setElapsedSeconds(0);
+      return;
+    }
+    setElapsedSeconds(0);
+    const timer = setInterval(() => {
+      setElapsedSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [isStreaming]);
+
+  const toggleSteps = (messageId: string) => {
+    setExpandedSteps((prev) => ({
+      ...prev,
+      [messageId]: !prev[messageId],
+    }));
+  };
 
   return (
     <section
@@ -113,11 +148,12 @@ export function MessageStream({
         <div className="message-stream__list">
           {messages.map((message, index) => {
             const isLast = index === messages.length - 1;
-            const isPendingPlaceholder =
-              isStreaming &&
-              isLast &&
-              message.role === 'assistant' &&
-              message.content.length === 0;
+            const isActiveStream =
+              isStreaming && isLast && message.role === 'assistant';
+            const steps = message.tools ?? [];
+            const hasStepsOrDuration =
+              steps.length > 0 || typeof message.durationSeconds === 'number';
+            const isExpanded = Boolean(expandedSteps[message.id]);
 
             return (
               <article
@@ -128,37 +164,116 @@ export function MessageStream({
                   <p className="message-stream__user-bubble">{message.content}</p>
                 ) : (
                   <div className="message-stream__assistant-block">
-                    {message.tools && message.tools.length > 0 ? (
-                      <div className="message-stream__tools">
-                        {message.tools.map((tool, toolIdx) => {
-                          const hue = classifyToolHue(tool.name);
-                          return (
-                            <span
-                              key={`${message.id}-tool-${toolIdx}`}
-                              className={`message-stream__tool-badge message-stream__tool-badge--${hue}`}
-                            >
-                              <span
-                                className="message-stream__tool-dot"
-                                aria-hidden="true"
-                              />
-                              <span className="message-stream__tool-name">
-                                {tool.name}
-                              </span>
-                            </span>
-                          );
-                        })}
+                    {isActiveStream ? (
+                      <div className="message-stream__activity" role="status">
+                        <div className="message-stream__activity-live">
+                          <span
+                            className="message-stream__live-dot"
+                            aria-hidden="true"
+                          />
+                          <span className="message-stream__pending">
+                            {t('sidePanel.workingElapsed', {
+                              label: getActiveStepLabel(steps),
+                              seconds: elapsedSeconds,
+                            })}
+                          </span>
+                        </div>
+
+                        {steps.length > 0 ? (
+                          <ul className="message-stream__steps">
+                            {steps.map((step, stepIdx) => (
+                              <li
+                                key={`${message.id}-step-${stepIdx}`}
+                                className={`message-stream__step message-stream__step--${step.status}`}
+                              >
+                                <span
+                                  className="message-stream__step-icon"
+                                  aria-hidden="true"
+                                >
+                                  <Icon
+                                    name={
+                                      step.status === 'done'
+                                        ? 'check'
+                                        : step.status === 'error'
+                                          ? 'error'
+                                          : 'progress_activity'
+                                    }
+                                    size={15}
+                                  />
+                                </span>
+                                <span className="message-stream__step-label">
+                                  {getStepDisplayText(step)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : null}
+                      </div>
+                    ) : hasStepsOrDuration ? (
+                      <div className="message-stream__activity">
+                        <button
+                          type="button"
+                          className="message-stream__activity-toggle"
+                          aria-expanded={isExpanded}
+                          aria-label={t('sidePanel.toggleStepsAria')}
+                          onClick={() => toggleSteps(message.id)}
+                        >
+                          <span>
+                            {formatWorkedSummary(
+                              steps.length,
+                              message.durationSeconds
+                            )}
+                          </span>
+                          {steps.length > 0 ? (
+                            <Icon
+                              name="chevron_right"
+                              size={17}
+                              className={`message-stream__chevron${
+                                isExpanded
+                                  ? ' message-stream__chevron--open'
+                                  : ''
+                              }`}
+                            />
+                          ) : null}
+                        </button>
+
+                        {isExpanded && steps.length > 0 ? (
+                          <ul className="message-stream__steps">
+                            {steps.map((step, stepIdx) => (
+                              <li
+                                key={`${message.id}-step-${stepIdx}`}
+                                className={`message-stream__step message-stream__step--${step.status}`}
+                              >
+                                <span
+                                  className="message-stream__step-icon"
+                                  aria-hidden="true"
+                                >
+                                  <Icon
+                                    name={
+                                      step.status === 'done'
+                                        ? 'check'
+                                        : step.status === 'error'
+                                          ? 'error'
+                                          : 'progress_activity'
+                                    }
+                                    size={15}
+                                  />
+                                </span>
+                                <span className="message-stream__step-label">
+                                  {getStepDisplayText(step)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : null}
                       </div>
                     ) : null}
 
-                    {isPendingPlaceholder ? (
-                      <p className="message-stream__pending">
-                        {t('sidePanel.streamingPending')}
-                      </p>
-                    ) : (
+                    {message.content ? (
                       <div className="message-stream__assistant-text">
-                        {message.content}
+                        <MarkdownText content={message.content} />
                       </div>
-                    )}
+                    ) : null}
                   </div>
                 )}
               </article>

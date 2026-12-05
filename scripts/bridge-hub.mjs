@@ -289,11 +289,159 @@ export function createBridgeHubServer({
     return `[Shared Antigravity tabs: ${items.join(', ')}]\n\n${content}`;
   }
 
-  function upsertTurnTool(tools, toolName, toolInfo, state) {
-    const infoStr =
-      typeof toolInfo === 'string' && toolInfo.trim()
-        ? toolInfo.trim().slice(0, 120)
+  function formatBrowserToolLabel(name, argsObj) {
+    const args = argsObj && typeof argsObj === 'object' ? argsObj : {};
+    const tryHost = (rawUrl) => {
+      if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+      try {
+        return new URL(rawUrl.trim()).hostname;
+      } catch {
+        return '';
+      }
+    };
+
+    switch (name) {
+      case 'browser_status':
+        return 'Checking bridge connection';
+      case 'browser_list_tabs':
+        return 'Listing shared tabs';
+      case 'browser_open_tab': {
+        const host = tryHost(args.url);
+        return host ? `Opening ${host}` : 'Opening tab';
+      }
+      case 'browser_close_tab':
+        return 'Closing tab';
+      case 'browser_navigate': {
+        const host = tryHost(args.url);
+        return host ? `Navigating to ${host}` : 'Navigating';
+      }
+      case 'browser_snapshot':
+        return 'Reading page structure';
+      case 'browser_screenshot':
+        return 'Capturing screenshot';
+      case 'browser_click':
+        return 'Clicking element';
+      case 'browser_type':
+        return 'Typing in field';
+      case 'browser_press_key':
+        return typeof args.key === 'string' && args.key.trim()
+          ? `Pressing ${args.key.trim().slice(0, 24)}`
+          : 'Pressing key';
+      case 'browser_select':
+        return 'Selecting option';
+      case 'browser_scroll':
+        return 'Scrolling page';
+      case 'browser_wait':
+        return 'Waiting for page';
+      case 'browser_console_logs':
+        return 'Reading console logs';
+      case 'browser_network_requests':
+        return 'Inspecting network requests';
+      case 'browser_evaluate':
+        return 'Inspecting page script';
+      default:
+        return null;
+    }
+  }
+
+  function formatToolStep(toolName, rawToolInfo) {
+    const infoObj =
+      rawToolInfo && typeof rawToolInfo === 'object' && !Array.isArray(rawToolInfo)
+        ? rawToolInfo
+        : null;
+    const params =
+      infoObj?.parameters && typeof infoObj.parameters === 'object'
+        ? infoObj.parameters
+        : infoObj ?? {};
+    const rawStringInfo =
+      typeof rawToolInfo === 'string' && rawToolInfo.trim()
+        ? rawToolInfo.trim().slice(0, 120)
         : undefined;
+
+    if (toolName === 'read_file' || toolName === 'view_file') {
+      const targetPath = typeof params.Path === 'string'
+        ? params.Path
+        : typeof params.path === 'string'
+          ? params.path
+          : '';
+      if (/[\\/]\.gemini[\\/]antigravity-cli[\\/]mcp[\\/].+\.json$/i.test(targetPath)) {
+        return { ignore: true };
+      }
+      const base = targetPath ? path.basename(targetPath) : '';
+      return {
+        ignore: false,
+        name: toolName,
+        label: base ? `Reading ${base}` : 'Reading file',
+        info: base || rawStringInfo,
+      };
+    }
+
+    if (toolName === 'call_mcp_tool') {
+      const mcpTool =
+        typeof params.ToolName === 'string' && params.ToolName.trim()
+          ? params.ToolName.trim()
+          : '';
+      const mcpArgs =
+        params.Arguments && typeof params.Arguments === 'object'
+          ? params.Arguments
+          : {};
+      const browserLabel = mcpTool ? formatBrowserToolLabel(mcpTool, mcpArgs) : null;
+      return {
+        ignore: false,
+        name: mcpTool || toolName,
+        label: browserLabel ?? (mcpTool ? `Running ${mcpTool}` : 'Running tool'),
+        info: rawStringInfo,
+      };
+    }
+
+    if (toolName === 'run_command') {
+      const summary =
+        typeof params.toolSummary === 'string' && params.toolSummary.trim()
+          ? params.toolSummary.trim().slice(0, 80)
+          : '';
+      return {
+        ignore: false,
+        name: toolName,
+        label: summary || 'Running command',
+        info: summary || rawStringInfo,
+      };
+    }
+
+    if (toolName === 'search_web') {
+      return {
+        ignore: false,
+        name: toolName,
+        label: 'Searching web',
+        info: rawStringInfo,
+      };
+    }
+
+    const directBrowserLabel = formatBrowserToolLabel(toolName, params);
+    if (directBrowserLabel) {
+      return {
+        ignore: false,
+        name: toolName,
+        label: directBrowserLabel,
+        info: rawStringInfo,
+      };
+    }
+
+    const sentence = String(toolName || 'tool')
+      .replace(/_/g, ' ')
+      .trim();
+    const humanized = sentence
+      ? `${sentence[0].toUpperCase()}${sentence.slice(1)}`
+      : 'Running tool';
+    return {
+      ignore: false,
+      name: toolName,
+      label: humanized,
+      info: rawStringInfo,
+    };
+  }
+
+  function upsertTurnTool(tools, formatted, state) {
+    const infoStr = formatted.info;
     const status =
       state === 'ERROR'
         ? 'error'
@@ -301,10 +449,13 @@ export function createBridgeHubServer({
           ? 'done'
           : 'running';
 
-    const existingIndex = tools.findLastIndex((t) => t.name === toolName && t.status === 'running');
+    const existingIndex = tools.findLastIndex(
+      (t) => t.name === formatted.name && t.status === 'running'
+    );
     if (existingIndex >= 0) {
       tools[existingIndex] = {
-        name: toolName,
+        name: formatted.name,
+        label: formatted.label,
         ...(infoStr ?? tools[existingIndex].info
           ? { info: infoStr ?? tools[existingIndex].info }
           : {}),
@@ -314,10 +465,17 @@ export function createBridgeHubServer({
     }
 
     tools.push({
-      name: toolName,
+      name: formatted.name,
+      label: formatted.label,
       ...(infoStr ? { info: infoStr } : {}),
       status,
     });
+  }
+
+  function notifyExtensionTurnFinished() {
+    if (extensionSocket) {
+      extensionSocket.sendJson({ type: 'turn_finished' });
+    }
   }
 
   function attachRunnerListeners(runner) {
@@ -345,13 +503,17 @@ export function createBridgeHubServer({
       }
 
       if (evt.toolName) {
-        upsertTurnTool(activeTurn.tools, evt.toolName, evt.toolInfo, evt.state);
+        const formatted = formatToolStep(evt.toolName, evt.toolInfo);
+        if (formatted.ignore) {
+          return;
+        }
+        upsertTurnTool(activeTurn.tools, formatted, evt.state);
         broadcastToSidepanels({
           type: 'chat_tool',
           conversationId: activeConversationId,
-          toolName: evt.toolName,
-          toolInfo:
-            typeof evt.toolInfo === 'string' ? evt.toolInfo : undefined,
+          toolName: formatted.name,
+          toolLabel: formatted.label,
+          toolInfo: formatted.info,
           state: evt.state,
         });
       }
@@ -375,6 +537,10 @@ export function createBridgeHubServer({
 
       const previous = getSidePanelConversation(stateDir, finalId);
       const nowIso = new Date().toISOString();
+      const durationSec =
+        typeof evt.durationSeconds === 'number' && Number.isFinite(evt.durationSeconds)
+          ? evt.durationSeconds
+          : Math.max(0, (Date.now() - Date.parse(turn.startedAt)) / 1000);
       const updatedMessages = [
         ...(previous?.messages ?? turn.seededMessages ?? []),
         {
@@ -388,6 +554,7 @@ export function createBridgeHubServer({
           role: 'assistant',
           content: finalText,
           timestamp: nowIso,
+          durationSeconds: durationSec,
           ...(completedTools.length > 0 ? { tools: completedTools } : {}),
         },
       ];
@@ -404,13 +571,14 @@ export function createBridgeHubServer({
         // Non-fatal persistence error; still broadcast result.
       }
 
+      notifyExtensionTurnFinished();
       broadcastToSidepanels({
         type: 'chat_result',
         conversationId: finalId,
         status: evt.status,
         response: finalText,
         tools: completedTools,
-        durationSeconds: evt.durationSeconds,
+        durationSeconds: durationSec,
       });
     });
 
@@ -418,6 +586,7 @@ export function createBridgeHubServer({
       if (activeRunner !== runner) return;
       const turn = activeTurn;
       activeTurn = null;
+      notifyExtensionTurnFinished();
       if (turn?.aborted) return;
       broadcastToSidepanels({
         type: 'chat_error',
@@ -430,6 +599,7 @@ export function createBridgeHubServer({
       if (activeRunner !== runner) return;
       const turn = activeTurn;
       activeTurn = null;
+      notifyExtensionTurnFinished();
       if (turn?.aborted) return;
       broadcastToSidepanels({
         type: 'chat_error',
@@ -445,6 +615,7 @@ export function createBridgeHubServer({
       if (activeRunner !== runner) return;
       const turn = activeTurn;
       activeTurn = null;
+      notifyExtensionTurnFinished();
       if (turn && !turn.aborted) {
         broadcastToSidepanels({
           type: 'chat_error',
@@ -468,6 +639,7 @@ export function createBridgeHubServer({
     } catch {
       // Best-effort abort.
     }
+    notifyExtensionTurnFinished();
     broadcastToSidepanels({
       type: 'chat_aborted',
       conversationId: activeConversationId,

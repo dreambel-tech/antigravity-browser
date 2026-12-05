@@ -52,3 +52,44 @@ export async function isTabInAntigravityGroup(tabId: number): Promise<boolean> {
     return false;
   }
 }
+
+/**
+ * Removes a single tab from the Antigravity Tab Group without closing it.
+ */
+export async function unshareTab(tabId: number): Promise<void> {
+  try {
+    await chrome.tabs.ungroup(tabId);
+  } catch {
+    // Ignore if tab is already closed or ungrouped.
+  }
+}
+
+/**
+ * Removes all tabs from the Antigravity Tab Group and returns their IDs.
+ */
+export async function unshareAllTabs(): Promise<number[]> {
+  const groups = await chrome.tabGroups.query({ title: TAB_GROUP_TITLE });
+  if (groups.length === 0) {
+    return [];
+  }
+  const tabLists = await Promise.all(
+    groups.map((group) => chrome.tabs.query({ groupId: group.id }))
+  );
+  const tabIds = Array.from(
+    new Set(
+      tabLists
+        .flat()
+        .map((tab) => tab.id)
+        .filter((id): id is number => typeof id === 'number')
+    )
+  );
+  if (tabIds.length === 0) {
+    return [];
+  }
+  try {
+    await chrome.tabs.ungroup(tabIds as [number, ...number[]]);
+  } catch {
+    // Ignore partial ungroup failures.
+  }
+  return tabIds;
+}

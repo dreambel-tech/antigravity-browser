@@ -15,6 +15,7 @@ const RECONNECT_DELAY_MS = 3000;
 
 export interface ActiveToolIndicator {
   name: string;
+  label?: string;
   info?: string;
 }
 
@@ -74,6 +75,7 @@ function normalizeTools(raw: unknown): ChatToolStep[] | undefined {
           : 'done';
     parsed.push({
       name: rec.name,
+      ...(typeof rec.label === 'string' && rec.label ? { label: rec.label } : {}),
       ...(typeof rec.info === 'string' && rec.info ? { info: rec.info } : {}),
       status,
     });
@@ -94,6 +96,10 @@ function normalizeMessages(raw: unknown): ChatMessage[] {
       continue;
     }
     const tools = normalizeTools(rec.tools);
+    const durationSeconds =
+      typeof rec.durationSeconds === 'number' && Number.isFinite(rec.durationSeconds)
+        ? rec.durationSeconds
+        : undefined;
     list.push({
       id: rec.id,
       role: rec.role,
@@ -102,6 +108,7 @@ function normalizeMessages(raw: unknown): ChatMessage[] {
         typeof rec.timestamp === 'string'
           ? rec.timestamp
           : new Date().toISOString(),
+      ...(durationSeconds !== undefined ? { durationSeconds } : {}),
       ...(tools ? { tools } : {}),
     });
   }
@@ -111,6 +118,7 @@ function normalizeMessages(raw: unknown): ChatMessage[] {
 function upsertStreamingTool(
   tools: ChatToolStep[] | undefined,
   name: string,
+  label: string | undefined,
   info: string | undefined,
   state: unknown
 ): ChatToolStep[] {
@@ -122,6 +130,7 @@ function upsertStreamingTool(
     if (next[i].name === name && next[i].status === 'running') {
       next[i] = {
         name,
+        ...(label ?? next[i].label ? { label: label ?? next[i].label } : {}),
         ...(info ?? next[i].info ? { info: info ?? next[i].info } : {}),
         status,
       };
@@ -131,6 +140,7 @@ function upsertStreamingTool(
 
   next.push({
     name,
+    ...(label ? { label } : {}),
     ...(info ? { info } : {}),
     status,
   });
@@ -358,6 +368,10 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
             const toolName =
               typeof msg.toolName === 'string' ? msg.toolName : '';
             if (!toolName) break;
+            const toolLabel =
+              typeof msg.toolLabel === 'string' && msg.toolLabel
+                ? msg.toolLabel
+                : undefined;
             const toolInfo =
               typeof msg.toolInfo === 'string' && msg.toolInfo
                 ? msg.toolInfo
@@ -368,7 +382,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
                 prev && prev.name === toolName ? null : prev
               );
             } else {
-              setActiveTool({ name: toolName, info: toolInfo });
+              setActiveTool({ name: toolName, label: toolLabel, info: toolInfo });
             }
 
             const streamId = streamingMsgIdRef.current;
@@ -381,6 +395,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
                         tools: upsertStreamingTool(
                           m.tools,
                           toolName,
+                          toolLabel,
                           toolInfo,
                           msg.state
                         ),
@@ -411,18 +426,29 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
             const finalText =
               typeof msg.response === 'string' ? msg.response : '';
             const finalTools = normalizeTools(msg.tools);
+            const rawDuration =
+              typeof msg.durationSeconds === 'number' &&
+              Number.isFinite(msg.durationSeconds)
+                ? msg.durationSeconds
+                : undefined;
             const streamId = streamingMsgIdRef.current;
 
             setMessages((prev) =>
-              prev.map((m) =>
-                m.id === streamId
-                  ? {
-                      ...m,
-                      content: finalText || m.content,
-                      ...(finalTools ? { tools: finalTools } : {}),
-                    }
-                  : m
-              )
+              prev.map((m) => {
+                if (m.id !== streamId) return m;
+                const fallbackDuration =
+                  rawDuration ??
+                  Math.max(
+                    0,
+                    (Date.now() - Date.parse(m.timestamp || '')) / 1000 || 0
+                  );
+                return {
+                  ...m,
+                  content: finalText || m.content,
+                  durationSeconds: fallbackDuration,
+                  ...(finalTools ? { tools: finalTools } : {}),
+                };
+              })
             );
             streamingMsgIdRef.current = null;
             setIsStreaming(false);

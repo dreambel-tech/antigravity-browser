@@ -2,11 +2,21 @@ import {
   type FormEvent,
   type KeyboardEvent,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
+import { Icon } from '../../components/Icon';
 import { t } from '../../i18n';
-import type { ModelOption } from '../../shared/messages';
+import type { ModelOption, SharedTabSummary } from '../../shared/messages';
+import { EffortSlider } from './EffortSlider';
+import {
+  type ModelFamily,
+  findSelectionState,
+  formatEffortLabel,
+  groupModelFamilies,
+  resolveModelForFamilySwitch,
+} from './modelFamilies';
 import './PromptComposer.scss';
 
 export interface PromptComposerProps {
@@ -18,11 +28,13 @@ export interface PromptComposerProps {
   isReadOnly: boolean;
   isBusy: boolean;
   activeTabShared: boolean;
-  sharedTabCount: number;
+  sharedTabs: SharedTabSummary[];
   models: ModelOption[];
   selectedModel: string;
   onSelectModel: (modelId: string) => void;
-  onShareActiveTab: () => void;
+  onToggleActiveTabShare: () => void;
+  onUnshareTab: (tabId: number) => void;
+  onUnshareAllTabs: () => void;
   onSelectQuickPrompt: (prompt: string) => void;
   onSubmit: (content: string) => void;
   onStop: () => void;
@@ -37,23 +49,70 @@ export function PromptComposer({
   isReadOnly,
   isBusy,
   activeTabShared,
-  sharedTabCount,
+  sharedTabs,
   models,
   selectedModel,
   onSelectModel,
-  onShareActiveTab,
+  onToggleActiveTabShare,
+  onUnshareTab,
+  onUnshareAllTabs,
   onSelectQuickPrompt,
   onSubmit,
   onStop,
 }: PromptComposerProps) {
   const [draft, setDraft] = useState('');
-  const [openPopover, setOpenPopover] = useState<'plus' | 'model' | null>(null);
-  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [openPopover, setOpenPopover] = useState<'plus' | 'tabs' | 'model' | null>(
+    null
+  );
+  const [showMoreModels, setShowMoreModels] = useState(false);
+  const plusAnchorRef = useRef<HTMLDivElement | null>(null);
+  const tabsAnchorRef = useRef<HTMLDivElement | null>(null);
+  const modelAnchorRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const families = useMemo(() => groupModelFamilies(models), [models]);
+  const primaryFamilies = useMemo(
+    () => families.filter((f) => !f.isSecondary),
+    [families]
+  );
+  const secondaryFamilies = useMemo(
+    () => families.filter((f) => f.isSecondary),
+    [families]
+  );
+
+  const { family: activeFamily, variant: activeVariant } = useMemo(
+    () => findSelectionState(families, selectedModel),
+    [families, selectedModel]
+  );
+
+  useEffect(() => {
+    if (sharedTabs.length === 0 && openPopover === 'tabs') {
+      setOpenPopover(null);
+    }
+  }, [sharedTabs.length, openPopover]);
+
+  useEffect(() => {
+    if (openPopover !== 'model') {
+      setShowMoreModels(false);
+      return;
+    }
+    if (activeFamily.isSecondary) {
+      setShowMoreModels(true);
+    }
+  }, [openPopover, activeFamily.isSecondary]);
 
   useEffect(() => {
     if (!openPopover) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+    const activeAnchor =
+      openPopover === 'plus'
+        ? plusAnchorRef.current
+        : openPopover === 'tabs'
+          ? tabsAnchorRef.current
+          : modelAnchorRef.current;
+
+    const handlePointerDown = (event: globalThis.PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!activeAnchor || !target || !activeAnchor.contains(target)) {
         setOpenPopover(null);
       }
     };
@@ -62,27 +121,62 @@ export function PromptComposer({
         setOpenPopover(null);
       }
     };
-    document.addEventListener('mousedown', handlePointerDown);
+    const handleWindowBlur = () => {
+      setOpenPopover(null);
+    };
+
+    document.addEventListener('pointerdown', handlePointerDown, { capture: true });
     document.addEventListener('keydown', handleEscape);
+    window.addEventListener('blur', handleWindowBlur);
     return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('pointerdown', handlePointerDown, {
+        capture: true,
+      });
       document.removeEventListener('keydown', handleEscape);
+      window.removeEventListener('blur', handleWindowBlur);
     };
   }, [openPopover]);
 
   const inputDisabled = disabled || !isConnected;
   const showStopButton = isStreaming || isAgentActive;
 
-  const activeModelObj = models.find((m) => m.id === selectedModel);
-  const activeModelLabel =
-    activeModelObj?.label ??
-    (selectedModel === 'auto' ? t('sidePanel.modelAuto') : selectedModel);
+  const activeVariantIdx = useMemo(() => {
+    if (!activeVariant || activeFamily.variants.length === 0) {
+      return 0;
+    }
+    const idx = activeFamily.variants.findIndex(
+      (v) => v.effort === activeVariant.effort
+    );
+    return idx >= 0 ? idx : 0;
+  }, [activeFamily.variants, activeVariant]);
 
-  const quickPrompts = [
-    t('sidePanel.starterInspect'),
-    t('sidePanel.starterConsole'),
-    t('sidePanel.starterScreenshot'),
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    if (draft.length === 0) {
+      el.style.height = '';
+      return;
+    }
+    el.style.height = '0px';
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, 24), 120)}px`;
+  }, [draft]);
+
+  const quickActions = [
+    { icon: 'search' as const, prompt: t('sidePanel.starterInspect') },
+    { icon: 'terminal' as const, prompt: t('sidePanel.starterConsole') },
+    { icon: 'photo_camera' as const, prompt: t('sidePanel.starterScreenshot') },
   ];
+
+  const handleSelectFamily = (targetFamily: ModelFamily) => {
+    const nextModelId = resolveModelForFamilySwitch(
+      targetFamily,
+      activeVariant?.effort ?? null
+    );
+    onSelectModel(nextModelId);
+    if (targetFamily.variants.length <= 1) {
+      setOpenPopover(null);
+    }
+  };
 
   const submitCurrent = () => {
     const trimmed = draft.trim();
@@ -108,7 +202,6 @@ export function PromptComposer({
 
   return (
     <div
-      ref={rootRef}
       className={`prompt-composer${lit ? ' en-lit' : ''}${
         !isConnected ? ' prompt-composer--offline' : ''
       }`}
@@ -124,8 +217,9 @@ export function PromptComposer({
         onSubmit={handleSubmit}
       >
         <textarea
+          ref={textareaRef}
           className="prompt-composer__input"
-          rows={2}
+          rows={1}
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={handleKeyDown}
@@ -140,7 +234,7 @@ export function PromptComposer({
 
         <div className="prompt-composer__toolbar">
           <div className="prompt-composer__left">
-            <div className="prompt-composer__menu-anchor">
+            <div className="prompt-composer__menu-anchor" ref={plusAnchorRef}>
               <button
                 type="button"
                 className="prompt-composer__plus-button"
@@ -151,15 +245,7 @@ export function PromptComposer({
                   setOpenPopover((prev) => (prev === 'plus' ? null : 'plus'))
                 }
               >
-                <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-                  <path
-                    d="M12 5v14M5 12h14"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                  />
-                </svg>
+                <Icon name="add" size={20} />
               </button>
 
               {openPopover === 'plus' ? (
@@ -174,18 +260,23 @@ export function PromptComposer({
                     disabled={isBusy}
                     onClick={() => {
                       setOpenPopover(null);
-                      onShareActiveTab();
+                      onToggleActiveTabShare();
                     }}
                   >
-                    <span>
-                      {activeTabShared
-                        ? t('actions.activeTabShared')
-                        : t('actions.shareActiveTab')}
+                    <span className="prompt-composer__popover-item-left">
+                      <Icon name="tab" size={17} />
+                      <span>
+                        {activeTabShared
+                          ? t('actions.unshareActiveTab')
+                          : t('actions.shareActiveTab')}
+                      </span>
                     </span>
                     {activeTabShared ? (
-                      <span className="prompt-composer__check" aria-hidden="true">
-                        ✓
-                      </span>
+                      <Icon
+                        name="check"
+                        size={17}
+                        className="prompt-composer__check prompt-composer__check--active"
+                      />
                     ) : null}
                   </button>
 
@@ -194,34 +285,114 @@ export function PromptComposer({
                     {t('sidePanel.quickPromptsLabel')}
                   </div>
 
-                  {quickPrompts.map((prompt) => (
+                  {quickActions.map((item) => (
                     <button
-                      key={prompt}
+                      key={item.prompt}
                       type="button"
                       className="prompt-composer__popover-item"
                       role="menuitem"
                       disabled={inputDisabled || isStreaming}
                       onClick={() => {
                         setOpenPopover(null);
-                        onSelectQuickPrompt(prompt);
+                        onSelectQuickPrompt(item.prompt);
                       }}
                     >
-                      <span>{prompt}</span>
+                      <span className="prompt-composer__popover-item-left">
+                        <Icon name={item.icon} size={17} />
+                        <span>{item.prompt}</span>
+                      </span>
                     </button>
                   ))}
                 </div>
               ) : null}
             </div>
 
-            {sharedTabCount > 0 ? (
-              <span className="prompt-composer__tab-chip">
-                {t('sidePanel.sharedTabBadge', { count: sharedTabCount })}
-              </span>
+            {sharedTabs.length > 0 ? (
+              <div className="prompt-composer__menu-anchor" ref={tabsAnchorRef}>
+                <div className="prompt-composer__tab-chip">
+                  <button
+                    type="button"
+                    className="prompt-composer__tab-chip-trigger"
+                    aria-expanded={openPopover === 'tabs'}
+                    onClick={() =>
+                      setOpenPopover((prev) => (prev === 'tabs' ? null : 'tabs'))
+                    }
+                  >
+                    <Icon name="tab" size={15} />
+                    <span>
+                      {t('sidePanel.sharedTabBadge', { count: sharedTabs.length })}
+                    </span>
+                  </button>
+
+                  {sharedTabs.length === 1 ? (
+                    <button
+                      type="button"
+                      className="prompt-composer__tab-chip-close"
+                      aria-label={t('actions.unshareTabAria')}
+                      title={t('actions.unshareTabAria')}
+                      disabled={isBusy}
+                      onClick={() => onUnshareTab(sharedTabs[0].id)}
+                    >
+                      <Icon name="close" size={15} />
+                    </button>
+                  ) : null}
+                </div>
+
+                {openPopover === 'tabs' ? (
+                  <div
+                    className="prompt-composer__popover prompt-composer__popover--left prompt-composer__popover--tabs"
+                    role="dialog"
+                    aria-label={t('sidePanel.sharedTabsTitle')}
+                  >
+                    <div className="prompt-composer__tabs-header">
+                      <span className="prompt-composer__popover-label">
+                        {t('sidePanel.sharedTabsTitle')}
+                      </span>
+                      {sharedTabs.length > 1 ? (
+                        <button
+                          type="button"
+                          className="prompt-composer__unshare-all"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setOpenPopover(null);
+                            onUnshareAllTabs();
+                          }}
+                        >
+                          {t('actions.unshareAllTabs')}
+                        </button>
+                      ) : null}
+                    </div>
+
+                    <div className="prompt-composer__tabs-list">
+                      {sharedTabs.map((tab) => (
+                        <div key={tab.id} className="prompt-composer__tab-row">
+                          <span
+                            className="prompt-composer__tab-row-title"
+                            title={tab.title || tab.url}
+                          >
+                            {tab.title || tab.url || `Tab ${tab.id}`}
+                          </span>
+                          <button
+                            type="button"
+                            className="prompt-composer__tab-row-remove"
+                            aria-label={t('actions.unshareTabAria')}
+                            title={t('actions.unshareTabAria')}
+                            disabled={isBusy}
+                            onClick={() => onUnshareTab(tab.id)}
+                          >
+                            <Icon name="close" size={16} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
             ) : null}
           </div>
 
           <div className="prompt-composer__right">
-            <div className="prompt-composer__menu-anchor">
+            <div className="prompt-composer__menu-anchor" ref={modelAnchorRef}>
               <button
                 type="button"
                 className="prompt-composer__model-trigger"
@@ -233,55 +404,149 @@ export function PromptComposer({
                 }
               >
                 <span className="prompt-composer__model-label">
-                  {activeModelLabel}
+                  {activeFamily.label}
                 </span>
-                <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">
-                  <path
-                    d="M6 9l6 6 6-6"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
+                {activeVariant ? (
+                  <span className="prompt-composer__model-effort">
+                    {formatEffortLabel(activeVariant.effort)}
+                  </span>
+                ) : null}
+                <Icon name="keyboard_arrow_down" size={17} />
               </button>
 
               {openPopover === 'model' ? (
                 <div
-                  className="prompt-composer__popover prompt-composer__popover--right prompt-composer__popover--scrollable"
-                  role="listbox"
+                  className="prompt-composer__popover prompt-composer__popover--right prompt-composer__popover--model"
+                  role="dialog"
                   aria-label={t('sidePanel.modelSelectorAria')}
                 >
-                  {models.map((item) => {
-                    const isSelected = item.id === selectedModel;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        role="option"
-                        aria-selected={isSelected}
-                        className={`prompt-composer__popover-item${
-                          isSelected
-                            ? ' prompt-composer__popover-item--selected'
-                            : ''
-                        }`}
-                        onClick={() => {
-                          onSelectModel(item.id);
-                          setOpenPopover(null);
-                        }}
-                      >
-                        <span className="prompt-composer__popover-item-label">
-                          {item.label}
-                        </span>
-                        {isSelected ? (
-                          <span className="prompt-composer__check" aria-hidden="true">
-                            ✓
+                  <div className="prompt-composer__popover-label">
+                    {t('sidePanel.modelMenuTitle')}
+                  </div>
+
+                  <div
+                    className="prompt-composer__model-list"
+                    role="listbox"
+                    aria-label={t('sidePanel.modelMenuTitle')}
+                  >
+                    {primaryFamilies.map((family) => {
+                      const isSelected = family.key === activeFamily.key;
+                      return (
+                        <button
+                          key={family.key}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          className={`prompt-composer__popover-item${
+                            isSelected
+                              ? ' prompt-composer__popover-item--selected'
+                              : ''
+                          }`}
+                          onClick={() => handleSelectFamily(family)}
+                        >
+                          <span className="prompt-composer__popover-item-label">
+                            {family.label}
                           </span>
-                        ) : null}
-                      </button>
-                    );
-                  })}
+                          {isSelected ? (
+                            <Icon
+                              name="check"
+                              size={17}
+                              className="prompt-composer__check prompt-composer__check--active"
+                            />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+
+                    {secondaryFamilies.length > 0 ? (
+                      <>
+                        <button
+                          type="button"
+                          className="prompt-composer__popover-item prompt-composer__more-toggle"
+                          aria-expanded={showMoreModels}
+                          onClick={() => setShowMoreModels((prev) => !prev)}
+                        >
+                          <span>{t('sidePanel.moreModels')}</span>
+                          <Icon
+                            name="chevron_right"
+                            size={17}
+                            className={`prompt-composer__more-chevron${
+                              showMoreModels
+                                ? ' prompt-composer__more-chevron--open'
+                                : ''
+                            }`}
+                          />
+                        </button>
+
+                        {showMoreModels
+                          ? secondaryFamilies.map((family) => {
+                              const isSelected = family.key === activeFamily.key;
+                              return (
+                                <button
+                                  key={family.key}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isSelected}
+                                  className={`prompt-composer__popover-item prompt-composer__popover-item--nested${
+                                    isSelected
+                                      ? ' prompt-composer__popover-item--selected'
+                                      : ''
+                                  }`}
+                                  onClick={() => handleSelectFamily(family)}
+                                >
+                                  <span className="prompt-composer__popover-item-label">
+                                    {family.label}
+                                  </span>
+                                  {isSelected ? (
+                                    <Icon
+                                      name="check"
+                                      size={17}
+                                      className="prompt-composer__check prompt-composer__check--active"
+                                    />
+                                  ) : null}
+                                </button>
+                              );
+                            })
+                          : null}
+                      </>
+                    ) : null}
+                  </div>
+
+                  {activeFamily.key === 'auto' ? (
+                    <>
+                      <div className="prompt-composer__popover-divider" />
+                      <div className="prompt-composer__effort-auto-row">
+                        <span className="prompt-composer__effort-title">
+                          {t('sidePanel.effortLabel')}
+                        </span>
+                        <span className="prompt-composer__effort-value">
+                          {t('sidePanel.effortAuto')}
+                        </span>
+                      </div>
+                    </>
+                  ) : activeFamily.variants.length > 1 ? (
+                    <>
+                      <div className="prompt-composer__popover-divider" />
+                      <div className="prompt-composer__effort-section">
+                        <EffortSlider
+                          title={t('sidePanel.effortLabel')}
+                          familyKey={activeFamily.key}
+                          steps={activeFamily.variants.map((variant) => ({
+                            key: variant.effort,
+                            label: formatEffortLabel(variant.effort),
+                          }))}
+                          valueIndex={activeVariantIdx}
+                          ariaLabel={t('sidePanel.effortSliderAria')}
+                          onChange={(nextIdx) => {
+                            const chosen = activeFamily.variants[nextIdx];
+                            if (chosen) {
+                              onSelectModel(chosen.modelId);
+                            }
+                          }}
+                        />
+                      </div>
+                    </>
+                  ) : null}
                 </div>
               ) : null}
             </div>
@@ -294,9 +559,7 @@ export function PromptComposer({
                 title={t('actions.stopTakeOver')}
                 onClick={onStop}
               >
-                <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">
-                  <rect x="4" y="4" width="16" height="16" rx="3" fill="currentColor" />
-                </svg>
+                <Icon name="stop" size={20} filled />
               </button>
             ) : (
               <button
@@ -306,16 +569,7 @@ export function PromptComposer({
                 title={t('actions.sendMessage')}
                 disabled={inputDisabled || draft.trim().length === 0}
               >
-                <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-                  <path
-                    d="M12 5l6 6M12 5l-6 6M12 5v14"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2.2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
+                <Icon name="arrow_upward" size={20} weight={500} />
               </button>
             )}
           </div>

@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@fontsource-variable/figtree": "^5.2.5",
+    "material-symbols": "^0.50.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

@@ -1,6 +1,7 @@
 .prompt-composer {
   position: relative;
   width: 100%;
+  border-radius: 16px;
   flex: none;
   transition: opacity var(--dur-short) var(--ease-standard);
 
@@ -12,27 +13,35 @@
     position: relative;
     display: flex;
     flex-direction: column;
-    gap: var(--s-2);
+    gap: 8px;
     padding: 12px 12px 10px 14px;
-    border-radius: 18px;
+    border-radius: 16px;
     background-color: var(--elevated);
     border: 1px solid var(--hairline);
     box-shadow: var(--shadow-2);
+    transition: border-color var(--dur-short) var(--ease-standard);
+
+    &:focus-within {
+      border-color: rgba(110, 168, 254, 0.34);
+    }
   }
 
   &__input {
     width: 100%;
     min-width: 0;
-    max-height: 112px;
+    height: 24px;
+    min-height: 24px;
+    max-height: 120px;
     padding: 0;
     border: 0;
     outline: 0;
     resize: none;
+    overflow-y: auto;
     background: transparent;
     color: var(--ink);
     font-family: inherit;
-    font-size: 14px;
-    line-height: 20px;
+    font-size: 15px;
+    line-height: 22px;
 
     &::placeholder {
       color: var(--ink-3);
@@ -48,6 +57,7 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--s-2);
+    min-height: 34px;
   }
 
   &__left,
@@ -66,8 +76,8 @@
 
   &__plus-button {
     appearance: none;
-    width: 28px;
-    height: 28px;
+    width: 32px;
+    height: 32px;
     padding: 0;
     border: 0;
     border-radius: var(--r-pill);
@@ -90,31 +100,76 @@
   &__tab-chip {
     display: inline-flex;
     align-items: center;
-    height: 22px;
-    padding: 0 8px;
+    height: 28px;
     border-radius: var(--r-pill);
     background-color: var(--tonal);
     color: var(--ink-2);
-    font-size: 11px;
+    font-size: 12.5px;
     font-weight: 500;
     white-space: nowrap;
+    overflow: hidden;
+  }
+
+  &__tab-chip-trigger {
+    appearance: none;
+    height: 100%;
+    padding: 0 8px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font-family: inherit;
+    font-size: inherit;
+    font-weight: inherit;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+
+    &:hover {
+      color: var(--ink);
+    }
+  }
+
+  &__tab-chip-close {
+    appearance: none;
+    width: 26px;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    border-left: 1px solid var(--hairline);
+    background: transparent;
+    color: var(--ink-3);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+
+    &:hover:not(:disabled) {
+      background-color: var(--tonal-hover);
+      color: var(--ink);
+    }
+
+    &:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
   }
 
   &__model-trigger {
     appearance: none;
-    max-width: 170px;
-    height: 28px;
+    max-width: 230px;
+    height: 32px;
     padding: 0 8px;
     border: 0;
     border-radius: var(--r-pill);
     background: transparent;
     color: var(--ink-2);
     font-family: inherit;
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 500;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     cursor: pointer;
     transition:
       background var(--dur-micro) var(--ease-standard),
@@ -135,6 +190,13 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    color: var(--ink);
+  }
+
+  &__model-effort {
+    flex: none;
+    color: var(--ink-3);
+    font-weight: 400;
   }
 
   &__popover {
@@ -157,15 +219,110 @@
 
     &--right {
       right: 0;
-      min-width: 220px;
+      min-width: 235px;
     }
 
-    &--scrollable {
-      max-height: 220px;
-      overflow-y: auto;
-      scrollbar-width: thin;
-      scrollbar-color: var(--tonal-hover) transparent;
+    &--model {
+      width: 260px;
     }
+
+    &--tabs {
+      width: 256px;
+    }
+  }
+
+  &__tabs-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s-2);
+  }
+
+  &__unshare-all {
+    appearance: none;
+    padding: 2px 6px;
+    border: 0;
+    border-radius: var(--r-xs);
+    background: transparent;
+    color: var(--critical);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+
+    &:hover:not(:disabled) {
+      background-color: var(--critical-soft);
+    }
+  }
+
+  &__tabs-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 180px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--tonal-hover) transparent;
+  }
+
+  &__tab-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s-2);
+    padding: 5px 6px 5px 8px;
+    border-radius: var(--r-sm);
+
+    &:hover {
+      background-color: var(--surface);
+    }
+  }
+
+  &__tab-row-title {
+    font-size: 13px;
+    line-height: 18px;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__tab-row-remove {
+    appearance: none;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-pill);
+    background: transparent;
+    color: var(--ink-3);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: pointer;
+
+    &:hover:not(:disabled) {
+      background-color: var(--tonal);
+      color: var(--ink);
+    }
+  }
+
+  &__popover-item-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  &__model-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 210px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--tonal-hover) transparent;
   }
 
   &__popover-divider {
@@ -176,7 +333,7 @@
 
   &__popover-label {
     padding: 4px 8px 2px;
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.04em;
     text-transform: uppercase;
@@ -186,13 +343,13 @@
   &__popover-item {
     appearance: none;
     width: 100%;
-    padding: 7px 10px;
+    padding: 8px 11px;
     border: 0;
     border-radius: var(--r-sm);
     background: transparent;
     color: var(--ink);
     font-family: inherit;
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 500;
     text-align: left;
     display: flex;
@@ -210,6 +367,11 @@
       background-color: var(--tonal);
     }
 
+    &--nested {
+      padding-left: 18px;
+      color: var(--ink-2);
+    }
+
     &:disabled {
       opacity: 0.45;
       cursor: default;
@@ -222,35 +384,86 @@
     white-space: nowrap;
   }
 
+  &__more-toggle {
+    color: var(--ink-2);
+  }
+
+  &__more-chevron {
+    font-size: 14px;
+    line-height: 1;
+    color: var(--ink-3);
+    transition: transform var(--dur-micro) var(--ease-standard);
+
+    &--open {
+      transform: rotate(90deg);
+    }
+  }
+
   &__check {
     flex: none;
     font-size: 11px;
     color: var(--ink-2);
+
+    &--active {
+      color: var(--blue-400);
+    }
+  }
+
+  &__effort-auto-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 10px 6px;
+    font-size: 13px;
+  }
+
+  &__effort-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 4px 8px 8px;
+  }
+
+  &__effort-title {
+    color: var(--ink-2);
+    font-weight: 500;
+  }
+
+  &__effort-value {
+    color: var(--ink-3);
+    font-size: 13px;
   }
 
   &__send-button {
     appearance: none;
-    width: 32px;
-    height: 32px;
+    width: 34px;
+    height: 34px;
     border: 0;
     border-radius: var(--r-pill);
-    background-color: var(--ink);
-    color: var(--canvas);
+    background-color: var(--blue-500);
+    color: #ffffff;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex: none;
     cursor: pointer;
     transition:
+      background-color var(--dur-micro) var(--ease-standard),
       opacity var(--dur-short) var(--ease-standard),
       transform var(--dur-micro) var(--ease-standard);
+
+    &:hover:not(:disabled) {
+      background-color: var(--blue-400);
+    }
 
     &:active:not(:disabled) {
       transform: scale(0.95);
     }
 
     &:disabled {
-      opacity: 0.35;
+      background-color: var(--tonal);
+      color: var(--ink-3);
+      opacity: 1;
       cursor: default;
     }
   }

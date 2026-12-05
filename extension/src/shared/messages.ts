@@ -24,6 +24,7 @@ export interface ExtensionStatus {
 
 export interface ChatToolStep {
   name: string;
+  label?: string;
   info?: string;
   status: 'running' | 'done' | 'error';
 }
@@ -33,6 +34,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   timestamp: string;
+  durationSeconds?: number;
   tools?: ChatToolStep[];
 }
 
@@ -48,13 +50,16 @@ export interface ConversationSummary {
 export type ExtensionRuntimeMessage =
   | { type: 'GET_STATUS' }
   | { type: 'SHARE_ACTIVE_TAB' }
+  | { type: 'UNSHARE_TAB'; tabId?: number }
+  | { type: 'UNSHARE_ALL_TABS' }
   | { type: 'OPEN_SIDE_PANEL' }
   | { type: 'EMERGENCY_STOP' }
   | { type: 'PAIR_WITH_CODE'; code: string }
   | { type: 'UNPAIR' }
   | { type: 'RECONNECT_BRIDGE' }
   | { type: 'OVERLAY_SHOW'; label?: string }
-  | { type: 'OVERLAY_HIDE' };
+  | { type: 'OVERLAY_HIDE' }
+  | { type: 'OVERLAY_ACTION'; action: 'click' | 'focus'; x: number; y: number };
 
 export interface ExtensionActionResponse {
   ok: boolean;

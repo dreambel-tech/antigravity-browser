@@ -1,4 +1,5 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { Icon } from '../../components/Icon';
 import { t } from '../../i18n';
 import type {
   ExtensionActionResponse,
@@ -24,6 +25,8 @@ const DEFAULT_STATUS: ExtensionStatus = {
   groupId: null,
   activeAction: null,
 };
+
+const SIDE_PANEL_PORT_NAME = 'antigravity-sidepanel';
 
 function sendExtensionMessage(
   message: ExtensionRuntimeMessage
@@ -70,6 +73,51 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   }, [refreshStatus]);
 
   useEffect(() => {
+    if (typeof chrome === 'undefined' || !chrome.runtime?.connect) {
+      return;
+    }
+    let disposed = false;
+    let port: chrome.runtime.Port | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connect = () => {
+      if (disposed) return;
+      try {
+        const nextPort = chrome.runtime.connect({ name: SIDE_PANEL_PORT_NAME });
+        port = nextPort;
+        nextPort.onDisconnect.addListener(() => {
+          if (port === nextPort) {
+            port = null;
+          }
+          if (!disposed) {
+            reconnectTimer = setTimeout(connect, 250);
+          }
+        });
+      } catch {
+        // Ignore transient runtime errors when panel or extension reloads.
+      }
+    };
+
+    connect();
+
+    return () => {
+      disposed = true;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (port) {
+        try {
+          port.disconnect();
+        } catch {
+          // Ignore already disconnected port.
+        }
+        port = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (typeof chrome === 'undefined' || !chrome.tabs?.onActivated) {
       return;
     }
@@ -114,10 +162,37 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
     );
   }, [chat.hubExtensionConnected]);
 
-  const handleShareActiveTab = async () => {
+  const handleToggleActiveTabShare = async () => {
     setIsBusy(true);
     try {
-      const response = await sendExtensionMessage({ type: 'SHARE_ACTIVE_TAB' });
+      const msg: ExtensionRuntimeMessage = status.activeTabShared
+        ? { type: 'UNSHARE_TAB' }
+        : { type: 'SHARE_ACTIVE_TAB' };
+      const response = await sendExtensionMessage(msg);
+      if (response.ok && response.status) {
+        setStatus(response.status);
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleUnshareTab = async (tabId: number) => {
+    setIsBusy(true);
+    try {
+      const response = await sendExtensionMessage({ type: 'UNSHARE_TAB', tabId });
+      if (response.ok && response.status) {
+        setStatus(response.status);
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleUnshareAllTabs = async () => {
+    setIsBusy(true);
+    try {
+      const response = await sendExtensionMessage({ type: 'UNSHARE_ALL_TABS' });
       if (response.ok && response.status) {
         setStatus(response.status);
       }
@@ -223,16 +298,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
                 setIsHistoryOpen((prev) => !prev);
               }}
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5m4-2v6l4 2"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.9"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
+              <Icon name="history" size={20} />
             </button>
 
             <button
@@ -246,16 +312,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
                 chat.startNewConversation();
               }}
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.9"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
+              <Icon name="edit_square" size={20} />
             </button>
 
             <div className="side-panel-app__menu-anchor" ref={menuRef}>
@@ -269,11 +326,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
                 title={t('actions.moreOptions')}
                 onClick={() => setIsMenuOpen((prev) => !prev)}
               >
-                <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-                  <circle cx="5" cy="12" r="1.6" fill="currentColor" />
-                  <circle cx="12" cy="12" r="1.6" fill="currentColor" />
-                  <circle cx="19" cy="12" r="1.6" fill="currentColor" />
-                </svg>
+                <Icon name="more_horiz" size={20} />
               </button>
 
               {isMenuOpen ? (
@@ -285,27 +338,13 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
                     disabled={isBusy}
                     onClick={() => {
                       setIsMenuOpen(false);
-                      void handleShareActiveTab();
-                    }}
-                  >
-                    <span>
-                      {status.activeTabShared
-                        ? t('actions.activeTabShared')
-                        : t('actions.shareActiveTab')}
-                    </span>
-                    {status.activeTabShared ? <span aria-hidden="true">✓</span> : null}
-                  </button>
-                  <button
-                    type="button"
-                    className="side-panel-app__menu-item"
-                    role="menuitem"
-                    disabled={isBusy}
-                    onClick={() => {
-                      setIsMenuOpen(false);
                       void refreshStatus();
                     }}
                   >
-                    <span>{t('actions.refreshStatus')}</span>
+                    <span className="side-panel-app__menu-item-left">
+                      <Icon name="refresh" size={17} />
+                      <span>{t('actions.refreshStatus')}</span>
+                    </span>
                   </button>
                   <div className="side-panel-app__menu-divider" />
                   <button
@@ -315,7 +354,10 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
                     disabled={isBusy}
                     onClick={() => void handleUnpair()}
                   >
-                    <span>{t('pairing.unpair')}</span>
+                    <span className="side-panel-app__menu-item-left">
+                      <Icon name="link_off" size={17} />
+                      <span>{t('pairing.unpair')}</span>
+                    </span>
                   </button>
                 </div>
               ) : null}
@@ -388,14 +430,14 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             onReconnect={() => void handleReconnect()}
           />
 
-          {activeCapsuleLabel ? (
+          {status.activeAction && !chat.isStreaming ? (
             <div className="side-panel-app__live-capsule">
               <div className="en-lit en-lit--blue">
                 <span className="en-lit__glow" aria-hidden="true">
                   <i />
                 </span>
                 <span className="en-capsule en-rim" role="status">
-                  {activeCapsuleLabel}
+                  {status.activeAction}
                 </span>
               </div>
             </div>
@@ -416,11 +458,13 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             isReadOnly={chat.isReadOnly}
             isBusy={isBusy}
             activeTabShared={status.activeTabShared}
-            sharedTabCount={status.sharedTabCount}
+            sharedTabs={status.sharedTabs}
             models={chat.models}
             selectedModel={chat.selectedModel}
             onSelectModel={chat.setSelectedModel}
-            onShareActiveTab={() => void handleShareActiveTab()}
+            onToggleActiveTabShare={() => void handleToggleActiveTabShare()}
+            onUnshareTab={(tabId) => void handleUnshareTab(tabId)}
+            onUnshareAllTabs={() => void handleUnshareAllTabs()}
             onSelectQuickPrompt={(prompt) => void handleSendPrompt(prompt)}
             onSubmit={(prompt) => void handleSendPrompt(prompt)}
             onStop={() => void handleEmergencyStop()}

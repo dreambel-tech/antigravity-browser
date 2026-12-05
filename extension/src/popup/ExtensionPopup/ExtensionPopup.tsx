@@ -1,4 +1,5 @@
 import { type FormEvent, useCallback, useEffect, useState } from 'react';
+import { Icon } from '../../components/Icon';
 import { StatusBadge } from '../../components/StatusBadge';
 import { t } from '../../i18n';
 import type {
@@ -201,9 +202,7 @@ export function ExtensionPopup({ initialStatus }: ExtensionPopupProps) {
             onClick={() => void handleAction('EMERGENCY_STOP')}
             disabled={isBusy}
           >
-            <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">
-              <rect x="4" y="4" width="16" height="16" rx="3" fill="currentColor" />
-            </svg>
+            <Icon name="stop" size={18} filled />
           </button>
         </div>
       </section>

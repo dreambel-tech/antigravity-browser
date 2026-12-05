@@ -1,6 +1,7 @@
 import { STORAGE_TOKEN_KEY } from '../shared/messages';
 import {
   BrowserControlError,
+  detachAllDebuggers,
   emergencyStopAll,
   executeBrowserTool,
 } from './cdp-controller';
@@ -161,6 +162,12 @@ export async function connectToBridge(): Promise<void> {
         if (msg.type === 'emergency_stop') {
           activeAction = null;
           void emergencyStopAll();
+          return;
+        }
+
+        if (msg.type === 'turn_finished') {
+          activeAction = null;
+          void detachAllDebuggers();
           return;
         }
 
