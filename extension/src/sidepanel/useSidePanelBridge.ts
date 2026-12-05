@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import {
+  type ChatContextAttachments,
   type ChatMessage,
+  type ChatMessageAttachmentSummary,
   type ChatToolStep,
   type ConversationSummary,
   type ModelOption,
@@ -34,7 +36,11 @@ export interface UseSidePanelBridgeResult {
   models: ModelOption[];
   selectedModel: string;
   setSelectedModel: (modelId: string) => void;
-  sendMessage: (content: string, sharedTabs: SharedTabSummary[]) => boolean;
+  sendMessage: (
+    content: string,
+    sharedTabs: SharedTabSummary[],
+    attachments?: ChatContextAttachments
+  ) => boolean;
   abortTurn: () => void;
   refreshConversations: () => void;
   selectConversation: (conversationId: string, source: 'cli' | 'app') => void;
@@ -535,7 +541,11 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
   }, [paired]);
 
   const sendMessage = useCallback(
-    (content: string, sharedTabs: SharedTabSummary[]): boolean => {
+    (
+      content: string,
+      sharedTabs: SharedTabSummary[],
+      attachments?: ChatContextAttachments
+    ): boolean => {
       const trimmed = content.trim();
       if (!trimmed || isStreaming) {
         return false;
@@ -545,6 +555,16 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
       const userId = `user-${Date.now()}`;
       const assistantId = `assistant-${Date.now() + 1}`;
       const continuingApp = activeSource === 'app' && Boolean(activeConversationId);
+
+      const textSel =
+        attachments?.textSelection && attachments.textSelection.text.trim().length > 0
+          ? {
+              text: attachments.textSelection.text.trim(),
+              url: attachments.textSelection.url,
+              title: attachments.textSelection.title,
+            }
+          : null;
+      const imageCaptures = (attachments?.imageCaptures ?? []).slice(0, 4);
 
       const sent = sendPayload({
         type: 'chat_send',
@@ -556,12 +576,34 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
             ? { conversationId: activeConversationId }
             : {}),
         sharedTabs,
+        ...(textSel ? { textSelection: textSel } : {}),
+        ...(imageCaptures.length > 0 ? { imageCaptures } : {}),
       });
 
       if (!sent) {
         setChatError(t('sidePanel.wsOffline'));
         return false;
       }
+
+      const msgAttachments: ChatMessageAttachmentSummary[] = [];
+      if (textSel) {
+        const snippet = textSel.text.replace(/\s+/g, ' ').trim().slice(0, 120);
+        msgAttachments.push({
+          kind: 'text',
+          label: t('sidePanel.textSelectionBadge'),
+          preview: snippet,
+        });
+      }
+      imageCaptures.forEach((cap, idx) => {
+        msgAttachments.push({
+          kind: 'image',
+          label:
+            imageCaptures.length > 1
+              ? `${t('sidePanel.regionCaptureBadge')} ${idx + 1}`
+              : t('sidePanel.regionCaptureBadge'),
+          dataUrl: cap.dataUrl,
+        });
+      });
 
       if (continuingApp) {
         setActiveSource('cli');
@@ -574,7 +616,13 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
       setIsStreaming(true);
       setMessages((prev) => [
         ...prev,
-        { id: userId, role: 'user', content: trimmed, timestamp: nowIso },
+        {
+          id: userId,
+          role: 'user',
+          content: trimmed,
+          timestamp: nowIso,
+          ...(msgAttachments.length > 0 ? { attachments: msgAttachments } : {}),
+        },
         { id: assistantId, role: 'assistant', content: '', timestamp: nowIso },
       ]);
       return true;

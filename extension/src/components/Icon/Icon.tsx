@@ -20,6 +20,9 @@ export type MaterialSymbolName =
   | 'search'
   | 'terminal'
   | 'photo_camera'
+  | 'crop'
+  | 'format_quote'
+  | 'image'
   | 'description'
   | 'error'
   | 'progress_activity';

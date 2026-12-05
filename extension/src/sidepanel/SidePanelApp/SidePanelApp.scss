@@ -329,13 +329,98 @@
 
   &__error {
     margin: 0;
-    padding: var(--s-2) var(--s-3);
+    padding: var(--s-2) var(--s-2) var(--s-2) var(--s-3);
     border-radius: var(--r-md);
     background-color: var(--critical-soft);
     font-size: 12px;
     line-height: 16px;
     color: var(--critical);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s-2);
     flex: none;
+  }
+
+  &__error-text {
+    min-width: 0;
+    word-break: break-word;
+  }
+
+  &__error-close {
+    appearance: none;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-pill);
+    background: transparent;
+    color: inherit;
+    opacity: 0.8;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: pointer;
+
+    &:hover {
+      opacity: 1;
+      background-color: rgba(255, 255, 255, 0.12);
+    }
+  }
+
+  &__capture-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s-2);
+    padding: 6px 10px 6px 12px;
+    border-radius: var(--r-md);
+    background-color: var(--elevated);
+    border: 1px solid rgba(110, 168, 254, 0.34);
+    box-shadow: var(--shadow-1);
+    font-size: 12.5px;
+    line-height: 18px;
+    color: var(--ink);
+    flex: none;
+  }
+
+  &__capture-banner-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+
+    .ag-icon {
+      color: var(--blue-400);
+      flex: none;
+    }
+
+    span:last-child {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  &__capture-cancel {
+    appearance: none;
+    height: 24px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--r-pill);
+    background-color: var(--tonal);
+    color: var(--ink-2);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    flex: none;
+
+    &:hover {
+      background-color: var(--tonal-hover);
+      color: var(--ink);
+    }
   }
 }
 

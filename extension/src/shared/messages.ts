@@ -30,6 +30,44 @@ export interface ChatToolStep {
   status: 'running' | 'done' | 'error';
 }
 
+export interface TextSelectionContext {
+  text: string;
+  url: string;
+  title: string;
+  tabId: number;
+}
+
+export interface RegionCaptureRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  dpr: number;
+}
+
+export interface RegionCaptureAttachment {
+  id: string;
+  dataUrl: string;
+  width: number;
+  height: number;
+  url: string;
+  title: string;
+}
+
+export interface ChatContextAttachments {
+  textSelection?: { text: string; url: string; title: string } | null;
+  imageCaptures?: RegionCaptureAttachment[];
+}
+
+export interface ChatMessageAttachmentSummary {
+  kind: 'text' | 'image';
+  label: string;
+  preview?: string;
+  dataUrl?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -37,6 +75,7 @@ export interface ChatMessage {
   timestamp: string;
   durationSeconds?: number;
   tools?: ChatToolStep[];
+  attachments?: ChatMessageAttachmentSummary[];
 }
 
 export interface ConversationSummary {
@@ -48,6 +87,11 @@ export interface ConversationSummary {
   preview: string;
 }
 
+export type SidePanelPortMessage =
+  | { type: 'TEXT_SELECTION_UPDATED'; selection: TextSelectionContext | null }
+  | { type: 'REGION_CAPTURE_READY'; capture: RegionCaptureAttachment }
+  | { type: 'REGION_CAPTURE_STATE'; active: boolean; error?: string };
+
 export type ExtensionRuntimeMessage =
   | { type: 'GET_STATUS' }
   | { type: 'SHARE_ACTIVE_TAB' }
@@ -58,9 +102,22 @@ export type ExtensionRuntimeMessage =
   | { type: 'PAIR_WITH_CODE'; code: string }
   | { type: 'UNPAIR' }
   | { type: 'RECONNECT_BRIDGE' }
+  | { type: 'START_REGION_CAPTURE' }
+  | { type: 'CANCEL_REGION_CAPTURE' }
   | { type: 'OVERLAY_SHOW'; label?: string }
   | { type: 'OVERLAY_HIDE' }
-  | { type: 'OVERLAY_ACTION'; action: 'click' | 'focus'; x: number; y: number };
+  | { type: 'OVERLAY_ACTION'; action: 'click' | 'focus'; x: number; y: number }
+  | { type: 'OVERLAY_START_REGION_CAPTURE' }
+  | { type: 'OVERLAY_CANCEL_REGION_CAPTURE' }
+  | { type: 'OVERLAY_ENABLE_SELECTION_TRACKING'; enabled: boolean }
+  | { type: 'PAGE_SELECTION_CHANGED'; text: string; url: string; title: string }
+  | {
+      type: 'REGION_CAPTURE_SELECTED';
+      rect: RegionCaptureRect;
+      url: string;
+      title: string;
+    }
+  | { type: 'REGION_CAPTURE_CANCELLED' };
 
 export interface ExtensionActionResponse {
   ok: boolean;

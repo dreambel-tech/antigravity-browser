@@ -12,7 +12,10 @@ import {
   type ExtensionActionResponse,
   type ExtensionRuntimeMessage,
   type ExtensionStatus,
+  type RegionCaptureAttachment,
   STORAGE_CHAT_FONT_SIZE_KEY,
+  type SidePanelPortMessage,
+  type TextSelectionContext,
 } from '../../shared/messages';
 import { ConversationDrawer } from '../ConversationDrawer';
 import { MessageStream } from '../MessageStream';
@@ -76,8 +79,13 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [chatFontSize, setChatFontSize] = useState<number>(DEFAULT_CHAT_FONT_SIZE);
+  const [liveSelection, setLiveSelection] = useState<TextSelectionContext | null>(null);
+  const [regionCaptures, setRegionCaptures] = useState<RegionCaptureAttachment[]>([]);
+  const [isCapturingRegion, setIsCapturingRegion] = useState(false);
+  const [captureError, setCaptureError] = useState<string | null>(null);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const dismissedSelectionKeyRef = useRef<string | null>(null);
   const chat = useSidePanelBridge(status.paired);
 
   const refreshStatus = useCallback(async () => {
@@ -130,6 +138,31 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
       try {
         const nextPort = chrome.runtime.connect({ name: SIDE_PANEL_PORT_NAME });
         port = nextPort;
+        nextPort.onMessage.addListener((rawMsg: unknown) => {
+          if (disposed || typeof rawMsg !== 'object' || rawMsg === null) {
+            return;
+          }
+          const msg = rawMsg as SidePanelPortMessage;
+          if (msg.type === 'TEXT_SELECTION_UPDATED') {
+            if (!msg.selection) {
+              dismissedSelectionKeyRef.current = null;
+              setLiveSelection(null);
+              return;
+            }
+            const key = `${msg.selection.tabId}:${msg.selection.text}`;
+            if (dismissedSelectionKeyRef.current === key) {
+              return;
+            }
+            dismissedSelectionKeyRef.current = null;
+            setLiveSelection(msg.selection);
+          } else if (msg.type === 'REGION_CAPTURE_READY') {
+            setRegionCaptures((prev) => [...prev, msg.capture].slice(-4));
+            setCaptureError(null);
+          } else if (msg.type === 'REGION_CAPTURE_STATE') {
+            setIsCapturingRegion(msg.active);
+            setCaptureError(msg.error ?? null);
+          }
+        });
         nextPort.onDisconnect.addListener(() => {
           if (port === nextPort) {
             port = null;
@@ -314,6 +347,36 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
     }
   };
 
+  const handleDismissSelection = () => {
+    if (liveSelection) {
+      dismissedSelectionKeyRef.current = `${liveSelection.tabId}:${liveSelection.text}`;
+    }
+    setLiveSelection(null);
+  };
+
+  const handleRemoveCapture = (captureId: string) => {
+    setRegionCaptures((prev) => prev.filter((item) => item.id !== captureId));
+  };
+
+  const handleStartRegionCapture = async () => {
+    setCaptureError(null);
+    setIsCapturingRegion(true);
+    const response = await sendExtensionMessage({ type: 'START_REGION_CAPTURE' });
+    if (response.ok) {
+      if (response.status) {
+        setStatus(response.status);
+      }
+    } else {
+      setIsCapturingRegion(false);
+      setCaptureError(response.error ?? t('sidePanel.captureFailed'));
+    }
+  };
+
+  const handleCancelRegionCapture = async () => {
+    setIsCapturingRegion(false);
+    await sendExtensionMessage({ type: 'CANCEL_REGION_CAPTURE' });
+  };
+
   const handleSendPrompt = async (content: string) => {
     setIsHistoryOpen(false);
     const latest = await sendExtensionMessage({ type: 'GET_STATUS' });
@@ -322,7 +385,20 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
     if (latest.ok && latest.status) {
       setStatus(latest.status);
     }
-    chat.sendMessage(content, currentTabs);
+    const selectionToSend = liveSelection;
+    const capturesToSend = regionCaptures;
+    const sent = chat.sendMessage(content, currentTabs, {
+      textSelection: selectionToSend,
+      imageCaptures: capturesToSend,
+    });
+    if (sent) {
+      if (selectionToSend) {
+        dismissedSelectionKeyRef.current = `${selectionToSend.tabId}:${selectionToSend.text}`;
+      }
+      setLiveSelection(null);
+      setRegionCaptures([]);
+      setCaptureError(null);
+    }
   };
 
   const activeCapsuleLabel =
@@ -538,10 +614,39 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             </div>
           ) : null}
 
-          {chat.chatError ? (
-            <p className="side-panel-app__error" role="alert">
-              {chat.chatError}
-            </p>
+          {isCapturingRegion ? (
+            <div className="side-panel-app__capture-banner" role="status">
+              <span className="side-panel-app__capture-banner-left">
+                <Icon name="crop" size={16} />
+                <span>{t('sidePanel.captureActiveHint')}</span>
+              </span>
+              <button
+                type="button"
+                className="side-panel-app__capture-cancel"
+                onClick={() => void handleCancelRegionCapture()}
+              >
+                {t('actions.cancelCapture')}
+              </button>
+            </div>
+          ) : null}
+
+          {captureError || chat.chatError ? (
+            <div className="side-panel-app__error" role="alert">
+              <span className="side-panel-app__error-text">
+                {captureError ?? chat.chatError}
+              </span>
+              <button
+                type="button"
+                className="side-panel-app__error-close"
+                aria-label="Dismiss error"
+                onClick={() => {
+                  setCaptureError(null);
+                  chat.clearChatError();
+                }}
+              >
+                <Icon name="close" size={14} />
+              </button>
+            </div>
           ) : null}
 
           <PromptComposer
@@ -554,12 +659,18 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             isBusy={isBusy}
             activeTabShared={status.activeTabShared}
             sharedTabs={status.sharedTabs}
+            textSelection={liveSelection}
+            regionCaptures={regionCaptures}
+            isCapturingRegion={isCapturingRegion}
             models={chat.models}
             selectedModel={chat.selectedModel}
             onSelectModel={chat.setSelectedModel}
             onToggleActiveTabShare={() => void handleToggleActiveTabShare()}
             onUnshareTab={(tabId) => void handleUnshareTab(tabId)}
             onUnshareAllTabs={() => void handleUnshareAllTabs()}
+            onDismissSelection={handleDismissSelection}
+            onRemoveCapture={handleRemoveCapture}
+            onStartRegionCapture={() => void handleStartRegionCapture()}
             onSelectQuickPrompt={(prompt) => void handleSendPrompt(prompt)}
             onSubmit={(prompt) => void handleSendPrompt(prompt)}
             onStop={() => void handleEmergencyStop()}

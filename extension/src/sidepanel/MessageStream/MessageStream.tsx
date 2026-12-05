@@ -163,7 +163,35 @@ export function MessageStream({
                 className={`message-stream__item message-stream__item--${message.role}`}
               >
                 {message.role === 'user' ? (
-                  <p className="message-stream__user-bubble">{message.content}</p>
+                  <>
+                    {message.attachments && message.attachments.length > 0 ? (
+                      <div className="message-stream__user-attachments">
+                        {message.attachments.map((att, attIdx) => (
+                          <span
+                            key={`${message.id}-att-${attIdx}`}
+                            className={`message-stream__attachment-chip${
+                              att.kind === 'image'
+                                ? ' message-stream__attachment-chip--image'
+                                : ''
+                            }`}
+                            title={att.preview || att.label}
+                          >
+                            {att.kind === 'image' && att.dataUrl ? (
+                              <img
+                                className="message-stream__attachment-thumb"
+                                src={att.dataUrl}
+                                alt=""
+                              />
+                            ) : (
+                              <Icon name="format_quote" size={13} />
+                            )}
+                            <span>{att.label}</span>
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                    <p className="message-stream__user-bubble">{message.content}</p>
+                  </>
                 ) : (
                   <div className="message-stream__assistant-block">
                     {isActiveStream ? (

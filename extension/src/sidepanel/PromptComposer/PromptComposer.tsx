@@ -8,7 +8,12 @@ import {
 } from 'react';
 import { Icon } from '../../components/Icon';
 import { t } from '../../i18n';
-import type { ModelOption, SharedTabSummary } from '../../shared/messages';
+import type {
+  ModelOption,
+  RegionCaptureAttachment,
+  SharedTabSummary,
+  TextSelectionContext,
+} from '../../shared/messages';
 import { EffortSlider } from './EffortSlider';
 import {
   type ModelFamily,
@@ -29,15 +34,30 @@ export interface PromptComposerProps {
   isBusy: boolean;
   activeTabShared: boolean;
   sharedTabs: SharedTabSummary[];
+  textSelection: TextSelectionContext | null;
+  regionCaptures: RegionCaptureAttachment[];
+  isCapturingRegion: boolean;
   models: ModelOption[];
   selectedModel: string;
   onSelectModel: (modelId: string) => void;
   onToggleActiveTabShare: () => void;
   onUnshareTab: (tabId: number) => void;
   onUnshareAllTabs: () => void;
+  onDismissSelection: () => void;
+  onRemoveCapture: (captureId: string) => void;
+  onStartRegionCapture: () => void;
   onSelectQuickPrompt: (prompt: string) => void;
   onSubmit: (content: string) => void;
   onStop: () => void;
+}
+
+function tryHostname(rawUrl: string): string {
+  if (!rawUrl) return '';
+  try {
+    return new URL(rawUrl).hostname;
+  } catch {
+    return '';
+  }
 }
 
 export function PromptComposer({
@@ -50,12 +70,18 @@ export function PromptComposer({
   isBusy,
   activeTabShared,
   sharedTabs,
+  textSelection,
+  regionCaptures,
+  isCapturingRegion,
   models,
   selectedModel,
   onSelectModel,
   onToggleActiveTabShare,
   onUnshareTab,
   onUnshareAllTabs,
+  onDismissSelection,
+  onRemoveCapture,
+  onStartRegionCapture,
   onSelectQuickPrompt,
   onSubmit,
   onStop,
@@ -139,6 +165,7 @@ export function PromptComposer({
 
   const inputDisabled = disabled || !isConnected;
   const showStopButton = isStreaming || isAgentActive;
+  const hasAttachments = Boolean(textSelection) || regionCaptures.length > 0;
 
   const activeVariantIdx = useMemo(() => {
     if (!activeVariant || activeFamily.variants.length === 0) {
@@ -216,6 +243,92 @@ export function PromptComposer({
         className={`prompt-composer__card${lit ? ' en-rim' : ''}`}
         onSubmit={handleSubmit}
       >
+        {hasAttachments ? (
+          <div className="prompt-composer__attachments">
+            {textSelection ? (
+              <div className="prompt-composer__context-pill">
+                <span
+                  className="prompt-composer__context-pill-body"
+                  tabIndex={0}
+                >
+                  <Icon name="format_quote" size={14} />
+                  <span>{t('sidePanel.textSelectionBadge')}</span>
+                </span>
+                <button
+                  type="button"
+                  className="prompt-composer__context-pill-close"
+                  aria-label={t('actions.removeSelectionAria')}
+                  title={t('actions.removeSelectionAria')}
+                  onClick={onDismissSelection}
+                >
+                  <Icon name="close" size={14} />
+                </button>
+                <div
+                  className="prompt-composer__preview-tooltip"
+                  role="tooltip"
+                >
+                  <p className="prompt-composer__preview-quote">
+                    {`“${textSelection.text.trim().slice(0, 260)}”`}
+                  </p>
+                  {tryHostname(textSelection.url) ? (
+                    <span className="prompt-composer__preview-meta">
+                      {tryHostname(textSelection.url)}
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            {regionCaptures.map((cap, idx) => {
+              const label =
+                regionCaptures.length > 1
+                  ? `${t('sidePanel.regionCaptureBadge')} ${idx + 1}`
+                  : t('sidePanel.regionCaptureBadge');
+              const host = tryHostname(cap.url);
+              return (
+                <div
+                  key={cap.id}
+                  className="prompt-composer__context-pill prompt-composer__context-pill--image"
+                >
+                  <span
+                    className="prompt-composer__context-pill-body"
+                    tabIndex={0}
+                  >
+                    <img
+                      className="prompt-composer__context-thumb"
+                      src={cap.dataUrl}
+                      alt=""
+                    />
+                    <span>{label}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="prompt-composer__context-pill-close"
+                    aria-label={t('actions.removeCaptureAria')}
+                    title={t('actions.removeCaptureAria')}
+                    onClick={() => onRemoveCapture(cap.id)}
+                  >
+                    <Icon name="close" size={14} />
+                  </button>
+                  <div
+                    className="prompt-composer__preview-tooltip prompt-composer__preview-tooltip--image"
+                    role="tooltip"
+                  >
+                    <img
+                      className="prompt-composer__preview-img"
+                      src={cap.dataUrl}
+                      alt={cap.title || label}
+                    />
+                    <span className="prompt-composer__preview-meta">
+                      {`${cap.width}×${cap.height}${host ? ` · ${host}` : ''}`}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+
         <textarea
           ref={textareaRef}
           className="prompt-composer__input"
@@ -226,7 +339,9 @@ export function PromptComposer({
           placeholder={t(
             isReadOnly
               ? 'sidePanel.continuePlaceholder'
-              : 'sidePanel.composerPlaceholder'
+              : hasAttachments
+                ? 'sidePanel.selectionPlaceholder'
+                : 'sidePanel.composerPlaceholder'
           )}
           aria-label={t('sidePanel.composerAriaLabel')}
           disabled={inputDisabled}
@@ -278,6 +393,22 @@ export function PromptComposer({
                         className="prompt-composer__check prompt-composer__check--active"
                       />
                     ) : null}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="prompt-composer__popover-item"
+                    role="menuitem"
+                    disabled={isBusy || isCapturingRegion}
+                    onClick={() => {
+                      setOpenPopover(null);
+                      onStartRegionCapture();
+                    }}
+                  >
+                    <span className="prompt-composer__popover-item-left">
+                      <Icon name="crop" size={17} />
+                      <span>{t('actions.captureRegion')}</span>
+                    </span>
                   </button>
 
                   <div className="prompt-composer__popover-divider" />
