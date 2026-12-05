@@ -359,12 +359,15 @@ function formatAxSnapshot(
 
   const refMap = new Map<string, number>();
   const lines: string[] = [];
+  const visited = new Set<string>();
+  const MAX_AX_DEPTH = 64;
   let refCounter = 0;
 
   const visit = (nodeId: string, depth: number) => {
-    if (lines.length >= maxNodes) {
+    if (lines.length >= maxNodes || depth > MAX_AX_DEPTH || visited.has(nodeId)) {
       return;
     }
+    visited.add(nodeId);
     const node = nodeById.get(nodeId);
     if (!node) {
       return;

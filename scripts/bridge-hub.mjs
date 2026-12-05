@@ -11,6 +11,7 @@
  * Zero third-party dependencies (Node.js built-ins only).
  */
 
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -42,6 +43,182 @@ const DEFAULT_TOOL_TIMEOUT_MS = 30_000;
 const MAX_HTTP_BODY_BYTES = 1024 * 1024;
 const MAX_PAIR_BODY_BYTES = 4096;
 const EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/([a-p]{32})$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f]/;
+
+export const SAFE_DIRECT_OPEN_EXTENSIONS = new Set([
+  '.mp4',
+  '.mov',
+  '.webm',
+  '.mkv',
+  '.avi',
+  '.mp3',
+  '.wav',
+  '.flac',
+  '.m4a',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.svg',
+  '.bmp',
+  '.pdf',
+  '.md',
+  '.markdown',
+  '.txt',
+  '.rtf',
+  '.csv',
+  '.tsv',
+  '.json',
+  '.jsonc',
+  '.yaml',
+  '.yml',
+  '.xml',
+  '.fcpxml',
+  '.toml',
+  '.ini',
+  '.log',
+  '.html',
+  '.htm',
+  '.css',
+  '.scss',
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.py',
+  '.rs',
+  '.go',
+  '.java',
+  '.kt',
+  '.swift',
+  '.c',
+  '.cpp',
+  '.h',
+  '.hpp',
+  '.sql',
+  '.graphql',
+]);
+
+/**
+ * Safely opens a local non-executable file or reveals executables/folders in the OS file manager.
+ * @param {unknown} rawPath
+ * @param {{
+ *   reveal?: boolean,
+ *   platform?: string,
+ *   spawnFn?: typeof spawn,
+ *   statSyncFn?: typeof fs.statSync,
+ * }} [options]
+ * @returns {{ ok: boolean, path?: string, action?: 'opened' | 'revealed', error?: string, message?: string }}
+ */
+export function openLocalFileSafe(
+  rawPath,
+  {
+    reveal = false,
+    platform = process.platform,
+    spawnFn = spawn,
+    statSyncFn = fs.statSync,
+  } = {}
+) {
+  if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+    return {
+      ok: false,
+      error: 'INVALID_PATH',
+      message: 'Local file path is required.',
+    };
+  }
+
+  let candidate = rawPath.trim();
+  if (CONTROL_CHAR_RE.test(candidate)) {
+    return {
+      ok: false,
+      error: 'INVALID_PATH',
+      message: 'Local file path contains control characters.',
+    };
+  }
+
+  if (/^file:\/\//i.test(candidate)) {
+    try {
+      const parsedUrl = new URL(candidate);
+      parsedUrl.hash = '';
+      candidate = fileURLToPath(parsedUrl);
+    } catch {
+      return {
+        ok: false,
+        error: 'INVALID_PATH',
+        message: 'Invalid local file URL.',
+      };
+    }
+  }
+
+  const resolvedPath = path.resolve(candidate);
+  let stats;
+  try {
+    stats = statSyncFn(resolvedPath);
+  } catch {
+    return {
+      ok: false,
+      error: 'FILE_NOT_FOUND',
+      message: 'Local file does not exist.',
+    };
+  }
+
+  const ext = path.extname(resolvedPath).toLowerCase();
+  const shouldReveal =
+    Boolean(reveal) || stats.isDirectory() || !SAFE_DIRECT_OPEN_EXTENSIONS.has(ext);
+
+  try {
+    const spawnOpts = {
+      shell: false,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    };
+    let child;
+    if (platform === 'win32') {
+      if (shouldReveal) {
+        child = spawnFn(
+          'explorer.exe',
+          stats.isDirectory() ? [resolvedPath] : [`/select,${resolvedPath}`],
+          spawnOpts
+        );
+      } else {
+        child = spawnFn(
+          'rundll32.exe',
+          ['url.dll,FileProtocolHandler', resolvedPath],
+          spawnOpts
+        );
+      }
+    } else if (platform === 'darwin') {
+      child = spawnFn(
+        'open',
+        shouldReveal && !stats.isDirectory() ? ['-R', resolvedPath] : [resolvedPath],
+        spawnOpts
+      );
+    } else {
+      child = spawnFn(
+        'xdg-open',
+        [shouldReveal && !stats.isDirectory() ? path.dirname(resolvedPath) : resolvedPath],
+        spawnOpts
+      );
+    }
+    child?.on?.('error', () => {});
+    child?.unref?.();
+    return {
+      ok: true,
+      path: resolvedPath,
+      action: shouldReveal ? 'revealed' : 'opened',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'OPEN_FAILED',
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
 
 /**
  * Constant-time string comparison safe against empty or mismatched-length inputs.
@@ -211,6 +388,7 @@ function mapToolErrorStatus(errorCode) {
  *   lsAddress?: string | null,
  *   csrfToken?: string | null,
  *   fetchImpl?: typeof fetch,
+ *   openLocalFileFn?: typeof openLocalFileSafe,
  * }} [options]
  */
 export function createBridgeHubServer({
@@ -227,6 +405,7 @@ export function createBridgeHubServer({
   lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || null,
   csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || null,
   fetchImpl = globalThis.fetch,
+  openLocalFileFn = openLocalFileSafe,
 } = {}) {
   const hubFilePath = path.join(stateDir, 'hub.json');
   const pairingFilePath = path.join(stateDir, 'pairing.json');
@@ -1263,6 +1442,24 @@ export function createBridgeHubServer({
           );
           void abortActiveChatTurn();
           broadcastToSidepanels({ type: 'user_takeover' });
+          return;
+        }
+
+        if (msg?.type === 'open_local_file') {
+          void Promise.resolve(
+            openLocalFileFn(msg.path, { reveal: Boolean(msg.reveal) })
+          )
+            .then((result) => {
+              ws.sendJson({ type: 'open_local_file_result', ...result });
+            })
+            .catch((err) => {
+              ws.sendJson({
+                type: 'open_local_file_result',
+                ok: false,
+                error: 'OPEN_FAILED',
+                message: err instanceof Error ? err.message : String(err),
+              });
+            });
         }
       }
     });

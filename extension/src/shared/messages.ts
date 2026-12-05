@@ -1,5 +1,6 @@
 export const STORAGE_TOKEN_KEY = 'antigravityExtensionToken';
 export const STORAGE_MODEL_KEY = 'antigravitySelectedModel';
+export const STORAGE_CHAT_FONT_SIZE_KEY = 'antigravityChatFontSize';
 
 export interface ModelOption {
   id: string;

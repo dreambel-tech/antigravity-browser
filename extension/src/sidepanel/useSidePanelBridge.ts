@@ -39,6 +39,8 @@ export interface UseSidePanelBridgeResult {
   refreshConversations: () => void;
   selectConversation: (conversationId: string, source: 'cli' | 'app') => void;
   startNewConversation: () => void;
+  openLocalFile: (filePath: string, reveal?: boolean) => boolean;
+  reconnect: () => void;
   clearChatError: () => void;
 }
 
@@ -167,6 +169,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
 
   const socketRef = useRef<WebSocket | null>(null);
   const streamingMsgIdRef = useRef<string | null>(null);
+  const reconnectNowRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (typeof chrome === 'undefined' || !chrome.storage?.local) {
@@ -501,10 +504,28 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
       });
     };
 
+    reconnectNowRef.current = () => {
+      if (disposed) return;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      const existing = socketRef.current;
+      if (
+        existing &&
+        (existing.readyState === WebSocket.OPEN ||
+          existing.readyState === WebSocket.CONNECTING)
+      ) {
+        return;
+      }
+      void connect();
+    };
+
     void connect();
 
     return () => {
       disposed = true;
+      reconnectNowRef.current = null;
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);
       }
@@ -580,6 +601,16 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
     sendPayload({ type: 'new_conversation' });
   }, [sendPayload]);
 
+  const openLocalFile = useCallback(
+    (filePath: string, reveal = false): boolean =>
+      sendPayload({ type: 'open_local_file', path: filePath, reveal: Boolean(reveal) }),
+    [sendPayload]
+  );
+
+  const reconnect = useCallback(() => {
+    reconnectNowRef.current?.();
+  }, []);
+
   const clearChatError = useCallback(() => {
     setChatError(null);
   }, []);
@@ -602,6 +633,8 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
     refreshConversations,
     selectConversation,
     startNewConversation,
+    openLocalFile,
+    reconnect,
     clearChatError,
   };
 }

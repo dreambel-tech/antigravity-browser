@@ -11,6 +11,7 @@ export interface MessageStreamProps {
   isReadOnly: boolean;
   isConnected: boolean;
   onReconnect: () => void;
+  onOpenLocalFile?: (filePath: string, reveal?: boolean) => void;
 }
 
 function getStepDisplayText(step: ChatToolStep): string {
@@ -57,6 +58,7 @@ export function MessageStream({
   isReadOnly,
   isConnected,
   onReconnect,
+  onOpenLocalFile,
 }: MessageStreamProps) {
   const endRef = useRef<HTMLDivElement | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -271,7 +273,10 @@ export function MessageStream({
 
                     {message.content ? (
                       <div className="message-stream__assistant-text">
-                        <MarkdownText content={message.content} />
+                        <MarkdownText
+                          content={message.content}
+                          onOpenLocalFile={onOpenLocalFile}
+                        />
                       </div>
                     ) : null}
                   </div>

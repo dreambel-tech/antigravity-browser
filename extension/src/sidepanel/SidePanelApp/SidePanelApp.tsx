@@ -1,10 +1,18 @@
-import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  type CSSProperties,
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import { Icon } from '../../components/Icon';
 import { t } from '../../i18n';
-import type {
-  ExtensionActionResponse,
-  ExtensionRuntimeMessage,
-  ExtensionStatus,
+import {
+  type ExtensionActionResponse,
+  type ExtensionRuntimeMessage,
+  type ExtensionStatus,
+  STORAGE_CHAT_FONT_SIZE_KEY,
 } from '../../shared/messages';
 import { ConversationDrawer } from '../ConversationDrawer';
 import { MessageStream } from '../MessageStream';
@@ -27,6 +35,16 @@ const DEFAULT_STATUS: ExtensionStatus = {
 };
 
 const SIDE_PANEL_PORT_NAME = 'antigravity-sidepanel';
+const DEFAULT_CHAT_FONT_SIZE = 16;
+const MIN_CHAT_FONT_SIZE = 13;
+const MAX_CHAT_FONT_SIZE = 20;
+
+function clampChatFontSize(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return DEFAULT_CHAT_FONT_SIZE;
+  }
+  return Math.min(MAX_CHAT_FONT_SIZE, Math.max(MIN_CHAT_FONT_SIZE, Math.round(raw)));
+}
 
 function sendExtensionMessage(
   message: ExtensionRuntimeMessage
@@ -57,6 +75,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   const [isBusy, setIsBusy] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
+  const [chatFontSize, setChatFontSize] = useState<number>(DEFAULT_CHAT_FONT_SIZE);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
   const chat = useSidePanelBridge(status.paired);
@@ -71,6 +90,32 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   useEffect(() => {
     void refreshStatus();
   }, [refreshStatus]);
+
+  useEffect(() => {
+    if (typeof chrome === 'undefined' || !chrome.storage?.local) {
+      return;
+    }
+    void chrome.storage.local
+      .get(STORAGE_CHAT_FONT_SIZE_KEY)
+      .then((stored) => {
+        if (stored && STORAGE_CHAT_FONT_SIZE_KEY in stored) {
+          setChatFontSize(clampChatFontSize(stored[STORAGE_CHAT_FONT_SIZE_KEY]));
+        }
+      })
+      .catch(() => {
+        // Keep default font size when storage is unavailable.
+      });
+  }, []);
+
+  const updateChatFontSize = useCallback((next: number) => {
+    const clamped = clampChatFontSize(next);
+    setChatFontSize(clamped);
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      void chrome.storage.local
+        .set({ [STORAGE_CHAT_FONT_SIZE_KEY]: clamped })
+        .catch(() => {});
+    }
+  }, []);
 
   useEffect(() => {
     if (typeof chrome === 'undefined' || !chrome.runtime?.connect) {
@@ -132,8 +177,9 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
 
   useEffect(() => {
     if (!isMenuOpen) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (menuRef.current && (!target || !menuRef.current.contains(target))) {
         setIsMenuOpen(false);
       }
     };
@@ -142,11 +188,18 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
         setIsMenuOpen(false);
       }
     };
-    document.addEventListener('mousedown', handlePointerDown);
+    const handleWindowBlur = () => {
+      setIsMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', handlePointerDown, { capture: true });
     document.addEventListener('keydown', handleEscape);
+    window.addEventListener('blur', handleWindowBlur);
     return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('pointerdown', handlePointerDown, {
+        capture: true,
+      });
       document.removeEventListener('keydown', handleEscape);
+      window.removeEventListener('blur', handleWindowBlur);
     };
   }, [isMenuOpen]);
 
@@ -203,6 +256,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
 
   const handleReconnect = async () => {
     setIsBusy(true);
+    chat.reconnect();
     try {
       const response = await sendExtensionMessage({ type: 'RECONNECT_BRIDGE' });
       if (response.ok && response.status) {
@@ -261,6 +315,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   };
 
   const handleSendPrompt = async (content: string) => {
+    setIsHistoryOpen(false);
     const latest = await sendExtensionMessage({ type: 'GET_STATUS' });
     const currentTabs =
       latest.ok && latest.status ? latest.status.sharedTabs : status.sharedTabs;
@@ -279,7 +334,10 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   const isConnected = status.bridgeConnected && chat.wsConnected;
 
   return (
-    <main className="side-panel-app">
+    <main
+      className="side-panel-app"
+      style={{ '--chat-font-size': `${chatFontSize}px` } as CSSProperties}
+    >
       {status.paired ? (
         <header className="side-panel-app__topbar">
           <div className="side-panel-app__topbar-actions">
@@ -331,6 +389,42 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
 
               {isMenuOpen ? (
                 <div className="side-panel-app__menu-popover" role="menu">
+                  <div className="side-panel-app__menu-setting" role="group" aria-label={t('settings.textSize')}>
+                    <span className="side-panel-app__menu-item-left">
+                      <Icon name="format_size" size={17} />
+                      <span>{t('settings.textSize')}</span>
+                    </span>
+                    <div className="side-panel-app__size-stepper">
+                      <button
+                        type="button"
+                        className="side-panel-app__size-btn"
+                        aria-label={t('settings.decreaseTextSize')}
+                        disabled={chatFontSize <= MIN_CHAT_FONT_SIZE}
+                        onClick={() => updateChatFontSize(chatFontSize - 1)}
+                      >
+                        <Icon name="remove" size={15} />
+                      </button>
+                      <button
+                        type="button"
+                        className="side-panel-app__size-value"
+                        title={t('settings.resetTextSize')}
+                        disabled={chatFontSize === DEFAULT_CHAT_FONT_SIZE}
+                        onClick={() => updateChatFontSize(DEFAULT_CHAT_FONT_SIZE)}
+                      >
+                        {chatFontSize}px
+                      </button>
+                      <button
+                        type="button"
+                        className="side-panel-app__size-btn"
+                        aria-label={t('settings.increaseTextSize')}
+                        disabled={chatFontSize >= MAX_CHAT_FONT_SIZE}
+                        onClick={() => updateChatFontSize(chatFontSize + 1)}
+                      >
+                        <Icon name="add" size={15} />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="side-panel-app__menu-divider" />
                   <button
                     type="button"
                     className="side-panel-app__menu-item"
@@ -414,21 +508,22 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
                 chat.selectConversation(id, source);
                 setIsHistoryOpen(false);
               }}
-              onNewChat={() => {
-                chat.startNewConversation();
-                setIsHistoryOpen(false);
-              }}
               onClose={() => setIsHistoryOpen(false)}
             />
-          ) : null}
-
-          <MessageStream
-            messages={chat.messages}
-            isStreaming={chat.isStreaming}
-            isReadOnly={chat.isReadOnly}
-            isConnected={isConnected}
-            onReconnect={() => void handleReconnect()}
-          />
+          ) : (
+            <MessageStream
+              messages={chat.messages}
+              isStreaming={chat.isStreaming}
+              isReadOnly={chat.isReadOnly}
+              isConnected={isConnected}
+              onReconnect={() => void handleReconnect()}
+              onOpenLocalFile={(filePath, reveal) => {
+                if (!chat.openLocalFile(filePath, reveal)) {
+                  void navigator.clipboard?.writeText?.(filePath).catch(() => {});
+                }
+              }}
+            />
+          )}
 
           {status.activeAction && !chat.isStreaming ? (
             <div className="side-panel-app__live-capsule">

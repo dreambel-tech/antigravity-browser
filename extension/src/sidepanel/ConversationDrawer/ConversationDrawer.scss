@@ -1,11 +1,11 @@
 .conversation-drawer {
+  margin-top: 44px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: var(--s-3);
-  max-height: 280px;
-  overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-color: var(--tonal-hover) transparent;
   padding: var(--s-3);
   border-radius: var(--r-lg);
   background-color: var(--elevated);
@@ -17,39 +17,36 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--s-2);
+    flex: none;
   }
 
-  &__new-button {
-    appearance: none;
-    height: 32px;
-    padding: 0 var(--s-3);
-    border: 0;
-    border-radius: var(--r-pill);
-    background-color: var(--ink);
-    color: var(--canvas);
-    font-size: 13px;
-    font-weight: 500;
-    cursor: pointer;
-
-    &:active {
-      transform: scale(0.97);
-    }
+  &__title {
+    margin: 0;
+    padding-left: var(--s-1);
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink);
   }
 
   &__close-button {
     appearance: none;
-    height: 32px;
-    padding: 0 var(--s-3);
+    width: 28px;
+    height: 28px;
+    padding: 0;
     border: 0;
     border-radius: var(--r-pill);
-    background-color: var(--tonal);
+    background: transparent;
     color: var(--ink-2);
-    font-size: 13px;
-    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     cursor: pointer;
+    transition:
+      background var(--dur-micro) var(--ease-standard),
+      color var(--dur-micro) var(--ease-standard);
 
     &:hover {
-      background-color: var(--tonal-hover);
+      background-color: var(--tonal);
       color: var(--ink);
     }
   }
@@ -63,6 +60,11 @@
   }
 
   &__groups {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--tonal-hover) transparent;
     display: flex;
     flex-direction: column;
     gap: var(--s-3);

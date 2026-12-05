@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { createBridgeHubServer } from '../scripts/bridge-hub.mjs';
+import { createBridgeHubServer, openLocalFileSafe } from '../scripts/bridge-hub.mjs';
 import { ensureBridgeHub, handleRpcMessage } from '../scripts/mcp-server.mjs';
 import { computeAcceptKey, upgradeToWebSocket } from '../scripts/shared/ws-server.mjs';
 
@@ -1214,6 +1214,109 @@ test('Bridge Hub humanizes call_mcp_tool steps, hides internal schema reads, and
 
     spWs.close();
     extWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('openLocalFileSafe opens safe media/project files, reveals executables, and rejects missing paths', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-browser-openfile-'));
+  const mp4File = path.join(tmpDir, 'video.mp4');
+  const exeFile = path.join(tmpDir, 'installer.exe');
+  fs.writeFileSync(mp4File, 'mp4');
+  fs.writeFileSync(exeFile, 'exe');
+
+  try {
+    const calls = [];
+    const mockSpawn = (cmd, args, opts) => {
+      calls.push({ cmd, args, opts });
+      return { on() {}, unref() {} };
+    };
+
+    const mediaRes = openLocalFileSafe(`file:///${mp4File.replace(/\\/g, '/')}#L1`, {
+      platform: 'win32',
+      spawnFn: mockSpawn,
+    });
+    assert.equal(mediaRes.ok, true);
+    assert.equal(mediaRes.action, 'opened');
+    assert.equal(calls[0].cmd, 'rundll32.exe');
+    assert.equal(calls[0].args[0], 'url.dll,FileProtocolHandler');
+    assert.equal(calls[0].args[1], path.resolve(mp4File));
+    assert.equal(calls[0].opts.shell, false);
+
+    const exeRes = openLocalFileSafe(exeFile, {
+      platform: 'win32',
+      spawnFn: mockSpawn,
+    });
+    assert.equal(exeRes.ok, true);
+    assert.equal(exeRes.action, 'revealed');
+    assert.equal(calls[1].cmd, 'explorer.exe');
+    assert.equal(calls[1].args[0], `/select,${path.resolve(exeFile)}`);
+
+    const missingRes = openLocalFileSafe(path.join(tmpDir, 'missing.fcpxml'), {
+      platform: 'win32',
+      spawnFn: mockSpawn,
+    });
+    assert.equal(missingRes.ok, false);
+    assert.equal(missingRes.error, 'FILE_NOT_FOUND');
+    assert.equal(calls.length, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Side Panel WS open_local_file delegates to authenticated Bridge Hub handler', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-browser-sp-file-'));
+  const received = [];
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    pingIntervalMs: 0,
+    openLocalFileFn: (targetPath, opts) => {
+      received.push({ targetPath, opts });
+      return { ok: true, path: String(targetPath), action: opts?.reveal ? 'revealed' : 'opened' };
+    },
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+
+    spWs.sendJson({
+      type: 'open_local_file',
+      path: 'C:/tmp/sample.fcpxml',
+      reveal: true,
+    });
+    const resMsg = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'open_local_file_result'
+    );
+    assert.equal(resMsg.ok, true);
+    assert.equal(resMsg.action, 'revealed');
+    assert.deepEqual(received, [
+      { targetPath: 'C:/tmp/sample.fcpxml', opts: { reveal: true } },
+    ]);
+    spWs.close();
   } finally {
     await hub.stop();
     fs.rmSync(stateDir, { recursive: true, force: true });

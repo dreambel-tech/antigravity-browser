@@ -22,6 +22,10 @@ export const en = {
   'actions.newChat': 'New chat',
   'actions.history': 'History',
   'actions.closeHistory': 'Close history',
+  'settings.textSize': 'Text size',
+  'settings.decreaseTextSize': 'Decrease chat text size',
+  'settings.increaseTextSize': 'Increase chat text size',
+  'settings.resetTextSize': 'Reset text size to default',
   'pairing.title': 'Pair with Local Bridge',
   'pairing.description':
     'Run browser_status in Antigravity to get your 6-character pairing code, then enter it below to bind this extension.',

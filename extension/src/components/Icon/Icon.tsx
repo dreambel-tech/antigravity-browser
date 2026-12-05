@@ -6,6 +6,8 @@ export type MaterialSymbolName =
   | 'edit_square'
   | 'more_horiz'
   | 'add'
+  | 'remove'
+  | 'format_size'
   | 'close'
   | 'tab'
   | 'check'
@@ -18,6 +20,7 @@ export type MaterialSymbolName =
   | 'search'
   | 'terminal'
   | 'photo_camera'
+  | 'description'
   | 'error'
   | 'progress_activity';
 

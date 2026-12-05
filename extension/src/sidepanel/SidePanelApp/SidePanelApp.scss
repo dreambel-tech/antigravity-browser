@@ -1,4 +1,5 @@
 .side-panel-app {
+  position: relative;
   height: 100vh;
   overflow: hidden;
   display: flex;
@@ -9,23 +10,56 @@
   color: var(--ink);
 
   &__topbar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 30;
     display: flex;
     align-items: center;
     justify-content: flex-end;
-    min-height: 32px;
-    flex: none;
+    padding: 10px 12px;
+    pointer-events: none;
+
+    &::before {
+      content: '';
+      position: absolute;
+      inset: 0 0 -18px 0;
+      z-index: -1;
+      pointer-events: none;
+      background: linear-gradient(
+        180deg,
+        rgba(255, 255, 255, 0.72) 0%,
+        rgba(255, 255, 255, 0.34) 55%,
+        transparent 100%
+      );
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      mask-image: linear-gradient(180deg, #000 45%, transparent 100%);
+      -webkit-mask-image: linear-gradient(180deg, #000 45%, transparent 100%);
+    }
   }
 
   &__topbar-actions {
-    display: flex;
+    pointer-events: auto;
+    display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--r-pill);
+    background: rgba(255, 255, 255, 0.68);
+    border: 1px solid rgba(22, 24, 27, 0.09);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.75),
+      0 4px 16px rgba(16, 24, 40, 0.08);
+    backdrop-filter: blur(16px) saturate(150%);
+    -webkit-backdrop-filter: blur(16px) saturate(150%);
   }
 
   &__icon-btn {
     appearance: none;
-    width: 34px;
-    height: 34px;
+    width: 32px;
+    height: 32px;
     padding: 0;
     border: 0;
     border-radius: var(--r-pill);
@@ -53,10 +87,10 @@
 
   &__menu-popover {
     position: absolute;
-    top: calc(100% + 6px);
+    top: calc(100% + 10px);
     right: 0;
     z-index: 40;
-    min-width: 205px;
+    min-width: 236px;
     padding: 6px;
     border-radius: var(--r-md);
     background-color: var(--elevated);
@@ -111,6 +145,84 @@
     align-items: center;
     gap: 8px;
     min-width: 0;
+  }
+
+  &__menu-setting {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 8px 6px 11px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink);
+  }
+
+  &__size-stepper {
+    display: inline-flex;
+    align-items: center;
+    height: 28px;
+    padding: 1px;
+    border-radius: var(--r-pill);
+    background-color: var(--surface);
+    border: 1px solid var(--hairline);
+    flex: none;
+  }
+
+  &__size-btn {
+    appearance: none;
+    width: 26px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-pill);
+    background: transparent;
+    color: var(--ink-2);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition:
+      background var(--dur-micro) var(--ease-standard),
+      color var(--dur-micro) var(--ease-standard);
+
+    &:hover:not(:disabled) {
+      background-color: var(--tonal);
+      color: var(--ink);
+    }
+
+    &:disabled {
+      opacity: 0.35;
+      cursor: default;
+    }
+  }
+
+  &__size-value {
+    appearance: none;
+    min-width: 38px;
+    height: 24px;
+    padding: 0 4px;
+    border: 0;
+    border-radius: var(--r-xs);
+    background: transparent;
+    color: var(--ink);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background var(--dur-micro) var(--ease-standard);
+
+    &:hover:not(:disabled) {
+      background-color: var(--tonal);
+    }
+
+    &:disabled {
+      cursor: default;
+    }
   }
 
   &__body {
@@ -215,13 +327,6 @@
     }
   }
 
-  &__menu-item-left {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-  }
-
   &__error {
     margin: 0;
     padding: var(--s-2) var(--s-3);
@@ -231,5 +336,28 @@
     line-height: 16px;
     color: var(--critical);
     flex: none;
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  .side-panel-app {
+    &__topbar::before {
+      background: linear-gradient(
+        180deg,
+        rgba(11, 12, 16, 0.76) 0%,
+        rgba(11, 12, 16, 0.38) 55%,
+        transparent 100%
+      );
+    }
+
+    &__topbar-actions {
+      background: rgba(30, 34, 44, 0.56);
+      border-color: rgba(255, 255, 255, 0.12);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.14),
+        0 6px 20px rgba(0, 0, 0, 0.38);
+      backdrop-filter: blur(16px) saturate(140%);
+      -webkit-backdrop-filter: blur(16px) saturate(140%);
+    }
   }
 }

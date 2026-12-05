@@ -7,7 +7,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--s-3);
-  padding: var(--s-2) 0;
+  padding: 46px 0 var(--s-2);
 
   &__readonly-banner {
     display: flex;
@@ -123,8 +123,8 @@
     border-radius: var(--r-lg);
     background-color: var(--surface);
     color: var(--ink);
-    font-size: 14.5px;
-    line-height: 22px;
+    font-size: var(--chat-font-size, 16px);
+    line-height: 1.52;
     white-space: pre-wrap;
     word-break: break-word;
   }
