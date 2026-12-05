@@ -1,4 +1,10 @@
 export const STORAGE_TOKEN_KEY = 'antigravityExtensionToken';
+export const STORAGE_MODEL_KEY = 'antigravitySelectedModel';
+
+export interface ModelOption {
+  id: string;
+  label: string;
+}
 
 export interface SharedTabSummary {
   id: number;

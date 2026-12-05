@@ -1,5 +1,4 @@
-import { type FormEvent, useCallback, useEffect, useState } from 'react';
-import { StatusBadge } from '../../components/StatusBadge';
+import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../../i18n';
 import type {
   ExtensionActionResponse,
@@ -54,7 +53,9 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [isBusy, setIsBusy] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [isMenuOpen, setIsMenuOpen] = useState(false);
 
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const chat = useSidePanelBridge(status.paired);
 
   const refreshStatus = useCallback(async () => {
@@ -69,11 +70,47 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   }, [refreshStatus]);
 
   useEffect(() => {
+    if (typeof chrome === 'undefined' || !chrome.tabs?.onActivated) {
+      return;
+    }
+    const handleTabActivated = () => {
+      void refreshStatus();
+    };
+    chrome.tabs.onActivated.addListener(handleTabActivated);
+    return () => {
+      chrome.tabs.onActivated.removeListener(handleTabActivated);
+    };
+  }, [refreshStatus]);
+
+  useEffect(() => {
+    if (!isMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        setIsMenuOpen(false);
+      }
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [isMenuOpen]);
+
+  useEffect(() => {
     if (chat.hubExtensionConnected === null) return;
     setStatus((prev) =>
       prev.bridgeConnected === chat.hubExtensionConnected
         ? prev
-        : { ...prev, bridgeConnected: chat.hubExtensionConnected ?? prev.bridgeConnected }
+        : {
+            ...prev,
+            bridgeConnected: chat.hubExtensionConnected ?? prev.bridgeConnected,
+          }
     );
   }, [chat.hubExtensionConnected]);
 
@@ -81,6 +118,18 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
     setIsBusy(true);
     try {
       const response = await sendExtensionMessage({ type: 'SHARE_ACTIVE_TAB' });
+      if (response.ok && response.status) {
+        setStatus(response.status);
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleReconnect = async () => {
+    setIsBusy(true);
+    try {
+      const response = await sendExtensionMessage({ type: 'RECONNECT_BRIDGE' });
       if (response.ok && response.status) {
         setStatus(response.status);
       }
@@ -129,6 +178,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
       if (response.ok && response.status) {
         setStatus(response.status);
         setIsHistoryOpen(false);
+        setIsMenuOpen(false);
       }
     } finally {
       setIsBusy(false);
@@ -147,73 +197,132 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
 
   const activeCapsuleLabel =
     status.activeAction ||
-    (chat.activeTool ? t('sidePanel.toolRunning', { tool: chat.activeTool.name }) : null);
+    (chat.activeTool
+      ? t('sidePanel.toolRunning', { tool: chat.activeTool.name })
+      : null);
 
-  const badgeStatus =
-    activeCapsuleLabel || chat.isStreaming
-      ? 'active'
-      : status.bridgeConnected
-        ? 'connected'
-        : 'disconnected';
-
-  const badgeLabel =
-    badgeStatus === 'active'
-      ? t('status.controlling')
-      : badgeStatus === 'connected'
-        ? t('status.bridgeConnected')
-        : t('status.bridgeDisconnected');
+  const isConnected = status.bridgeConnected && chat.wsConnected;
 
   return (
     <main className="side-panel-app">
-      <header className="side-panel-app__header">
-        <div className="side-panel-app__title-group">
-          <h1 className="side-panel-app__title">{t('app.title')}</h1>
-          <p className="side-panel-app__subtitle">{t('app.subtitle')}</p>
-        </div>
-        <div className="side-panel-app__header-right">
-          {status.paired ? (
+      {status.paired ? (
+        <header className="side-panel-app__topbar">
+          <div className="side-panel-app__topbar-actions">
             <button
               type="button"
-              className="side-panel-app__icon-pill"
+              className={`side-panel-app__icon-btn${
+                isHistoryOpen ? ' side-panel-app__icon-btn--active' : ''
+              }`}
+              aria-label={t('actions.history')}
+              title={t('actions.history')}
               onClick={() => {
+                setIsMenuOpen(false);
                 if (!isHistoryOpen) {
                   chat.refreshConversations();
                 }
                 setIsHistoryOpen((prev) => !prev);
               }}
             >
-              {t('actions.history')}
+              <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5m4-2v6l4 2"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
             </button>
-          ) : null}
-          <StatusBadge status={badgeStatus} label={badgeLabel} />
-        </div>
-      </header>
 
-      <section
-        className="side-panel-app__tab-bar"
-        aria-label={t('sidePanel.sharedGroupLabel')}
-      >
-        <div className="side-panel-app__tab-summary">
-          <span className="side-panel-app__tab-count">
-            {t('status.sharedTabsCount', { count: status.sharedTabCount })}
-          </span>
-          <span className="side-panel-app__tab-state">
-            {status.activeTabShared
-              ? t('status.activeTabShared')
-              : t('status.activeTabNotShared')}
-          </span>
-        </div>
-        <div className="side-panel-app__tab-actions">
-          <button
-            type="button"
-            className="side-panel-app__tonal-button"
-            onClick={() => void handleShareActiveTab()}
-            disabled={isBusy}
-          >
-            {t('actions.shareActiveTab')}
-          </button>
-        </div>
-      </section>
+            <button
+              type="button"
+              className="side-panel-app__icon-btn"
+              aria-label={t('actions.newChat')}
+              title={t('actions.newChat')}
+              onClick={() => {
+                setIsMenuOpen(false);
+                setIsHistoryOpen(false);
+                chat.startNewConversation();
+              }}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+
+            <div className="side-panel-app__menu-anchor" ref={menuRef}>
+              <button
+                type="button"
+                className={`side-panel-app__icon-btn${
+                  isMenuOpen ? ' side-panel-app__icon-btn--active' : ''
+                }`}
+                aria-label={t('actions.moreOptions')}
+                aria-expanded={isMenuOpen}
+                title={t('actions.moreOptions')}
+                onClick={() => setIsMenuOpen((prev) => !prev)}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="5" cy="12" r="1.6" fill="currentColor" />
+                  <circle cx="12" cy="12" r="1.6" fill="currentColor" />
+                  <circle cx="19" cy="12" r="1.6" fill="currentColor" />
+                </svg>
+              </button>
+
+              {isMenuOpen ? (
+                <div className="side-panel-app__menu-popover" role="menu">
+                  <button
+                    type="button"
+                    className="side-panel-app__menu-item"
+                    role="menuitem"
+                    disabled={isBusy}
+                    onClick={() => {
+                      setIsMenuOpen(false);
+                      void handleShareActiveTab();
+                    }}
+                  >
+                    <span>
+                      {status.activeTabShared
+                        ? t('actions.activeTabShared')
+                        : t('actions.shareActiveTab')}
+                    </span>
+                    {status.activeTabShared ? <span aria-hidden="true">✓</span> : null}
+                  </button>
+                  <button
+                    type="button"
+                    className="side-panel-app__menu-item"
+                    role="menuitem"
+                    disabled={isBusy}
+                    onClick={() => {
+                      setIsMenuOpen(false);
+                      void refreshStatus();
+                    }}
+                  >
+                    <span>{t('actions.refreshStatus')}</span>
+                  </button>
+                  <div className="side-panel-app__menu-divider" />
+                  <button
+                    type="button"
+                    className="side-panel-app__menu-item side-panel-app__menu-item--danger"
+                    role="menuitem"
+                    disabled={isBusy}
+                    onClick={() => void handleUnpair()}
+                  >
+                    <span>{t('pairing.unpair')}</span>
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </header>
+      ) : null}
 
       {!status.paired ? (
         <section className="side-panel-app__body">
@@ -275,7 +384,8 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             messages={chat.messages}
             isStreaming={chat.isStreaming}
             isReadOnly={chat.isReadOnly}
-            onSelectStarterPrompt={(prompt) => void handleSendPrompt(prompt)}
+            isConnected={isConnected}
+            onReconnect={() => void handleReconnect()}
           />
 
           {activeCapsuleLabel ? (
@@ -299,59 +409,24 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
 
           <PromptComposer
             disabled={!chat.wsConnected && !chat.isStreaming}
+            isConnected={isConnected}
             isStreaming={chat.isStreaming}
+            isAgentActive={Boolean(activeCapsuleLabel)}
             lit={chat.isStreaming && !activeCapsuleLabel}
             isReadOnly={chat.isReadOnly}
+            isBusy={isBusy}
+            activeTabShared={status.activeTabShared}
+            sharedTabCount={status.sharedTabCount}
+            models={chat.models}
+            selectedModel={chat.selectedModel}
+            onSelectModel={chat.setSelectedModel}
+            onShareActiveTab={() => void handleShareActiveTab()}
+            onSelectQuickPrompt={(prompt) => void handleSendPrompt(prompt)}
             onSubmit={(prompt) => void handleSendPrompt(prompt)}
             onStop={() => void handleEmergencyStop()}
           />
         </section>
       )}
-
-      <footer className="side-panel-app__footer">
-        <div className="side-panel-app__footer-left">
-          <button
-            type="button"
-            className="side-panel-app__text-button"
-            onClick={() => void refreshStatus()}
-            disabled={isBusy}
-          >
-            {t('actions.refreshStatus')}
-          </button>
-          {status.paired ? (
-            <>
-              <button
-                type="button"
-                className="side-panel-app__text-button"
-                onClick={chat.startNewConversation}
-                disabled={isBusy}
-              >
-                {t('actions.newChat')}
-              </button>
-              <button
-                type="button"
-                className="side-panel-app__text-button"
-                onClick={() => void handleUnpair()}
-                disabled={isBusy}
-              >
-                {t('pairing.unpair')}
-              </button>
-            </>
-          ) : null}
-        </div>
-        <button
-          type="button"
-          className="en-stop-iconbtn"
-          aria-label={t('actions.stopAriaLabel')}
-          title={t('actions.stopTakeOver')}
-          onClick={() => void handleEmergencyStop()}
-          disabled={isBusy}
-        >
-          <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">
-            <rect x="4" y="4" width="16" height="16" rx="3" fill="currentColor" />
-          </svg>
-        </button>
-      </footer>
     </main>
   );
 }

@@ -447,10 +447,11 @@ test('Bridge Hub enforces origin pinning, 6-char pairing, token auth, and MCP ta
 });
 
 class MockChatRunner extends EventEmitter {
-  constructor({ conversationId = null } = {}) {
+  constructor({ conversationId = null, model = null } = {}) {
     super();
     this.initialConversationId = conversationId;
     this.conversationId = conversationId;
+    this.model = model;
     this.running = true;
     this.busy = false;
     this.abortedCount = 0;
@@ -961,6 +962,106 @@ test('Bridge Hub resolves real ConversationService titles and preserves them on 
     const cliEntry = listMsg2.conversations.find((c) => c.id === 'conv-sidepanel-mock');
     assert.ok(cliEntry);
     assert.equal(cliEntry.title, 'Clean Human Title');
+
+    spWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('Side Panel list_models caches list and model switches restart runner preserving conversationId', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-models-ws-'));
+  const runners = [];
+  let listCalls = 0;
+
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    pingIntervalMs: 0,
+    listModelsFn: async () => {
+      listCalls += 1;
+      return [
+        { id: 'auto', label: 'Auto' },
+        { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+        { id: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Medium)' },
+      ];
+    },
+    runnerFactory: ({ conversationId, model }) => {
+      const r = new MockChatRunner({ conversationId, model });
+      runners.push(r);
+      return r;
+    },
+  });
+
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairCode = hub.getPairingCode();
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: pairCode }),
+    });
+    const pairData = await pairRes.json();
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    const authOk = await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+    assert.equal(authOk.activeModel, 'auto');
+
+    spWs.sendJson({ type: 'list_models' });
+    const modelsMsg = await nextJsonFrame(spWs, (m) => m.type === 'models_list');
+    assert.equal(modelsMsg.models.length, 3);
+    assert.equal(modelsMsg.models[1].id, 'gemini-4-neon-high');
+    assert.equal(listCalls, 1);
+
+    // Second request uses 5-min cache
+    spWs.sendJson({ type: 'list_models' });
+    await nextJsonFrame(spWs, (m) => m.type === 'models_list');
+    assert.equal(listCalls, 1);
+
+    // Turn 1 with gemini-4-neon-high
+    spWs.sendJson({
+      type: 'chat_send',
+      content: 'First turn',
+      model: 'gemini-4-neon-high',
+    });
+    const res1 = await nextJsonFrame(spWs, (m) => m.type === 'chat_result');
+    assert.equal(res1.conversationId, 'conv-sidepanel-mock');
+    assert.equal(runners.length, 1);
+    assert.equal(runners[0].model, 'gemini-4-neon-high');
+
+    // Turn 2 with same model reuses warm runner
+    spWs.sendJson({
+      type: 'chat_send',
+      content: 'Second turn same model',
+      model: 'gemini-4-neon-high',
+    });
+    await nextJsonFrame(spWs, (m) => m.type === 'chat_result');
+    assert.equal(runners.length, 1);
+
+    // Turn 3 with different model restarts runner preserving conversationId
+    spWs.sendJson({
+      type: 'chat_send',
+      content: 'Third turn new model',
+      model: 'claude-opus-5-5-medium',
+    });
+    const res3 = await nextJsonFrame(spWs, (m) => m.type === 'chat_result');
+    assert.equal(res3.conversationId, 'conv-sidepanel-mock');
+    assert.equal(runners.length, 2);
+    assert.equal(runners[1].initialConversationId, 'conv-sidepanel-mock');
+    assert.equal(runners[1].model, 'claude-opus-5-5-medium');
 
     spWs.close();
   } finally {

@@ -16,6 +16,10 @@ import { ensureAntigravityTabGroup, findAntigravityGroup } from './tab-group';
 
 const WATCHDOG_ALARM_NAME = 'antigravity-bridge-watchdog';
 
+function enableSidePanelOnActionClick(): void {
+  void chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
+}
+
 function ensureWatchdogAlarm(): void {
   chrome.alarms.get(WATCHDOG_ALARM_NAME, (existing) => {
     if (!existing) {
@@ -24,6 +28,7 @@ function ensureWatchdogAlarm(): void {
   });
 }
 
+enableSidePanelOnActionClick();
 registerCdpListeners();
 ensureWatchdogAlarm();
 void refreshPairingState().then(() => connectToBridge());
@@ -117,11 +122,13 @@ async function handleOpenSidePanel(): Promise<ExtensionStatus> {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
+  enableSidePanelOnActionClick();
   ensureWatchdogAlarm();
   void connectToBridge();
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  enableSidePanelOnActionClick();
   ensureWatchdogAlarm();
   void connectToBridge();
 });

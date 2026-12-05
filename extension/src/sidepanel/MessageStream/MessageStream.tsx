@@ -7,7 +7,8 @@ export interface MessageStreamProps {
   messages: ChatMessage[];
   isStreaming: boolean;
   isReadOnly: boolean;
-  onSelectStarterPrompt: (prompt: string) => void;
+  isConnected: boolean;
+  onReconnect: () => void;
 }
 
 type ToolHue = 'read' | 'search' | 'act';
@@ -42,19 +43,14 @@ export function MessageStream({
   messages,
   isStreaming,
   isReadOnly,
-  onSelectStarterPrompt,
+  isConnected,
+  onReconnect,
 }: MessageStreamProps) {
   const endRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages, isStreaming]);
-
-  const starters = [
-    t('sidePanel.starterInspect'),
-    t('sidePanel.starterConsole'),
-    t('sidePanel.starterScreenshot'),
-  ];
 
   return (
     <section
@@ -69,27 +65,49 @@ export function MessageStream({
         </div>
       ) : null}
 
+      {messages.length > 0 && !isConnected ? (
+        <div className="message-stream__offline-bar" role="status">
+          <span className="message-stream__offline-copy">
+            {t('sidePanel.offlineInline')}
+          </span>
+          <button
+            type="button"
+            className="message-stream__reconnect-button"
+            onClick={onReconnect}
+          >
+            {t('actions.reconnect')}
+          </button>
+        </div>
+      ) : null}
+
       {messages.length === 0 ? (
         <div className="message-stream__empty">
-          <h2 className="message-stream__empty-title">
-            {t('sidePanel.emptyTitle')}
-          </h2>
-          <p className="message-stream__empty-subtitle">
-            {t('sidePanel.emptySubtitle')}
-          </p>
-          <div className="message-stream__starters">
-            {starters.map((prompt) => (
+          {!isConnected ? (
+            <>
+              <h2 className="message-stream__empty-title">
+                {t('sidePanel.offlineTitle')}
+              </h2>
+              <p className="message-stream__empty-subtitle">
+                {t('sidePanel.offlineSubtitle')}
+              </p>
               <button
-                key={prompt}
                 type="button"
-                className="message-stream__starter-chip"
-                onClick={() => onSelectStarterPrompt(prompt)}
-                disabled={isStreaming}
+                className="message-stream__reconnect-button message-stream__reconnect-button--centered"
+                onClick={onReconnect}
               >
-                {prompt}
+                {t('actions.reconnect')}
               </button>
-            ))}
-          </div>
+            </>
+          ) : (
+            <>
+              <h2 className="message-stream__empty-title">
+                {t('sidePanel.emptyTitle')}
+              </h2>
+              <p className="message-stream__empty-subtitle">
+                {t('sidePanel.emptySubtitle')}
+              </p>
+            </>
+          )}
         </div>
       ) : (
         <div className="message-stream__list">

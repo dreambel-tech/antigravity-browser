@@ -16,7 +16,11 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AgySessionRunner } from './agy-runner.mjs';
+import {
+  AgySessionRunner,
+  listAvailableModels,
+  normalizeModelId,
+} from './agy-runner.mjs';
 import {
   DEFAULT_HUB_HOST,
   DEFAULT_HUB_PORT,
@@ -200,7 +204,8 @@ function mapToolErrorStatus(errorCode) {
  *   stateDir?: string,
  *   pingIntervalMs?: number,
  *   authTimeoutMs?: number,
- *   runnerFactory?: (opts: { conversationId?: string | null, cwd?: string }) => AgySessionRunner,
+ *   runnerFactory?: (opts: { conversationId?: string | null, model?: string | null, cwd?: string }) => AgySessionRunner,
+ *   listModelsFn?: () => Promise<Array<{ id: string, label: string }>>,
  *   appBrainDir?: string,
  *   workspaceCwd?: string,
  *   lsAddress?: string | null,
@@ -214,8 +219,9 @@ export function createBridgeHubServer({
   stateDir = path.dirname(getHubStatePath()),
   pingIntervalMs = 20_000,
   authTimeoutMs = 5_000,
-  runnerFactory = ({ conversationId, cwd }) =>
-    new AgySessionRunner({ conversationId, cwd }),
+  runnerFactory = ({ conversationId, model, cwd }) =>
+    new AgySessionRunner({ conversationId, model, cwd }),
+  listModelsFn = () => listAvailableModels(),
   appBrainDir,
   workspaceCwd = process.cwd(),
   lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || null,
@@ -240,6 +246,12 @@ export function createBridgeHubServer({
   let activeRunner = null;
   /** @type {string | null} */
   let activeConversationId = null;
+  /** @type {string | null} */
+  let activeModel = null;
+  /** @type {Array<{ id: string, label: string }> | null} */
+  let cachedModels = null;
+  let cachedModelsAt = 0;
+  const MODELS_CACHE_TTL_MS = 5 * 60 * 1000;
   /**
    * @type {{
    *   userContent: string,
@@ -777,6 +789,7 @@ export function createBridgeHubServer({
             type: 'auth_ok',
             extensionConnected: Boolean(extensionSocket),
             activeConversationId,
+            activeModel: activeModel ?? 'auto',
             chatBusy: Boolean(activeTurn),
           });
         }
@@ -821,6 +834,44 @@ export function createBridgeHubServer({
 
       if (route === '/ws/sidepanel') {
         if (msg?.type === 'pong') {
+          return;
+        }
+
+        if (msg?.type === 'list_models') {
+          void (async () => {
+            try {
+              const now = Date.now();
+              if (!cachedModels || now - cachedModelsAt >= MODELS_CACHE_TTL_MS) {
+                const fetched = await listModelsFn();
+                const valid =
+                  Array.isArray(fetched) && fetched.length > 0
+                    ? fetched
+                    : [{ id: 'auto', label: 'Auto' }];
+                if (valid.length > 1) {
+                  cachedModels = valid;
+                  cachedModelsAt = Date.now();
+                } else {
+                  ws.sendJson({
+                    type: 'models_list',
+                    models: valid,
+                    activeModel: activeModel ?? 'auto',
+                  });
+                  return;
+                }
+              }
+              ws.sendJson({
+                type: 'models_list',
+                models: cachedModels,
+                activeModel: activeModel ?? 'auto',
+              });
+            } catch {
+              ws.sendJson({
+                type: 'models_list',
+                models: [{ id: 'auto', label: 'Auto' }],
+                activeModel: activeModel ?? 'auto',
+              });
+            }
+          })();
           return;
         }
 
@@ -940,6 +991,8 @@ export function createBridgeHubServer({
             typeof msg.continueFromAppId === 'string' && msg.continueFromAppId.trim()
               ? msg.continueFromAppId.trim()
               : null;
+          const requestedModel = normalizeModelId(msg.model);
+          activeModel = requestedModel;
 
           let seededMessages = null;
           let seededTitle = null;
@@ -974,6 +1027,7 @@ export function createBridgeHubServer({
             activeConversationId = null;
             activeRunner = runnerFactory({
               conversationId: null,
+              model: requestedModel,
               cwd: workspaceCwd,
             });
             attachRunnerListeners(activeRunner);
@@ -983,9 +1037,11 @@ export function createBridgeHubServer({
                 ? msg.conversationId.trim()
                 : activeConversationId;
 
+            const currentRunnerModel = normalizeModelId(activeRunner?.model);
             const needsNewRunner =
               !activeRunner ||
-              (requestedId && activeRunner.conversationId !== requestedId);
+              (requestedId && activeRunner.conversationId !== requestedId) ||
+              currentRunnerModel !== requestedModel;
 
             if (needsNewRunner) {
               const prevRunner = activeRunner;
@@ -996,6 +1052,7 @@ export function createBridgeHubServer({
               activeConversationId = requestedId ?? null;
               activeRunner = runnerFactory({
                 conversationId: activeConversationId,
+                model: requestedModel,
                 cwd: workspaceCwd,
               });
               attachRunnerListeners(activeRunner);

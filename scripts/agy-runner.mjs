@@ -13,16 +13,114 @@ import readline from 'node:readline';
 
 const ABORT_KILL_TIMEOUT_MS = 1500;
 const STOP_KILL_TIMEOUT_MS = 1000;
+export const VALID_MODEL_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
+
+/**
+ * Normalizes a requested model identifier (`null` means CLI default / Auto).
+ * @param {unknown} raw
+ * @returns {string | null}
+ */
+export function normalizeModelId(raw) {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'auto') {
+    return null;
+  }
+  return VALID_MODEL_ID_RE.test(trimmed) ? trimmed : null;
+}
+
+/**
+ * Parses `agy models` stdout (`<id>\t<label>` lines) and prepends `{ id: 'auto', label: 'Auto' }`.
+ * @param {string} stdout
+ * @returns {Array<{ id: string, label: string }>}
+ */
+export function parseModelsOutput(stdout) {
+  const models = [{ id: 'auto', label: 'Auto' }];
+  const seen = new Set(['auto']);
+
+  for (const rawLine of String(stdout ?? '').split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const tabIdx = trimmed.indexOf('\t');
+    if (tabIdx <= 0) continue;
+    const id = trimmed.slice(0, tabIdx).trim();
+    const label = trimmed.slice(tabIdx + 1).trim();
+    if (!id || !label || seen.has(id.toLowerCase()) || !VALID_MODEL_ID_RE.test(id)) {
+      continue;
+    }
+    seen.add(id.toLowerCase());
+    models.push({ id, label });
+  }
+
+  return models;
+}
+
+/**
+ * Queries `agy models` cleanly with a bounded timeout and falls back to `[{ id: 'auto', label: 'Auto' }]`.
+ * @param {{ agyBinary?: string, spawnFn?: typeof spawn, timeoutMs?: number }} [options]
+ * @returns {Promise<Array<{ id: string, label: string }>>}
+ */
+export async function listAvailableModels({
+  agyBinary = process.env.ANTIGRAVITY_AGY_BIN || 'agy',
+  spawnFn = spawn,
+  timeoutMs = 4000,
+} = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let stdout = '';
+    let child;
+
+    const finish = (output) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(parseModelsOutput(output));
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child?.kill();
+      } catch {
+        // Ignore already-exited processes.
+      }
+      finish(stdout);
+    }, timeoutMs);
+    timer.unref?.();
+
+    try {
+      child = spawnFn(agyBinary, ['models'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch {
+      finish('');
+      return;
+    }
+
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
+    child.on('error', () => finish(''));
+    child.on('close', () => finish(stdout));
+  });
+}
 
 /**
  * Builds deterministic CLI arguments for headless stream-json mode.
- * @param {{ conversationId?: string }} [options]
+ * @param {{ conversationId?: string, model?: string }} [options]
  * @returns {string[]}
  */
-export function buildAgyArgs({ conversationId } = {}) {
+export function buildAgyArgs({ conversationId, model } = {}) {
   const args = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
   if (typeof conversationId === 'string' && conversationId.trim().length > 0) {
     args.push('--conversation', conversationId.trim());
+  }
+  const normalizedModel = normalizeModelId(model);
+  if (normalizedModel) {
+    args.push('--model', normalizedModel);
   }
   return args;
 }
@@ -202,6 +300,7 @@ export class AgySessionRunner extends EventEmitter {
   /**
    * @param {{
    *   conversationId?: string | null,
+   *   model?: string | null,
    *   cwd?: string,
    *   agyBinary?: string,
    *   spawnFn?: typeof spawn,
@@ -211,6 +310,7 @@ export class AgySessionRunner extends EventEmitter {
   constructor(options = {}) {
     super();
     this.conversationId = options.conversationId ?? null;
+    this.model = normalizeModelId(options.model);
     this.cwd = options.cwd ?? process.cwd();
     this.agyBinary = options.agyBinary ?? (process.env.ANTIGRAVITY_AGY_BIN || 'agy');
     this.spawnFn = typeof options.spawnFn === 'function' ? options.spawnFn : spawn;
@@ -232,6 +332,7 @@ export class AgySessionRunner extends EventEmitter {
       ...this.extraArgs,
       ...buildAgyArgs({
         conversationId: this.conversationId ?? undefined,
+        model: this.model ?? undefined,
       }),
     ];
   }

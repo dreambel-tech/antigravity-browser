@@ -4,7 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { AgySessionRunner } from '../scripts/agy-runner.mjs';
+import {
+  AgySessionRunner,
+  buildAgyArgs,
+  parseModelsOutput,
+} from '../scripts/agy-runner.mjs';
 
 function waitForEvent(emitter, eventName, timeoutMs = 4000) {
   return new Promise((resolve, reject) => {
@@ -255,4 +259,55 @@ rl.on('line', (line) => {
     await runner.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('parseModelsOutput and buildAgyArgs handle model options safely', () => {
+  const sampleStdout = [
+    'Fetching available models...',
+    'gemini-4-neon-high\tGemini 4 Neon (High)',
+    'claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)',
+    'bad model id\tShould Ignore',
+    'gemini-4-neon-high\tDuplicate Ignored',
+  ].join('\n');
+
+  const parsed = parseModelsOutput(sampleStdout);
+  assert.deepEqual(parsed, [
+    { id: 'auto', label: 'Auto' },
+    { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+    { id: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Medium)' },
+  ]);
+
+  assert.deepEqual(buildAgyArgs({ model: 'auto' }), [
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json',
+  ]);
+  assert.deepEqual(buildAgyArgs({ model: 'bad model!' }), [
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json',
+  ]);
+  assert.deepEqual(
+    buildAgyArgs({ conversationId: 'conv-42', model: 'claude-opus-5-5-medium' }),
+    [
+      '--input-format',
+      'stream-json',
+      '--output-format',
+      'stream-json',
+      '--conversation',
+      'conv-42',
+      '--model',
+      'claude-opus-5-5-medium',
+    ]
+  );
+
+  const runnerWithModel = new AgySessionRunner({
+    conversationId: 'conv-42',
+    model: 'gemini-4-neon-high',
+  });
+  assert.equal(runnerWithModel.model, 'gemini-4-neon-high');
+  assert.ok(runnerWithModel.getSpawnArgs().includes('--model'));
+  assert.ok(runnerWithModel.getSpawnArgs().includes('gemini-4-neon-high'));
 });

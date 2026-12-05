@@ -4,6 +4,8 @@ import {
   type ChatMessage,
   type ChatToolStep,
   type ConversationSummary,
+  type ModelOption,
+  STORAGE_MODEL_KEY,
   STORAGE_TOKEN_KEY,
   type SharedTabSummary,
 } from '../shared/messages';
@@ -16,6 +18,8 @@ export interface ActiveToolIndicator {
   info?: string;
 }
 
+const DEFAULT_MODELS: ModelOption[] = [{ id: 'auto', label: 'Auto' }];
+
 export interface UseSidePanelBridgeResult {
   wsConnected: boolean;
   conversations: ConversationSummary[];
@@ -26,6 +30,9 @@ export interface UseSidePanelBridgeResult {
   activeTool: ActiveToolIndicator | null;
   chatError: string | null;
   hubExtensionConnected: boolean | null;
+  models: ModelOption[];
+  selectedModel: string;
+  setSelectedModel: (modelId: string) => void;
   sendMessage: (content: string, sharedTabs: SharedTabSummary[]) => boolean;
   abortTurn: () => void;
   refreshConversations: () => void;
@@ -145,9 +152,34 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
   const [hubExtensionConnected, setHubExtensionConnected] = useState<boolean | null>(
     null
   );
+  const [models, setModels] = useState<ModelOption[]>(DEFAULT_MODELS);
+  const [selectedModel, setSelectedModelState] = useState<string>('auto');
 
   const socketRef = useRef<WebSocket | null>(null);
   const streamingMsgIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (typeof chrome === 'undefined' || !chrome.storage?.local) {
+      return;
+    }
+    void chrome.storage.local
+      .get(STORAGE_MODEL_KEY)
+      .then((res) => {
+        const stored = res[STORAGE_MODEL_KEY];
+        if (typeof stored === 'string' && stored.trim()) {
+          setSelectedModelState(stored.trim());
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const setSelectedModel = useCallback((modelId: string) => {
+    const next = modelId.trim() || 'auto';
+    setSelectedModelState(next);
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      void chrome.storage.local.set({ [STORAGE_MODEL_KEY]: next }).catch(() => {});
+    }
+  }, []);
 
   const sendPayload = useCallback((payload: Record<string, unknown>): boolean => {
     const ws = socketRef.current;
@@ -213,6 +245,29 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
             }
             setIsStreaming(Boolean(msg.chatBusy));
             ws.send(JSON.stringify({ type: 'list_conversations' }));
+            ws.send(JSON.stringify({ type: 'list_models' }));
+            break;
+          }
+
+          case 'models_list': {
+            if (Array.isArray(msg.models)) {
+              const parsed: ModelOption[] = msg.models
+                .map((entry) => asRecord(entry))
+                .filter(
+                  (entry) =>
+                    typeof entry.id === 'string' &&
+                    entry.id.trim().length > 0 &&
+                    typeof entry.label === 'string' &&
+                    entry.label.trim().length > 0
+                )
+                .map((entry) => ({
+                  id: String(entry.id).trim(),
+                  label: String(entry.label).trim(),
+                }));
+              if (parsed.length > 0) {
+                setModels(parsed);
+              }
+            }
             break;
           }
 
@@ -447,6 +502,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
       const sent = sendPayload({
         type: 'chat_send',
         content: trimmed,
+        model: selectedModel,
         ...(continuingApp
           ? { continueFromAppId: activeConversationId }
           : activeConversationId
@@ -476,7 +532,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
       ]);
       return true;
     },
-    [activeConversationId, activeSource, isStreaming, sendPayload]
+    [activeConversationId, activeSource, isStreaming, selectedModel, sendPayload]
   );
 
   const abortTurn = useCallback(() => {
@@ -512,6 +568,9 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
     activeTool,
     chatError,
     hubExtensionConnected,
+    models,
+    selectedModel,
+    setSelectedModel,
     sendMessage,
     abortTurn,
     refreshConversations,
