@@ -24,8 +24,9 @@ import {
   getHubStatePath,
 } from './shared/constants.mjs';
 import {
+  buildAppContinuationPreamble,
   getSidePanelConversation,
-  listAllConversations,
+  listAllConversationsAsync,
   readAppTranscript,
   saveSidePanelConversation,
 } from './shared/conversations.mjs';
@@ -202,6 +203,9 @@ function mapToolErrorStatus(errorCode) {
  *   runnerFactory?: (opts: { conversationId?: string | null, cwd?: string }) => AgySessionRunner,
  *   appBrainDir?: string,
  *   workspaceCwd?: string,
+ *   lsAddress?: string | null,
+ *   csrfToken?: string | null,
+ *   fetchImpl?: typeof fetch,
  * }} [options]
  */
 export function createBridgeHubServer({
@@ -214,6 +218,9 @@ export function createBridgeHubServer({
     new AgySessionRunner({ conversationId, cwd }),
   appBrainDir,
   workspaceCwd = process.cwd(),
+  lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || null,
+  csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || null,
+  fetchImpl = globalThis.fetch,
 } = {}) {
   const hubFilePath = path.join(stateDir, 'hub.json');
   const pairingFilePath = path.join(stateDir, 'pairing.json');
@@ -240,9 +247,14 @@ export function createBridgeHubServer({
    *   tools: Array<{ name: string, info?: string, status: 'running' | 'done' | 'error' }>,
    *   startedAt: string,
    *   aborted: boolean,
+   *   seededMessages: Array<Record<string, unknown>> | null,
+   *   seededTitle: string | null,
    * } | null}
    */
   let activeTurn = null;
+
+  /** @type {Map<string, string>} */
+  const appTitleCache = new Map();
 
   /** @type {Map<string, { resolve: (val: unknown) => void, reject: (err: unknown) => void, timer: ReturnType<typeof setTimeout>, tool: string }>} */
   const pendingRequests = new Map();
@@ -352,7 +364,7 @@ export function createBridgeHubServer({
       const previous = getSidePanelConversation(stateDir, finalId);
       const nowIso = new Date().toISOString();
       const updatedMessages = [
-        ...(previous?.messages ?? []),
+        ...(previous?.messages ?? turn.seededMessages ?? []),
         {
           id: `user-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
           role: 'user',
@@ -371,7 +383,7 @@ export function createBridgeHubServer({
       try {
         saveSidePanelConversation(stateDir, {
           id: finalId,
-          title: previous?.title,
+          title: previous?.title || turn.seededTitle || undefined,
           updatedAt: nowIso,
           preview: finalText || turn.userContent,
           messages: updatedMessages,
@@ -489,6 +501,7 @@ export function createBridgeHubServer({
         version: SERVER_INFO.version,
         extensionConnected: Boolean(extensionSocket),
         paired: Boolean(pairing),
+        conversationServiceAvailable: Boolean(lsAddress && csrfToken),
       });
       return;
     }
@@ -574,6 +587,7 @@ export function createBridgeHubServer({
           extensionId: pairing?.extensionId ?? null,
           pairingCode: codeInfo?.pairingCode ?? null,
           pairingCodeExpiresAt: codeInfo?.expiresAt ?? null,
+          conversationServiceAvailable: Boolean(lsAddress && csrfToken),
         });
         return;
       }
@@ -811,8 +825,25 @@ export function createBridgeHubServer({
         }
 
         if (msg?.type === 'list_conversations') {
-          const conversations = listAllConversations({ stateDir, appBrainDir });
-          ws.sendJson({ type: 'conversations_list', conversations });
+          void (async () => {
+            try {
+              const conversations = await listAllConversationsAsync({
+                stateDir,
+                appBrainDir,
+                lsAddress,
+                csrfToken,
+                fetchImpl,
+              });
+              for (const conv of conversations) {
+                if (conv.source === 'app' && conv.title) {
+                  appTitleCache.set(conv.id, conv.title);
+                }
+              }
+              ws.sendJson({ type: 'conversations_list', conversations });
+            } catch {
+              ws.sendJson({ type: 'conversations_list', conversations: [] });
+            }
+          })();
           return;
         }
 
@@ -905,27 +936,70 @@ export function createBridgeHubServer({
             return;
           }
 
-          const requestedId =
-            typeof msg.conversationId === 'string' && msg.conversationId.trim()
-              ? msg.conversationId.trim()
-              : activeConversationId;
+          const continueFromAppId =
+            typeof msg.continueFromAppId === 'string' && msg.continueFromAppId.trim()
+              ? msg.continueFromAppId.trim()
+              : null;
 
-          const needsNewRunner =
-            !activeRunner ||
-            (requestedId && activeRunner.conversationId !== requestedId);
+          let seededMessages = null;
+          let seededTitle = null;
+          let promptForAgy = formatPromptWithSharedTabs(content, msg.sharedTabs);
 
-          if (needsNewRunner) {
+          if (continueFromAppId) {
+            const appMessages = readAppTranscript(continueFromAppId, {
+              appBrainDir,
+              limit: 100,
+            });
+            if (appMessages === null) {
+              ws.sendJson({
+                type: 'chat_error',
+                error: 'CONVERSATION_NOT_FOUND',
+                message: 'Could not read Antigravity App transcript to continue.',
+              });
+              return;
+            }
+
+            const continuationPreamble = buildAppContinuationPreamble(appMessages);
+            if (continuationPreamble) {
+              promptForAgy = `${continuationPreamble}\n\n${promptForAgy}`;
+            }
+            seededMessages = appMessages;
+            seededTitle = appTitleCache.get(continueFromAppId) ?? null;
+
             const prevRunner = activeRunner;
             activeRunner = null;
             if (prevRunner) {
               void prevRunner.stop();
             }
-            activeConversationId = requestedId ?? null;
+            activeConversationId = null;
             activeRunner = runnerFactory({
-              conversationId: activeConversationId,
+              conversationId: null,
               cwd: workspaceCwd,
             });
             attachRunnerListeners(activeRunner);
+          } else {
+            const requestedId =
+              typeof msg.conversationId === 'string' && msg.conversationId.trim()
+                ? msg.conversationId.trim()
+                : activeConversationId;
+
+            const needsNewRunner =
+              !activeRunner ||
+              (requestedId && activeRunner.conversationId !== requestedId);
+
+            if (needsNewRunner) {
+              const prevRunner = activeRunner;
+              activeRunner = null;
+              if (prevRunner) {
+                void prevRunner.stop();
+              }
+              activeConversationId = requestedId ?? null;
+              activeRunner = runnerFactory({
+                conversationId: activeConversationId,
+                cwd: workspaceCwd,
+              });
+              attachRunnerListeners(activeRunner);
+            }
           }
 
           activeTurn = {
@@ -934,9 +1008,10 @@ export function createBridgeHubServer({
             tools: [],
             startedAt: new Date().toISOString(),
             aborted: false,
+            seededMessages,
+            seededTitle,
           };
 
-          const promptForAgy = formatPromptWithSharedTabs(content, msg.sharedTabs);
           activeRunner.sendTurn(promptForAgy).catch((err) => {
             if (!activeTurn || activeTurn.aborted) return;
             activeTurn = null;

@@ -26,20 +26,6 @@
     color: var(--ink-2);
   }
 
-  &__readonly-action {
-    align-self: flex-start;
-    appearance: none;
-    height: 30px;
-    padding: 0 var(--s-3);
-    border: 0;
-    border-radius: var(--r-pill);
-    background-color: var(--ink);
-    color: var(--canvas);
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
-  }
-
   &__empty {
     margin: auto 0;
     padding: var(--s-4);

@@ -136,6 +136,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
   const [activeConversationId, setActiveConversationId] = useState<string | null>(
     null
   );
+  const [activeSource, setActiveSource] = useState<'cli' | 'app'>('cli');
   const [isReadOnly, setIsReadOnly] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
@@ -164,6 +165,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
       setWsConnected(false);
       setConversations([]);
       setActiveConversationId(null);
+      setActiveSource('cli');
       setIsReadOnly(false);
       setMessages([]);
       setIsStreaming(false);
@@ -254,7 +256,9 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
           case 'conversation_history': {
             const convId =
               typeof msg.conversationId === 'string' ? msg.conversationId : null;
+            const convSource = msg.source === 'app' ? 'app' : 'cli';
             setActiveConversationId(convId);
+            setActiveSource(convSource);
             setIsReadOnly(Boolean(msg.readOnly));
             setMessages(normalizeMessages(msg.messages));
             setIsStreaming(false);
@@ -266,6 +270,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
 
           case 'conversation_started': {
             setActiveConversationId(null);
+            setActiveSource('cli');
             setIsReadOnly(false);
             setMessages([]);
             setIsStreaming(false);
@@ -430,24 +435,35 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
   const sendMessage = useCallback(
     (content: string, sharedTabs: SharedTabSummary[]): boolean => {
       const trimmed = content.trim();
-      if (!trimmed || isReadOnly || isStreaming) {
+      if (!trimmed || isStreaming) {
         return false;
       }
 
       const nowIso = new Date().toISOString();
       const userId = `user-${Date.now()}`;
       const assistantId = `assistant-${Date.now() + 1}`;
+      const continuingApp = activeSource === 'app' && Boolean(activeConversationId);
 
       const sent = sendPayload({
         type: 'chat_send',
         content: trimmed,
-        ...(activeConversationId ? { conversationId: activeConversationId } : {}),
+        ...(continuingApp
+          ? { continueFromAppId: activeConversationId }
+          : activeConversationId
+            ? { conversationId: activeConversationId }
+            : {}),
         sharedTabs,
       });
 
       if (!sent) {
         setChatError(t('sidePanel.wsOffline'));
         return false;
+      }
+
+      if (continuingApp) {
+        setActiveSource('cli');
+        setIsReadOnly(false);
+        setActiveConversationId(null);
       }
 
       streamingMsgIdRef.current = assistantId;
@@ -460,7 +476,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
       ]);
       return true;
     },
-    [activeConversationId, isReadOnly, isStreaming, sendPayload]
+    [activeConversationId, activeSource, isStreaming, sendPayload]
   );
 
   const abortTurn = useCallback(() => {

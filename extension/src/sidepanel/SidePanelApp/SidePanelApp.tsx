@@ -276,7 +276,6 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             isStreaming={chat.isStreaming}
             isReadOnly={chat.isReadOnly}
             onSelectStarterPrompt={(prompt) => void handleSendPrompt(prompt)}
-            onStartNewChat={chat.startNewConversation}
           />
 
           {activeCapsuleLabel ? (
@@ -305,7 +304,6 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             isReadOnly={chat.isReadOnly}
             onSubmit={(prompt) => void handleSendPrompt(prompt)}
             onStop={() => void handleEmergencyStop()}
-            onStartNewChat={chat.startNewConversation}
           />
         </section>
       )}

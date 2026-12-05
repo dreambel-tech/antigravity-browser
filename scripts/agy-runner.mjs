@@ -85,52 +85,108 @@ function parseOutputLine(line) {
   }
 
   if (eventType === 'step_update') {
+    const stepData =
+      parsed.step_update && typeof parsed.step_update === 'object'
+        ? parsed.step_update
+        : parsed;
     return {
       kind: 'step_update',
       payload: {
-        stepIndex: parsed.step_index ?? null,
-        state: typeof parsed.state === 'string' ? parsed.state : 'ACTIVE',
-        stepType: typeof parsed.step_type === 'string' ? parsed.step_type : null,
-        textDelta: typeof parsed.text_delta === 'string' ? parsed.text_delta : '',
-        toolName: typeof parsed.tool_name === 'string' ? parsed.tool_name : null,
-        toolInfo: parsed.tool_info ?? null,
+        stepIndex: stepData.step_index ?? parsed.step_index ?? null,
+        state:
+          typeof stepData.state === 'string'
+            ? stepData.state
+            : typeof parsed.state === 'string'
+              ? parsed.state
+              : 'ACTIVE',
+        stepType:
+          typeof stepData.step_type === 'string'
+            ? stepData.step_type
+            : typeof parsed.step_type === 'string'
+              ? parsed.step_type
+              : null,
+        textDelta:
+          typeof stepData.text_delta === 'string'
+            ? stepData.text_delta
+            : typeof parsed.text_delta === 'string'
+              ? parsed.text_delta
+              : '',
+        toolName:
+          typeof stepData.tool_name === 'string'
+            ? stepData.tool_name
+            : typeof parsed.tool_name === 'string'
+              ? parsed.tool_name
+              : null,
+        toolInfo: stepData.tool_info ?? parsed.tool_info ?? null,
         durationSeconds:
-          typeof parsed.duration_seconds === 'number'
-            ? parsed.duration_seconds
-            : null,
-        usage: parsed.usage ?? null,
+          typeof stepData.duration_seconds === 'number'
+            ? stepData.duration_seconds
+            : typeof parsed.duration_seconds === 'number'
+              ? parsed.duration_seconds
+              : null,
+        usage: stepData.usage ?? parsed.usage ?? null,
         raw: parsed,
       },
     };
   }
 
   if (eventType === 'result') {
-    const conversationId =
-      typeof parsed.conversation_id === 'string' && parsed.conversation_id.trim()
-        ? parsed.conversation_id.trim()
-        : null;
+    const resultData =
+      parsed.result && typeof parsed.result === 'object'
+        ? parsed.result
+        : parsed;
+    const rawConvId =
+      typeof resultData.conversation_id === 'string' && resultData.conversation_id.trim()
+        ? resultData.conversation_id.trim()
+        : typeof parsed.conversation_id === 'string' && parsed.conversation_id.trim()
+          ? parsed.conversation_id.trim()
+          : null;
     return {
       kind: 'result',
       payload: {
-        conversationId,
-        status: typeof parsed.status === 'string' ? parsed.status : 'ok',
-        response: typeof parsed.response === 'string' ? parsed.response : '',
+        conversationId: rawConvId,
+        status:
+          typeof resultData.status === 'string'
+            ? resultData.status
+            : typeof parsed.status === 'string'
+              ? parsed.status
+              : 'ok',
+        response:
+          typeof resultData.response === 'string'
+            ? resultData.response
+            : typeof parsed.response === 'string'
+              ? parsed.response
+              : '',
         durationSeconds:
-          typeof parsed.duration_seconds === 'number'
-            ? parsed.duration_seconds
-            : null,
-        numTurns: typeof parsed.num_turns === 'number' ? parsed.num_turns : null,
-        usage: parsed.usage ?? null,
+          typeof resultData.duration_seconds === 'number'
+            ? resultData.duration_seconds
+            : typeof parsed.duration_seconds === 'number'
+              ? parsed.duration_seconds
+              : null,
+        numTurns:
+          typeof resultData.num_turns === 'number'
+            ? resultData.num_turns
+            : typeof parsed.num_turns === 'number'
+              ? parsed.num_turns
+              : null,
+        usage: resultData.usage ?? parsed.usage ?? null,
         raw: parsed,
       },
     };
   }
 
   if (eventType === 'error') {
+    const errObj =
+      parsed.error && typeof parsed.error === 'object' ? parsed.error : null;
     return {
       kind: 'error_event',
       payload: {
-        message: String(parsed.message ?? parsed.error ?? 'Agent error'),
+        message: String(
+          errObj?.message ??
+            parsed.message ??
+            (typeof parsed.error === 'string' ? parsed.error : null) ??
+            'Agent error'
+        ),
         raw: parsed,
       },
     };

@@ -51,6 +51,66 @@ function getConversationsFilePath(stateDir) {
   return path.join(stateDir, 'conversations.json');
 }
 
+function getAppTitlesCachePath(stateDir) {
+  return path.join(stateDir, 'app-titles.json');
+}
+
+/**
+ * Loads cached Antigravity App conversation titles (`<stateDir>/app-titles.json`).
+ * Returns `{}` when missing or malformed.
+ *
+ * @param {string | null | undefined} stateDir
+ * @returns {Record<string, { title?: string, summary?: string, archived?: boolean, updateTime?: string }>}
+ */
+export function loadAppTitlesCache(stateDir) {
+  if (typeof stateDir !== 'string' || !stateDir.trim()) {
+    return {};
+  }
+  const filePath = getAppTitlesCachePath(stateDir);
+  try {
+    if (!fs.existsSync(filePath)) {
+      return {};
+    }
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const map = parsed?.conversations;
+    if (!map || typeof map !== 'object' || Array.isArray(map)) {
+      return {};
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Persists cached Antigravity App conversation titles atomically (`0o600`, zero secrets).
+ *
+ * @param {string} stateDir
+ * @param {Record<string, { title?: string, summary?: string, archived?: boolean, updateTime?: string }>} conversationsMap
+ */
+export function saveAppTitlesCache(stateDir, conversationsMap) {
+  if (typeof stateDir !== 'string' || !stateDir.trim()) {
+    throw new Error('stateDir is required.');
+  }
+  const safeMap =
+    conversationsMap && typeof conversationsMap === 'object' && !Array.isArray(conversationsMap)
+      ? conversationsMap
+      : {};
+  const payload = {
+    updatedAt: new Date().toISOString(),
+    conversations: safeMap,
+  };
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const filePath = getAppTitlesCachePath(stateDir);
+  const tmpPath = `${filePath}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  fs.renameSync(tmpPath, filePath);
+  return payload;
+}
+
 function getDefaultAppBrainDir() {
   return path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
 }
@@ -210,10 +270,85 @@ function readTailUtf8(filePath, maxBytes) {
 }
 
 /**
+ * Resolves and verifies a readable App `transcript.jsonl` path without traversal.
+ * @param {string} conversationId
+ * @param {string} appBrainDir
+ * @returns {string | null}
+ */
+function resolveAppTranscriptPath(conversationId, appBrainDir) {
+  if (
+    typeof conversationId !== 'string' ||
+    !VALID_CONVERSATION_ID_RE.test(conversationId)
+  ) {
+    return null;
+  }
+
+  const resolvedBase = path.resolve(appBrainDir);
+  const transcriptPath = path.resolve(
+    resolvedBase,
+    conversationId,
+    '.system_generated',
+    'logs',
+    'transcript.jsonl'
+  );
+  if (!transcriptPath.startsWith(`${resolvedBase}${path.sep}`)) {
+    return null;
+  }
+
+  return fs.existsSync(transcriptPath) ? transcriptPath : null;
+}
+
+/**
+ * Checks whether a conversation ID has a readable App transcript file.
+ * @param {string} conversationId
+ * @param {string} appBrainDir
+ * @returns {boolean}
+ */
+function hasAppTranscript(conversationId, appBrainDir) {
+  return resolveAppTranscriptPath(conversationId, appBrainDir) !== null;
+}
+
+/**
+ * Extracts a fallback display title from the first USER_INPUT entry in a transcript.
+ * @param {string} transcriptPath
+ * @returns {string | null}
+ */
+function readFirstUserTitle(transcriptPath) {
+  try {
+    const fd = fs.openSync(transcriptPath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(65_536);
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+      const headText = buf.subarray(0, bytesRead).toString('utf8');
+      for (const line of headText.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        let parsed;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (parsed?.type === 'USER_INPUT' && typeof parsed.content === 'string') {
+          const cleaned = cleanAppUserContent(parsed.content);
+          if (cleaned) {
+            return summarizeText(cleaned, 60);
+          }
+        }
+      }
+      return '';
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Lists recent Antigravity App conversations as read-only entries without
  * modifying any files under `.gemini/antigravity/brain`.
  *
- * @param {{ appBrainDir?: string, limit?: number }} [options]
+ * @param {{ appBrainDir?: string, stateDir?: string | null, limit?: number }} [options]
  * @returns {Array<{
  *   id: string,
  *   title: string,
@@ -225,6 +360,7 @@ function readTailUtf8(filePath, maxBytes) {
  */
 export function listAppConversations({
   appBrainDir = getDefaultAppBrainDir(),
+  stateDir = null,
   limit = 15,
 } = {}) {
   try {
@@ -261,60 +397,49 @@ export function listAppConversations({
     }
 
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const titleCache = stateDir ? loadAppTitlesCache(stateDir) : {};
     const maxItems = Math.max(0, limit);
     const results = [];
 
     for (const candidate of candidates) {
-      if (results.length >= maxItems) {
-        break;
-      }
-      let title = '';
-
-      try {
-        const fd = fs.openSync(candidate.transcriptPath, 'r');
-        try {
-          const buf = Buffer.allocUnsafe(65_536);
-          const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-          const headText = buf.subarray(0, bytesRead).toString('utf8');
-          for (const line of headText.split(/\r?\n/)) {
-            if (!line.trim()) continue;
-            let parsed;
-            try {
-              parsed = JSON.parse(line);
-            } catch {
-              continue;
-            }
-            if (parsed?.type === 'USER_INPUT' && typeof parsed.content === 'string') {
-              const cleaned = cleanAppUserContent(parsed.content);
-              if (cleaned) {
-                title = summarizeText(cleaned, 60);
-                break;
-              }
-            }
-          }
-        } finally {
-          fs.closeSync(fd);
-        }
-      } catch {
+      const cached = titleCache[candidate.id];
+      if (cached?.archived === true) {
         continue;
       }
 
+      const rawTitle = String(cached?.title ?? '').trim();
+      const rawSummary = String(cached?.summary ?? '').trim();
+      const fallbackTitle =
+        rawTitle || rawSummary ? '' : readFirstUserTitle(candidate.transcriptPath);
+      if (fallbackTitle === null) {
+        continue;
+      }
+
+      const title = summarizeText(rawTitle || rawSummary || fallbackTitle || '', 60);
       if (!title) {
-        // Skip internal subagent trajectories without explicit USER_INPUT.
+        // Skip internal subagent trajectories without explicit USER_INPUT or cached title.
         continue;
       }
+
+      const preview = rawTitle && rawSummary ? summarizeText(rawSummary, 80) : '';
+      const updatedAt =
+        typeof cached?.updateTime === 'string' && cached.updateTime.trim()
+          ? cached.updateTime.trim()
+          : new Date(candidate.mtimeMs).toISOString();
 
       results.push({
         id: candidate.id,
         title,
         source: 'app',
         readOnly: true,
-        updatedAt: new Date(candidate.mtimeMs).toISOString(),
-        preview: '',
+        updatedAt,
+        preview,
       });
     }
 
-    return results;
+    return results
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, maxItems);
   } catch {
     return [];
   }
@@ -338,26 +463,8 @@ export function readAppTranscript(
   conversationId,
   { appBrainDir = getDefaultAppBrainDir(), limit = 100 } = {}
 ) {
-  if (
-    typeof conversationId !== 'string' ||
-    !VALID_CONVERSATION_ID_RE.test(conversationId)
-  ) {
-    return null;
-  }
-
-  const resolvedBase = path.resolve(appBrainDir);
-  const transcriptPath = path.resolve(
-    resolvedBase,
-    conversationId,
-    '.system_generated',
-    'logs',
-    'transcript.jsonl'
-  );
-  if (!transcriptPath.startsWith(`${resolvedBase}${path.sep}`)) {
-    return null;
-  }
-
-  if (!fs.existsSync(transcriptPath)) {
+  const transcriptPath = resolveAppTranscriptPath(conversationId, appBrainDir);
+  if (!transcriptPath) {
     return null;
   }
 
@@ -453,9 +560,241 @@ export function listAllConversations({
     updatedAt: conv.updatedAt,
     preview: conv.preview,
   }));
-  const appEntries = listAppConversations({ appBrainDir, limit });
+  const appEntries = listAppConversations({ appBrainDir, stateDir, limit });
 
   return [...cliEntries, ...appEntries]
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, Math.max(1, limit));
+}
+
+/**
+ * Fetches Antigravity App conversation titles (`annotations.title` / `state.summary`)
+ * from the local Antigravity Language Server `ConversationService/ListConversations`.
+ * Returns `null` when unavailable or on error so callers can fall back cleanly.
+ *
+ * @param {{
+ *   lsAddress?: string | null,
+ *   csrfToken?: string | null,
+ *   appBrainDir?: string,
+ *   limit?: number,
+ *   fetchImpl?: typeof fetch,
+ * }} [options]
+ * @returns {Promise<Array<{
+ *   id: string,
+ *   title: string,
+ *   source: 'app',
+ *   readOnly: true,
+ *   updatedAt: string,
+ *   preview: string,
+ * }> | null>}
+ */
+export async function fetchAppConversationsFromLs({
+  lsAddress,
+  csrfToken,
+  appBrainDir = getDefaultAppBrainDir(),
+  limit = 15,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  if (
+    typeof lsAddress !== 'string' ||
+    !lsAddress.trim() ||
+    typeof csrfToken !== 'string' ||
+    !csrfToken.trim() ||
+    typeof fetchImpl !== 'function'
+  ) {
+    return null;
+  }
+
+  try {
+    const pageSize = Math.min(Math.max(1, limit), 100);
+    const response = await fetchImpl(
+      `http://${lsAddress.trim()}/product.v1.ConversationService/ListConversations`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrfToken.trim(),
+        },
+        body: JSON.stringify({ pageSize, includeArchived: false }),
+        signal: AbortSignal.timeout(1500),
+      }
+    );
+    if (!response?.ok) {
+      return null;
+    }
+
+    const data = await response.json();
+    if (!data || !Array.isArray(data.conversations)) {
+      return null;
+    }
+
+    const results = [];
+    for (const conv of data.conversations) {
+      const id = typeof conv?.id === 'string' ? conv.id.trim() : '';
+      if (!id || !VALID_CONVERSATION_ID_RE.test(id)) {
+        continue;
+      }
+      if (conv?.annotations?.archived === true) {
+        continue;
+      }
+      if (!hasAppTranscript(id, appBrainDir)) {
+        continue;
+      }
+      const transcriptPath = resolveAppTranscriptPath(id, appBrainDir);
+      if (!transcriptPath) {
+        continue;
+      }
+
+      const rawTitle = String(conv?.annotations?.title ?? '').trim();
+      const rawSummary = String(conv?.state?.summary ?? '').trim();
+      const titleSource = rawTitle || rawSummary || readFirstUserTitle(transcriptPath) || '';
+      const title = summarizeText(titleSource, 60);
+      if (!title) {
+        continue;
+      }
+
+      const preview = rawTitle && rawSummary ? summarizeText(rawSummary, 80) : '';
+      let updatedAt =
+        typeof conv?.state?.updateTime === 'string' && conv.state.updateTime.trim()
+          ? conv.state.updateTime.trim()
+          : '';
+      if (!updatedAt) {
+        try {
+          updatedAt = new Date(fs.statSync(transcriptPath).mtimeMs).toISOString();
+        } catch {
+          updatedAt = new Date(0).toISOString();
+        }
+      }
+
+      results.push({
+        id,
+        title,
+        source: 'app',
+        readOnly: true,
+        updatedAt,
+        preview,
+      });
+
+      if (results.length >= pageSize) {
+        break;
+      }
+    }
+
+    return results;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Lists Side Panel CLI conversations merged with App conversations resolved via
+ * `ConversationService` when available, falling back cleanly to local disk transcripts.
+ *
+ * @param {{
+ *   stateDir: string,
+ *   appBrainDir?: string,
+ *   limit?: number,
+ *   lsAddress?: string | null,
+ *   csrfToken?: string | null,
+ *   fetchImpl?: typeof fetch,
+ * }} options
+ */
+export async function listAllConversationsAsync({
+  stateDir,
+  appBrainDir = getDefaultAppBrainDir(),
+  limit = 25,
+  lsAddress = null,
+  csrfToken = null,
+  fetchImpl = globalThis.fetch,
+}) {
+  const cliEntries = loadSidePanelConversations(stateDir).map((conv) => ({
+    id: conv.id,
+    title: conv.title,
+    source: conv.source,
+    readOnly: false,
+    updatedAt: conv.updatedAt,
+    preview: conv.preview,
+  }));
+
+  const lsEntries = await fetchAppConversationsFromLs({
+    lsAddress,
+    csrfToken,
+    appBrainDir,
+    limit,
+    fetchImpl,
+  });
+  const appEntries =
+    lsEntries !== null ? lsEntries : listAppConversations({ appBrainDir, stateDir, limit });
+
+  return [...cliEntries, ...appEntries]
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, Math.max(1, limit));
+}
+
+/**
+ * Builds a bounded chronological excerpt of an Antigravity App conversation so a
+ * new Side Panel CLI session can continue smoothly with prior context.
+ *
+ * @param {Array<{ role?: string, content?: unknown }>} messages
+ * @param {{ maxMessages?: number, maxChars?: number }} [options]
+ * @returns {string}
+ */
+export function buildAppContinuationPreamble(
+  messages,
+  { maxMessages = 16, maxChars = 6000 } = {}
+) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return '';
+  }
+
+  const normalized = [];
+  for (const entry of messages) {
+    const role = entry?.role === 'assistant' ? 'Assistant' : entry?.role === 'user' ? 'User' : null;
+    if (!role) continue;
+    const rawText = String(entry?.content ?? '').trim();
+    if (!rawText) continue;
+    const clipped =
+      rawText.length <= 800
+        ? rawText
+        : `${rawText.slice(0, 799).trimEnd()}…`;
+    normalized.push(`${role}: ${clipped}`);
+  }
+
+  if (normalized.length === 0) {
+    return '';
+  }
+
+  const recent = normalized.slice(-Math.max(1, maxMessages));
+  const selected = [];
+  let totalLen = 0;
+
+  for (let i = recent.length - 1; i >= 0; i -= 1) {
+    const line = recent[i];
+    const sep = selected.length > 0 ? 1 : 0;
+    if (totalLen + sep + line.length <= maxChars) {
+      selected.unshift(line);
+      totalLen += sep + line.length;
+    } else {
+      if (selected.length === 0) {
+        const budget = Math.max(1, maxChars);
+        const clipped =
+          line.length <= budget
+            ? line
+            : `${line.slice(0, Math.max(1, budget - 1)).trimEnd()}…`;
+        selected.unshift(clipped);
+      }
+      break;
+    }
+  }
+
+  if (selected.length === 0) {
+    return '';
+  }
+
+  return [
+    '[Context from a previous Antigravity App conversation (read-only excerpt — continue seamlessly from here):]',
+    selected.join('\n'),
+    '[End of previous context]',
+  ].join('\n');
 }

@@ -449,13 +449,16 @@ test('Bridge Hub enforces origin pinning, 6-char pairing, token auth, and MCP ta
 class MockChatRunner extends EventEmitter {
   constructor({ conversationId = null } = {}) {
     super();
+    this.initialConversationId = conversationId;
     this.conversationId = conversationId;
     this.running = true;
     this.busy = false;
     this.abortedCount = 0;
+    this.sentPrompts = [];
   }
 
   async sendTurn(content) {
+    this.sentPrompts.push(content);
     this.busy = true;
     const convId = this.conversationId || 'conv-sidepanel-mock';
     this.conversationId = convId;
@@ -646,6 +649,118 @@ test('Side Panel WS streams agy chat turns, lists conversations, and emergency_s
   }
 });
 
+test('Side Panel chat_send with continueFromAppId injects App context and fails closed on bad IDs', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-app-cont-'));
+  const appBrainDir = path.join(stateDir, 'brain');
+  const appConvId = 'app-continue-1234';
+  const logsDir = path.join(appBrainDir, appConvId, '.system_generated', 'logs');
+  fs.mkdirSync(logsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(logsDir, 'transcript.jsonl'),
+    [
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-12-04T10:00:00Z',
+        content: '<USER_REQUEST>\nAudit the checkout page\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-04T10:00:05Z',
+        content: 'Found 2 console errors on the checkout form.',
+      }),
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  const runners = [];
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    appBrainDir,
+    pingIntervalMs: 0,
+    runnerFactory: ({ conversationId }) => {
+      const r = new MockChatRunner({ conversationId });
+      runners.push(r);
+      return r;
+    },
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairCode = hub.getPairingCode();
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: pairCode }),
+    });
+    const pairData = await pairRes.json();
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+
+    // 1. Traversal / unknown continueFromAppId fails closed
+    spWs.sendJson({
+      type: 'chat_send',
+      content: 'Continue please',
+      continueFromAppId: '../evil-id',
+    });
+    const badErr = await nextJsonFrame(spWs, (m) => m.type === 'chat_error');
+    assert.equal(badErr.error, 'CONVERSATION_NOT_FOUND');
+    assert.equal(runners.length, 0);
+
+    // 2. Valid App continuation spawns fresh CLI runner with prior transcript context
+    spWs.sendJson({
+      type: 'chat_send',
+      content: 'Now click the submit button',
+      continueFromAppId: appConvId,
+    });
+    const resultMsg = await nextJsonFrame(spWs, (m) => m.type === 'chat_result');
+    assert.equal(resultMsg.conversationId, 'conv-sidepanel-mock');
+    assert.equal(runners.length, 1);
+    assert.equal(runners[0].initialConversationId, null);
+    assert.equal(runners[0].sentPrompts.length, 1);
+    assert.match(runners[0].sentPrompts[0], /Audit the checkout page/);
+    assert.match(runners[0].sentPrompts[0], /Found 2 console errors on the checkout form\./);
+    assert.match(runners[0].sentPrompts[0], /Now click the submit button/);
+
+    // 3. Seeded history + original title persisted as interactive CLI conversation
+    spWs.sendJson({
+      type: 'load_conversation',
+      conversationId: 'conv-sidepanel-mock',
+      source: 'cli',
+    });
+    const historyMsg = await nextJsonFrame(spWs, (m) => m.type === 'conversation_history');
+    assert.equal(historyMsg.readOnly, false);
+    assert.equal(historyMsg.messages.length, 4);
+    assert.equal(historyMsg.messages[0].content, 'Audit the checkout page');
+    assert.equal(historyMsg.messages[2].content, 'Now click the submit button');
+
+    spWs.sendJson({ type: 'list_conversations' });
+    const listMsg = await nextJsonFrame(spWs, (m) => m.type === 'conversations_list');
+    const cliConv = listMsg.conversations.find((c) => c.id === 'conv-sidepanel-mock');
+    assert.ok(cliConv);
+    assert.equal(cliConv.title, 'Audit the checkout page');
+
+    spWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
 test('Multi-client ensureBridgeHub spawns singleton leader and second shim reuses it cleanly', async () => {
   const probeServer = net.createServer();
   await new Promise((resolve) => probeServer.listen(0, '127.0.0.1', resolve));
@@ -743,6 +858,111 @@ test('Bridge Hub sends application-level JSON ping and accepts pong for MV3 SW k
     assert.equal(healthRes.extensionConnected, true);
 
     extWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('Bridge Hub resolves real ConversationService titles and preserves them on App continuation', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ls-bridge-'));
+  const appBrainDir = path.join(stateDir, 'brain');
+  const appConvId = 'app-ls-title-5678';
+  const logsDir = path.join(appBrainDir, appConvId, '.system_generated', 'logs');
+  fs.mkdirSync(logsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(logsDir, 'transcript.jsonl'),
+    `${JSON.stringify({
+      step_index: 0,
+      type: 'USER_INPUT',
+      created_at: '2026-12-05T01:00:00Z',
+      content: '<USER_REQUEST>\nVery long raw initial prompt\n</USER_REQUEST>',
+    })}\n`,
+    'utf8'
+  );
+
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    appBrainDir,
+    pingIntervalMs: 0,
+    lsAddress: '127.0.0.1:45555',
+    csrfToken: 'test-csrf-token',
+    fetchImpl: async (url) => {
+      if (String(url).includes('/product.v1.ConversationService/ListConversations')) {
+        return {
+          ok: true,
+          json: async () => ({
+            conversations: [
+              {
+                id: appConvId,
+                annotations: { title: 'Clean Human Title', archived: false },
+                state: {
+                  summary: 'Short summary',
+                  updateTime: '2026-12-05T01:05:00Z',
+                },
+              },
+            ],
+          }),
+        };
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    },
+    runnerFactory: ({ conversationId }) => new MockChatRunner({ conversationId }),
+  });
+
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const health = await (await fetch(`${baseUrl}/health`)).json();
+    assert.equal(health.conversationServiceAvailable, true);
+    assert.equal(Object.hasOwn(health, 'lsAddress'), false);
+    assert.equal(Object.hasOwn(health, 'csrfToken'), false);
+
+    const pairCode = hub.getPairingCode();
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: pairCode }),
+    });
+    const pairData = await pairRes.json();
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+
+    spWs.sendJson({ type: 'list_conversations' });
+    const listMsg1 = await nextJsonFrame(spWs, (m) => m.type === 'conversations_list');
+    const appEntry = listMsg1.conversations.find((c) => c.id === appConvId);
+    assert.ok(appEntry);
+    assert.equal(appEntry.title, 'Clean Human Title');
+    assert.equal(appEntry.preview, 'Short summary');
+
+    spWs.sendJson({
+      type: 'chat_send',
+      content: 'Follow up question',
+      continueFromAppId: appConvId,
+    });
+    const resMsg = await nextJsonFrame(spWs, (m) => m.type === 'chat_result');
+    assert.equal(resMsg.conversationId, 'conv-sidepanel-mock');
+
+    spWs.sendJson({ type: 'list_conversations' });
+    const listMsg2 = await nextJsonFrame(spWs, (m) => m.type === 'conversations_list');
+    const cliEntry = listMsg2.conversations.find((c) => c.id === 'conv-sidepanel-mock');
+    assert.ok(cliEntry);
+    assert.equal(cliEntry.title, 'Clean Human Title');
+
+    spWs.close();
   } finally {
     await hub.stop();
     fs.rmSync(stateDir, { recursive: true, force: true });

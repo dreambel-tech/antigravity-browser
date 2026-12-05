@@ -9,7 +9,6 @@ export interface PromptComposerProps {
   isReadOnly: boolean;
   onSubmit: (content: string) => void;
   onStop: () => void;
-  onStartNewChat: () => void;
 }
 
 export function PromptComposer({
@@ -19,23 +18,8 @@ export function PromptComposer({
   isReadOnly,
   onSubmit,
   onStop,
-  onStartNewChat,
 }: PromptComposerProps) {
   const [draft, setDraft] = useState('');
-
-  if (isReadOnly) {
-    return (
-      <div className="prompt-composer prompt-composer--readonly">
-        <button
-          type="button"
-          className="prompt-composer__readonly-button"
-          onClick={onStartNewChat}
-        >
-          {t('sidePanel.startInteractiveChat')}
-        </button>
-      </div>
-    );
-  }
 
   const submitCurrent = () => {
     const trimmed = draft.trim();
@@ -76,7 +60,11 @@ export function PromptComposer({
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder={t('sidePanel.composerPlaceholder')}
+          placeholder={t(
+            isReadOnly
+              ? 'sidePanel.continuePlaceholder'
+              : 'sidePanel.composerPlaceholder'
+          )}
           aria-label={t('sidePanel.composerAriaLabel')}
           disabled={disabled}
         />

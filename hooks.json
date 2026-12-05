@@ -1,0 +1,18 @@
+{
+  "sync-app-titles": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/sync-app-titles.mjs --hook session-start",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/sync-app-titles.mjs --hook stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

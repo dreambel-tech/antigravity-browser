@@ -151,3 +151,108 @@ test('AgySessionRunner emits process_error on ENOENT without crashing', async ()
   assert.equal(runner.running, false);
   assert.equal(runner.busy, false);
 });
+
+test('AgySessionRunner unwraps nested agy stream-json step_update, result, and error envelopes', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-runner-nested-'));
+  const mockScript = path.join(tmpDir, 'mock-nested-agy.mjs');
+  fs.writeFileSync(
+    mockScript,
+    `
+import readline from 'node:readline';
+
+process.stdout.write(JSON.stringify({
+  event: 'init',
+  init: {
+    conversation_id: 'conv-nested-999',
+    cwd: process.cwd(),
+    tools: ['browser_status'],
+    permission_mode: 'default'
+  }
+}) + '\\n');
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.message?.content === 'TRIGGER_ERR') {
+    process.stdout.write(JSON.stringify({
+      event: 'error',
+      error: { message: 'Nested boom' }
+    }) + '\\n');
+    return;
+  }
+  process.stdout.write(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: 'conv-nested-999',
+      step_index: 2,
+      state: 'ACTIVE',
+      step_type: 'tool_call',
+      tool_name: 'browser_status',
+      tool_info: 'Checking bridge'
+    }
+  }) + '\\n');
+  process.stdout.write(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: 'conv-nested-999',
+      step_index: 3,
+      state: 'DONE',
+      step_type: 'agent_response',
+      text_delta: 'Bonjour !'
+    }
+  }) + '\\n');
+  process.stdout.write(JSON.stringify({
+    event: 'result',
+    result: {
+      conversation_id: 'conv-nested-999',
+      status: 'SUCCESS',
+      response: 'Bonjour !\\n',
+      duration_seconds: 1.25,
+      num_turns: 1
+    }
+  }) + '\\n');
+});
+`,
+    'utf8'
+  );
+
+  const runner = new AgySessionRunner({
+    agyBinary: process.execPath,
+    extraArgs: [mockScript],
+    cwd: tmpDir,
+  });
+
+  try {
+    const steps = [];
+    runner.on('step_update', (evt) => steps.push(evt));
+    const initPromise = waitForEvent(runner, 'init');
+    const resultPromise = waitForEvent(runner, 'result');
+
+    await runner.sendTurn('Coucou');
+    const initEvt = await initPromise;
+    assert.equal(initEvt.conversationId, 'conv-nested-999');
+
+    const resEvt = await resultPromise;
+    assert.equal(resEvt.conversationId, 'conv-nested-999');
+    assert.equal(resEvt.status, 'SUCCESS');
+    assert.equal(resEvt.response, 'Bonjour !\n');
+    assert.equal(resEvt.durationSeconds, 1.25);
+    assert.equal(resEvt.numTurns, 1);
+
+    assert.equal(steps[0].stepIndex, 2);
+    assert.equal(steps[0].stepType, 'tool_call');
+    assert.equal(steps[0].toolName, 'browser_status');
+    assert.equal(steps[0].toolInfo, 'Checking bridge');
+    assert.equal(steps[1].textDelta, 'Bonjour !');
+    assert.equal(steps[1].state, 'DONE');
+
+    const errPromise = waitForEvent(runner, 'error_event');
+    await runner.sendTurn('TRIGGER_ERR');
+    const errEvt = await errPromise;
+    assert.equal(errEvt.message, 'Nested boom');
+  } finally {
+    await runner.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

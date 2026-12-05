@@ -29,12 +29,12 @@ export const en = {
   'sidePanel.historySectionAria': 'Conversation history',
   'sidePanel.chatFeedAria': 'Conversation messages',
   'sidePanel.conversationsEmpty': 'No saved conversations yet.',
-  'sidePanel.cliSectionLabel': 'Side Panel Chats (Interactive)',
-  'sidePanel.appSectionLabel': 'Antigravity App (Read-Only)',
-  'sidePanel.readOnlyBadge': 'Read-only',
+  'sidePanel.cliSectionLabel': 'Side Panel Chats',
+  'sidePanel.appSectionLabel': 'Antigravity App',
+  'sidePanel.readOnlyBadge': 'App',
   'sidePanel.readOnlyBanner':
-    'Viewing an Antigravity App trajectory in read-only mode. Start a new Side Panel chat to continue interactively.',
-  'sidePanel.startInteractiveChat': 'Start new interactive chat',
+    'Viewing an Antigravity App conversation. Type below to continue it in a linked Side Panel chat with its recent context.',
+  'sidePanel.continuePlaceholder': 'Continue this conversation with context…',
   'sidePanel.emptyTitle': 'Ready in your Chromium workspace',
   'sidePanel.emptySubtitle':
     'Share a tab into the Antigravity group or ask Antigravity to inspect, debug, or automate inside shared tabs.',

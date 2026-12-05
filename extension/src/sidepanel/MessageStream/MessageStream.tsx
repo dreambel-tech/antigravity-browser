@@ -8,7 +8,6 @@ export interface MessageStreamProps {
   isStreaming: boolean;
   isReadOnly: boolean;
   onSelectStarterPrompt: (prompt: string) => void;
-  onStartNewChat: () => void;
 }
 
 type ToolHue = 'read' | 'search' | 'act';
@@ -44,7 +43,6 @@ export function MessageStream({
   isStreaming,
   isReadOnly,
   onSelectStarterPrompt,
-  onStartNewChat,
 }: MessageStreamProps) {
   const endRef = useRef<HTMLDivElement | null>(null);
 
@@ -68,13 +66,6 @@ export function MessageStream({
           <p className="message-stream__readonly-copy">
             {t('sidePanel.readOnlyBanner')}
           </p>
-          <button
-            type="button"
-            className="message-stream__readonly-action"
-            onClick={onStartNewChat}
-          >
-            {t('sidePanel.startInteractiveChat')}
-          </button>
         </div>
       ) : null}
 

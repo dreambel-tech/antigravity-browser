@@ -5,14 +5,19 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  buildAppContinuationPreamble,
   cleanAppUserContent,
   getSidePanelConversation,
   listAllConversations,
+  listAllConversationsAsync,
   listAppConversations,
+  loadAppTitlesCache,
   loadSidePanelConversations,
   readAppTranscript,
+  saveAppTitlesCache,
   saveSidePanelConversation,
 } from '../scripts/shared/conversations.mjs';
+import { syncAppTitles } from '../scripts/sync-app-titles.mjs';
 
 test('Side Panel conversations persist in stateDir with sanitization and ordering', () => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-conv-state-'));
@@ -145,6 +150,194 @@ test('App conversations are listed and read safely as read-only without path tra
     assert.equal(merged[0].source, 'cli');
     assert.equal(merged[1].source, 'app');
     assert.equal(merged[1].readOnly, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('buildAppContinuationPreamble formats bounded chronological context', () => {
+  assert.equal(buildAppContinuationPreamble([]), '');
+
+  const sample = [
+    { role: 'user', content: 'First question about auth' },
+    { role: 'assistant', content: 'First answer' },
+    { role: 'user', content: 'Second question about tabs' },
+    { role: 'assistant', content: 'Second answer' },
+  ];
+
+  const full = buildAppContinuationPreamble(sample);
+  assert.match(full, /\[Context from a previous Antigravity App conversation/);
+  assert.match(full, /User: First question about auth\nAssistant: First answer/);
+  assert.match(full, /User: Second question about tabs\nAssistant: Second answer/);
+  assert.match(full, /\[End of previous context\]$/);
+
+  const cappedCount = buildAppContinuationPreamble(sample, { maxMessages: 2 });
+  assert.doesNotMatch(cappedCount, /First question/);
+  assert.match(cappedCount, /User: Second question about tabs/);
+
+  const cappedChars = buildAppContinuationPreamble(sample, { maxChars: 40 });
+  assert.doesNotMatch(cappedChars, /First question/);
+  assert.match(cappedChars, /Assistant: Second answer/);
+});
+
+test('listAllConversationsAsync resolves real ConversationService titles and falls back cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ls-titles-'));
+  const stateDir = path.join(tmpDir, 'state');
+  const appBrainDir = path.join(tmpDir, 'brain');
+  const activeId = 'app-titled-1111';
+  const archivedId = 'app-archived-2222';
+
+  try {
+    for (const [id, userText] of [
+      [activeId, '<USER_REQUEST>\nVery raw first prompt text\n</USER_REQUEST>'],
+      [archivedId, '<USER_REQUEST>\nArchived prompt text\n</USER_REQUEST>'],
+    ]) {
+      const logsDir = path.join(appBrainDir, id, '.system_generated', 'logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(logsDir, 'transcript.jsonl'),
+        `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: userText })}\n`,
+        'utf8'
+      );
+    }
+
+    const mockFetch = async () => ({
+      ok: true,
+      json: async () => ({
+        conversations: [
+          {
+            id: activeId,
+            annotations: { title: 'Checkout Debugging Session', archived: false },
+            state: {
+              summary: 'Investigating 404 API calls',
+              updateTime: '2026-12-05T01:00:00Z',
+            },
+          },
+          {
+            id: archivedId,
+            annotations: { title: 'Archived Conversation', archived: true },
+            state: { updateTime: '2026-12-05T02:00:00Z' },
+          },
+        ],
+      }),
+    });
+
+    const withLs = await listAllConversationsAsync({
+      stateDir,
+      appBrainDir,
+      lsAddress: '127.0.0.1:49999',
+      csrfToken: 'csrf-test',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(withLs.length, 1);
+    assert.equal(withLs[0].id, activeId);
+    assert.equal(withLs[0].title, 'Checkout Debugging Session');
+    assert.equal(withLs[0].preview, 'Investigating 404 API calls');
+
+    const fallbackRejected = await listAllConversationsAsync({
+      stateDir,
+      appBrainDir,
+      lsAddress: '127.0.0.1:49999',
+      csrfToken: 'csrf-test',
+      fetchImpl: async () => {
+        throw new Error('ECONNREFUSED');
+      },
+    });
+    assert.equal(fallbackRejected.length, 2);
+    assert.equal(
+      fallbackRejected.find((c) => c.id === activeId)?.title,
+      'Very raw first prompt text'
+    );
+
+    const fallbackMissingEnv = await listAllConversationsAsync({
+      stateDir,
+      appBrainDir,
+      lsAddress: null,
+      csrfToken: null,
+    });
+    assert.equal(fallbackMissingEnv.length, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('app-titles cache supplies real titles, hides archived entries, and syncAppTitles debounces cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-title-cache-'));
+  const stateDir = path.join(tmpDir, 'state');
+  const appBrainDir = path.join(tmpDir, 'brain');
+
+  try {
+    for (const [id, prompt] of [
+      ['app-cached-1111', '<USER_REQUEST>\nRaw prompt one\n</USER_REQUEST>'],
+      ['app-archived-2222', '<USER_REQUEST>\nRaw prompt archived\n</USER_REQUEST>'],
+      ['app-uncached-3333', '<USER_REQUEST>\nFallback prompt three\n</USER_REQUEST>'],
+    ]) {
+      const logsDir = path.join(appBrainDir, id, '.system_generated', 'logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(logsDir, 'transcript.jsonl'),
+        `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: prompt })}\n`,
+        'utf8'
+      );
+    }
+
+    const noEnvRes = await syncAppTitles({
+      stateDir,
+      lsAddress: null,
+      csrfToken: null,
+    });
+    assert.deepEqual(noEnvRes, { synced: false });
+
+    const syncRes = await syncAppTitles({
+      stateDir,
+      lsAddress: '127.0.0.1:49998',
+      csrfToken: 'csrf-secret',
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          conversations: [
+            {
+              id: 'app-cached-1111',
+              annotations: { title: 'Clean Cached Title', archived: false },
+              state: { summary: 'Cached summary', updateTime: '2026-12-05T02:00:00Z' },
+            },
+            {
+              id: 'app-archived-2222',
+              annotations: { title: 'Hidden Archived Chat', archived: true },
+              state: { updateTime: '2026-12-05T03:00:00Z' },
+            },
+          ],
+        }),
+      }),
+    });
+    assert.deepEqual(syncRes, { synced: true, count: 2 });
+
+    const loadedCache = loadAppTitlesCache(stateDir);
+    assert.equal(loadedCache['app-cached-1111']?.title, 'Clean Cached Title');
+    assert.equal(loadedCache['app-archived-2222']?.archived, true);
+
+    const skippedRes = await syncAppTitles({
+      stateDir,
+      lsAddress: '127.0.0.1:49998',
+      csrfToken: 'csrf-secret',
+      minIntervalMs: 60_000,
+      fetchImpl: async () => {
+        throw new Error('Should not fetch when debounced');
+      },
+    });
+    assert.deepEqual(skippedRes, { synced: false, skipped: true });
+
+    const listed = listAppConversations({ appBrainDir, stateDir });
+    assert.equal(listed.length, 2);
+    assert.equal(listed.some((c) => c.id === 'app-archived-2222'), false);
+    const cachedEntry = listed.find((c) => c.id === 'app-cached-1111');
+    const uncachedEntry = listed.find((c) => c.id === 'app-uncached-3333');
+    assert.equal(cachedEntry?.title, 'Clean Cached Title');
+    assert.equal(cachedEntry?.preview, 'Cached summary');
+    assert.equal(uncachedEntry?.title, 'Fallback prompt three');
+
+    saveAppTitlesCache(stateDir, { 'app-cached-1111': { title: 'Overwritten Title' } });
+    assert.equal(loadAppTitlesCache(stateDir)['app-cached-1111']?.title, 'Overwritten Title');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
