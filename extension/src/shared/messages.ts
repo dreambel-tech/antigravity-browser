@@ -118,6 +118,14 @@ export interface ConversationSummary {
   preview: string;
 }
 
+export interface ExternalAppHandoffAction {
+  id: string;
+  summary: string;
+  tabId?: number | null;
+  tabUrl?: string | null;
+  at?: string;
+}
+
 export interface ExternalAppHandoff {
   id: string;
   appConversationId: string | null;
@@ -125,6 +133,8 @@ export interface ExternalAppHandoff {
   appRequestPreview: string | null;
   actionSummary: string;
   actions: string[];
+  actionItems?: ExternalAppHandoffAction[];
+  tabId?: number | null;
   tabUrl: string | null;
   tabTitle: string | null;
   completedAt: string;
@@ -143,6 +153,7 @@ export type ExtensionRuntimeMessage =
   | { type: 'GET_STATUS' }
   | { type: 'SHARE_ACTIVE_TAB' }
   | { type: 'UNSHARE_TAB'; tabId?: number }
+  | { type: 'FOCUS_TAB'; tabId: number }
   | { type: 'UNSHARE_ALL_TABS' }
   | { type: 'OPEN_SIDE_PANEL' }
   | { type: 'EMERGENCY_STOP' }

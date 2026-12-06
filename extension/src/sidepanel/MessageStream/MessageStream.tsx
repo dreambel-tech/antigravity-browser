@@ -5,6 +5,7 @@ import type {
   ChatMessage,
   ChatToolStep,
   ExternalAppHandoff,
+  SharedTabSummary,
 } from '../../shared/messages';
 import { AppHandoffCard } from '../AppHandoffCard';
 import { MarkdownText } from '../MarkdownText';
@@ -14,12 +15,17 @@ export interface MessageStreamProps {
   conversationId?: string | null;
   messages: ChatMessage[];
   externalHandoff?: ExternalAppHandoff | null;
+  sharedTabs?: SharedTabSummary[];
   isStreaming: boolean;
   isConnected: boolean;
   onReconnect: () => void;
   onOpenLocalFile?: (filePath: string, reveal?: boolean) => void;
   onOpenHandoffInExtension?: (conversationId: string) => void;
   onOpenHandoffInApp?: (conversationId: string | null) => void;
+  onStartNewChatFromHandoff?: () => void;
+  onDismissHandoff?: () => void;
+  onRemoveHandoffAction?: (actionId: string, index: number) => void;
+  onFocusTab?: (tabId: number) => void;
 }
 
 function getStepDisplayText(step: ChatToolStep): string {
@@ -74,12 +80,17 @@ export function MessageStream({
   conversationId = null,
   messages,
   externalHandoff = null,
+  sharedTabs = [],
   isStreaming,
   isConnected,
   onReconnect,
   onOpenLocalFile,
   onOpenHandoffInExtension,
   onOpenHandoffInApp,
+  onStartNewChatFromHandoff,
+  onDismissHandoff,
+  onRemoveHandoffAction,
+  onFocusTab,
 }: MessageStreamProps) {
   const containerRef = useRef<HTMLElement | null>(null);
   const lastScrolledStateRef = useRef<{
@@ -195,8 +206,13 @@ export function MessageStream({
           <AppHandoffCard
             handoff={externalHandoff}
             variant="hero"
+            sharedTabs={sharedTabs}
             onOpenInExtension={onOpenHandoffInExtension}
             onOpenInApp={onOpenHandoffInApp}
+            onStartNewChat={onStartNewChatFromHandoff}
+            onDismiss={onDismissHandoff}
+            onRemoveAction={onRemoveHandoffAction}
+            onFocusTab={onFocusTab}
           />
         ) : (
           <div className="message-stream__empty">
@@ -209,17 +225,22 @@ export function MessageStream({
           </div>
         )
       ) : (
-        <div className="message-stream__list">
+        <>
           {externalHandoff &&
           onOpenHandoffInExtension &&
           onOpenHandoffInApp ? (
             <AppHandoffCard
               handoff={externalHandoff}
               variant="compact"
+              sharedTabs={sharedTabs}
               onOpenInExtension={onOpenHandoffInExtension}
               onOpenInApp={onOpenHandoffInApp}
+              onDismiss={onDismissHandoff}
+              onRemoveAction={onRemoveHandoffAction}
+              onFocusTab={onFocusTab}
             />
           ) : null}
+          <div className="message-stream__list">
           {messages.map((message, index) => {
             const isLast = index === messages.length - 1;
             const isActiveStream =
@@ -380,7 +401,8 @@ export function MessageStream({
               </article>
             );
           })}
-        </div>
+          </div>
+        </>
       )}
     </section>
   );

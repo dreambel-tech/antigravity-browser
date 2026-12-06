@@ -75,7 +75,7 @@ const MAX_PAIR_BODY_BYTES = 4096;
 const EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/([a-p]{32})$/;
 const HANDOFF_IGNORED_TOOLS = new Set(['browser_status', 'browser_list_tabs']);
 const EXTERNAL_HANDOFF_GROUP_WINDOW_MS = 60_000;
-const EXTERNAL_HANDOFF_TTL_MS = 5 * 60 * 1000;
+const EXTERNAL_HANDOFF_TTL_MS = 15 * 60 * 1000;
 const MAX_HANDOFF_ACTIONS = 6;
 
 /**
@@ -250,6 +250,8 @@ function mapToolErrorStatus(errorCode) {
  *   openLocalFileFn?: typeof openLocalFileSafe,
  *   openAntigravityAppFn?: typeof openAntigravityAppSafe,
  *   onRestartRequested?: ((ctx: { port: number, stateDir: string }) => void | Promise<void>) | null,
+ *   handoffGroupWindowMs?: number,
+ *   handoffTtlMs?: number,
  * }} [options]
  */
 export function createBridgeHubServer({
@@ -269,6 +271,8 @@ export function createBridgeHubServer({
   openLocalFileFn = openLocalFileSafe,
   openAntigravityAppFn = openAntigravityAppSafe,
   onRestartRequested = null,
+  handoffGroupWindowMs = EXTERNAL_HANDOFF_GROUP_WINDOW_MS,
+  handoffTtlMs = EXTERNAL_HANDOFF_TTL_MS,
 } = {}) {
   const hubFilePath = path.join(stateDir, 'hub.json');
   const pairingFilePath = path.join(stateDir, 'pairing.json');
@@ -323,6 +327,8 @@ export function createBridgeHubServer({
    *   appRequestPreview: string | null,
    *   actionSummary: string,
    *   actions: string[],
+   *   actionItems: Array<{ id: string, summary: string, tabId: number | null, tabUrl: string | null, at: string }>,
+   *   tabId: number | null,
    *   tabUrl: string | null,
    *   tabTitle: string | null,
    *   completedAt: string,
@@ -336,7 +342,7 @@ export function createBridgeHubServer({
       return null;
     }
     const updatedMs = Date.parse(latestExternalHandoff.updatedAt);
-    if (!Number.isFinite(updatedMs) || Date.now() - updatedMs > EXTERNAL_HANDOFF_TTL_MS) {
+    if (!Number.isFinite(updatedMs) || Date.now() - updatedMs > handoffTtlMs) {
       latestExternalHandoff = null;
       return null;
     }
@@ -351,6 +357,16 @@ export function createBridgeHubServer({
       resultData && typeof resultData === 'object' && !Array.isArray(resultData)
         ? /** @type {Record<string, unknown>} */ (resultData)
         : {};
+    const rawTabId =
+      typeof dataObj.tabId === 'number' &&
+      Number.isInteger(dataObj.tabId) &&
+      dataObj.tabId > 0
+        ? dataObj.tabId
+        : typeof args?.tabId === 'number' &&
+            Number.isInteger(args.tabId) &&
+            args.tabId > 0
+          ? args.tabId
+          : null;
     const rawUrl =
       typeof dataObj.url === 'string' && dataObj.url.trim()
         ? dataObj.url.trim().slice(0, 512)
@@ -368,20 +384,49 @@ export function createBridgeHubServer({
 
     const existing = getFreshExternalHandoff();
     const existingUpdatedMs = existing ? Date.parse(existing.updatedAt) : NaN;
+    const withinBurstWindow =
+      Number.isFinite(existingUpdatedMs) &&
+      nowMs - existingUpdatedMs <= handoffGroupWindowMs;
+    const sameKnownAppConversation =
+      existing !== null &&
+      Boolean(existing.appConversationId) &&
+      Boolean(detectedApp?.id) &&
+      existing.appConversationId === detectedApp.id;
     const sameAppOrUpgrade =
       existing !== null &&
-      Number.isFinite(existingUpdatedMs) &&
-      nowMs - existingUpdatedMs <= EXTERNAL_HANDOFF_GROUP_WINDOW_MS &&
-      (existing.appConversationId === (detectedApp?.id ?? null) ||
-        existing.appConversationId === null ||
-        detectedApp?.id === null ||
-        detectedApp === null);
+      (sameKnownAppConversation ||
+        (withinBurstWindow &&
+          (existing.appConversationId === (detectedApp?.id ?? null) ||
+            existing.appConversationId === null ||
+            detectedApp?.id === null ||
+            detectedApp === null)));
+
+    const actionItem = {
+      id: crypto.randomUUID(),
+      summary: actionSummary,
+      tabId: rawTabId,
+      tabUrl: rawUrl,
+      at: nowIso,
+    };
 
     if (sameAppOrUpgrade && existing) {
-      const nextActions =
-        existing.actions[existing.actions.length - 1] === actionSummary
-          ? existing.actions
-          : [...existing.actions, actionSummary].slice(-MAX_HANDOFF_ACTIONS);
+      const existingItems = Array.isArray(existing.actionItems)
+        ? existing.actionItems
+        : existing.actions.map((summary, idx) => ({
+            id: `${existing.id}-item-${idx}`,
+            summary,
+            tabId: idx === existing.actions.length - 1 ? (existing.tabId ?? null) : null,
+            tabUrl: idx === existing.actions.length - 1 ? (existing.tabUrl ?? null) : null,
+            at: existing.updatedAt,
+          }));
+      const lastItem = existingItems[existingItems.length - 1];
+      const nextItems =
+        lastItem &&
+        lastItem.summary === actionSummary &&
+        (lastItem.tabId ?? null) === (rawTabId ?? null)
+          ? existingItems
+          : [...existingItems, actionItem].slice(-MAX_HANDOFF_ACTIONS);
+      const nextActions = nextItems.map((entry) => entry.summary);
       latestExternalHandoff = {
         ...existing,
         appConversationId: detectedApp?.id ?? existing.appConversationId,
@@ -390,6 +435,8 @@ export function createBridgeHubServer({
           detectedApp?.latestUserPrompt ?? existing.appRequestPreview,
         actionSummary,
         actions: nextActions,
+        actionItems: nextItems,
+        tabId: rawTabId ?? existing.tabId ?? null,
         tabUrl: rawUrl ?? existing.tabUrl,
         tabTitle: rawTitle ?? existing.tabTitle,
         updatedAt: nowIso,
@@ -402,6 +449,8 @@ export function createBridgeHubServer({
         appRequestPreview: detectedApp?.latestUserPrompt ?? null,
         actionSummary,
         actions: [actionSummary],
+        actionItems: [actionItem],
+        tabId: rawTabId,
         tabUrl: rawUrl,
         tabTitle: rawTitle,
         completedAt: nowIso,
@@ -1288,6 +1337,68 @@ export function createBridgeHubServer({
 
         if (msg?.type === 'dismiss_external_handoff') {
           latestExternalHandoff = null;
+          broadcastToSidepanels({ type: 'external_handoff_dismissed' });
+          return;
+        }
+
+        if (msg?.type === 'remove_external_handoff_action') {
+          const current = getFreshExternalHandoff();
+          if (!current) {
+            broadcastToSidepanels({ type: 'external_handoff_dismissed' });
+            return;
+          }
+          const currentItems = Array.isArray(current.actionItems)
+            ? current.actionItems
+            : current.actions.map((summary, idx) => ({
+                id: `${current.id}-item-${idx}`,
+                summary,
+                tabId:
+                  idx === current.actions.length - 1 ? (current.tabId ?? null) : null,
+                tabUrl:
+                  idx === current.actions.length - 1 ? (current.tabUrl ?? null) : null,
+                at: current.updatedAt,
+              }));
+          const targetActionId =
+            typeof msg.actionId === 'string' && msg.actionId.trim()
+              ? msg.actionId.trim()
+              : null;
+          const targetIndex =
+            typeof msg.index === 'number' && Number.isInteger(msg.index)
+              ? msg.index
+              : -1;
+
+          let nextItems = currentItems;
+          if (targetActionId) {
+            nextItems = currentItems.filter((item) => item.id !== targetActionId);
+          }
+          if (
+            nextItems.length === currentItems.length &&
+            targetIndex >= 0 &&
+            targetIndex < currentItems.length
+          ) {
+            nextItems = currentItems.filter((_, idx) => idx !== targetIndex);
+          }
+
+          if (nextItems.length === 0) {
+            latestExternalHandoff = null;
+            broadcastToSidepanels({ type: 'external_handoff_dismissed' });
+            return;
+          }
+
+          const latestRemaining = nextItems[nextItems.length - 1];
+          latestExternalHandoff = {
+            ...current,
+            actionSummary: latestRemaining.summary,
+            actions: nextItems.map((item) => item.summary),
+            actionItems: nextItems,
+            tabId: latestRemaining.tabId ?? current.tabId ?? null,
+            tabUrl: latestRemaining.tabUrl ?? current.tabUrl,
+            updatedAt: new Date().toISOString(),
+          };
+          broadcastToSidepanels({
+            type: 'external_handoff',
+            handoff: latestExternalHandoff,
+          });
           return;
         }
 

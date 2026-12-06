@@ -2577,6 +2577,7 @@ test('Bridge Hub broadcasts external_handoff on App Chrome Use, groups bursts, d
     );
     assert.equal(firstHandoffMsg.handoff.actionSummary, 'Opened instagram.com');
     assert.deepEqual(firstHandoffMsg.handoff.actions, ['Opened instagram.com']);
+    assert.equal(firstHandoffMsg.handoff.tabId, 77);
     const groupedId = firstHandoffMsg.handoff.id;
 
     // 2. Second tool in same burst updates the same handoff ID
@@ -2680,6 +2681,202 @@ test('Bridge Hub broadcasts external_handoff on App Chrome Use, groups bursts, d
 
     spWs2.close();
     spWs.close();
+    extWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
+  }
+});
+
+test('Bridge Hub groups same App conversation handoffs beyond burst window and broadcasts external_handoff_dismissed', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-handoff-group-'));
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-handoff-group-brain-'));
+  const appConvId = '22345678-1234-4123-8123-123456789abc';
+  const appLogs = path.join(brainDir, appConvId, '.system_generated', 'logs');
+  fs.mkdirSync(appLogs, { recursive: true });
+  fs.writeFileSync(
+    path.join(appLogs, 'transcript.jsonl'),
+    `${JSON.stringify({
+      step_index: 1,
+      type: 'USER_INPUT',
+      content: '<USER_REQUEST>Inspect docs in Chrome</USER_REQUEST>',
+      created_at: new Date().toISOString(),
+    })}\n`,
+    'utf8'
+  );
+
+  const mockFetch = async () => ({
+    ok: true,
+    async json() {
+      return {
+        conversations: [
+          {
+            id: appConvId,
+            annotations: { title: 'Docs check' },
+            state: {
+              summary: 'Inspect docs',
+              runState: 'RUN_STATE_RUNNING',
+              updateTime: new Date().toISOString(),
+            },
+          },
+        ],
+      };
+    },
+  });
+
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    appBrainDir: brainDir,
+    lsAddress: '127.0.0.1:49997',
+    csrfToken: 'csrf-group-test',
+    fetchImpl: mockFetch,
+    pingIntervalMs: 0,
+    handoffGroupWindowMs: 25,
+    handoffTtlMs: 60_000,
+    runnerFactory: ({ conversationId }) => new MockChatRunner({ conversationId }),
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const extWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/extension',
+      origin: VALID_EXT_ORIGIN,
+    });
+    extWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(extWs, (m) => m.type === 'auth_ok');
+
+    const spWs1 = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs1.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs1, (m) => m.type === 'auth_ok');
+
+    const spWs2 = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs2.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs2, (m) => m.type === 'auth_ok');
+
+    const triggerTool = async (tool, args, data) => {
+      const ipcPromise = fetch(`${baseUrl}/ipc/tool`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Antigravity-Hub-Secret': hub.getHubSecret(),
+        },
+        body: JSON.stringify({ tool, args }),
+      });
+      const req = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+      extWs.sendJson({
+        type: 'tool_response',
+        requestId: req.requestId,
+        ok: true,
+        origin: 'https://example.com',
+        data,
+      });
+      const res = await ipcPromise;
+      assert.equal(res.status, 200);
+    };
+
+    await triggerTool(
+      'browser_open_tab',
+      { url: 'https://example.com/' },
+      { tabId: 10, url: 'https://example.com/', title: 'Example' }
+    );
+    const h1 = await nextJsonFrame(spWs1, (m) => m.type === 'external_handoff');
+    await nextJsonFrame(spWs2, (m) => m.type === 'external_handoff');
+
+    // Wait longer than handoffGroupWindowMs (25ms), still same App conversation
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    await triggerTool(
+      'browser_scroll',
+      { tabId: 10, deltaY: 400 },
+      { scrolled: true }
+    );
+    const h2 = await nextJsonFrame(spWs1, (m) => m.type === 'external_handoff');
+    await nextJsonFrame(spWs2, (m) => m.type === 'external_handoff');
+    assert.equal(h2.handoff.id, h1.handoff.id);
+    assert.equal(h2.handoff.actions.length, 2);
+    assert.equal(h2.handoff.actionItems.length, 2);
+
+    // Removing one action updates all Side Panels and keeps the remaining action
+    spWs1.sendJson({
+      type: 'remove_external_handoff_action',
+      actionId: h2.handoff.actionItems[1].id,
+      index: 1,
+    });
+    const pruned1 = await nextJsonFrame(spWs1, (m) => m.type === 'external_handoff');
+    const pruned2 = await nextJsonFrame(spWs2, (m) => m.type === 'external_handoff');
+    assert.equal(pruned1.handoff.actionItems.length, 1);
+    assert.equal(pruned1.handoff.actionSummary, 'Opened example.com');
+    assert.equal(pruned2.handoff.actionItems.length, 1);
+
+    // Removing the last remaining action broadcasts external_handoff_dismissed
+    spWs1.sendJson({
+      type: 'remove_external_handoff_action',
+      actionId: pruned1.handoff.actionItems[0].id,
+      index: 0,
+    });
+    const dismissed1 = await nextJsonFrame(
+      spWs1,
+      (m) => m.type === 'external_handoff_dismissed'
+    );
+    const dismissed2 = await nextJsonFrame(
+      spWs2,
+      (m) => m.type === 'external_handoff_dismissed'
+    );
+    assert.equal(dismissed1.type, 'external_handoff_dismissed');
+    assert.equal(dismissed2.type, 'external_handoff_dismissed');
+
+    // Next Chrome Use action after dismissal produces a brand-new handoff ID
+    await triggerTool(
+      'browser_click',
+      { tabId: 10, ref: 'e1' },
+      { clicked: true }
+    );
+    const h3 = await nextJsonFrame(spWs1, (m) => m.type === 'external_handoff');
+    await nextJsonFrame(spWs2, (m) => m.type === 'external_handoff');
+    assert.notEqual(h3.handoff.id, h1.handoff.id);
+    assert.deepEqual(h3.handoff.actions, ['Clicked element']);
+
+    // Dismissing all directly also broadcasts external_handoff_dismissed
+    spWs1.sendJson({ type: 'dismiss_external_handoff' });
+    const cleared1 = await nextJsonFrame(
+      spWs1,
+      (m) => m.type === 'external_handoff_dismissed'
+    );
+    const cleared2 = await nextJsonFrame(
+      spWs2,
+      (m) => m.type === 'external_handoff_dismissed'
+    );
+    assert.equal(cleared1.type, 'external_handoff_dismissed');
+    assert.equal(cleared2.type, 'external_handoff_dismissed');
+
+    spWs2.close();
+    spWs1.close();
     extWs.close();
   } finally {
     await hub.stop();

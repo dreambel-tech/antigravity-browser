@@ -985,6 +985,8 @@ function isRuntimeMessage(value: unknown): value is ExtensionRuntimeMessage {
     }
     case 'UNSHARE_TAB':
       return candidate.tabId === undefined || typeof candidate.tabId === 'number';
+    case 'FOCUS_TAB':
+      return typeof candidate.tabId === 'number' && Number.isInteger(candidate.tabId);
     case 'PAIR_WITH_CODE':
       return typeof candidate.code === 'string';
     default:
@@ -1059,6 +1061,19 @@ async function handleUnshareTab(tabId?: number): Promise<ExtensionStatus> {
 async function handleUnshareAllTabs(): Promise<ExtensionStatus> {
   const ungroupedIds = await unshareAllTabs();
   await Promise.all(ungroupedIds.map((id) => releaseTabControl(id)));
+  return getExtensionStatus();
+}
+
+async function handleFocusTab(tabId: number): Promise<ExtensionStatus> {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.windowId !== undefined) {
+      await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    }
+    await chrome.tabs.update(tabId, { active: true });
+  } catch {
+    // Tab may already be closed; returning latest status prunes it from UI.
+  }
   return getExtensionStatus();
 }
 
@@ -1242,6 +1257,8 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
         return { ok: true, status: await handleShareActiveTab() };
       case 'UNSHARE_TAB':
         return { ok: true, status: await handleUnshareTab(rawMessage.tabId) };
+      case 'FOCUS_TAB':
+        return { ok: true, status: await handleFocusTab(rawMessage.tabId) };
       case 'UNSHARE_ALL_TABS':
         return { ok: true, status: await handleUnshareAllTabs() };
       case 'OPEN_SIDE_PANEL':

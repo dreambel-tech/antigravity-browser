@@ -9,6 +9,7 @@ import {
 import { Icon } from '../../components/Icon';
 import { t } from '../../i18n';
 import type {
+  ExternalAppHandoff,
   ModelOption,
   RegionCaptureAttachment,
   SharedTabSummary,
@@ -36,6 +37,8 @@ export interface PromptComposerProps {
   sharedTabs: SharedTabSummary[];
   textSelection: TextSelectionContext | null;
   regionCaptures: RegionCaptureAttachment[];
+  handoffContext?: ExternalAppHandoff | null;
+  focusSignal?: number;
   isCapturingRegion: boolean;
   models: ModelOption[];
   selectedModel: string;
@@ -43,9 +46,11 @@ export interface PromptComposerProps {
   onCancelFork: () => void;
   onSelectModel: (modelId: string) => void;
   onToggleActiveTabShare: () => void;
+  onFocusTab: (tabId: number) => void;
   onUnshareTab: (tabId: number) => void;
   onUnshareAllTabs: () => void;
   onDismissSelection: () => void;
+  onDismissHandoffContext?: () => void;
   onRemoveCapture: (captureId: string) => void;
   onStartRegionCapture: () => void;
   onSelectQuickPrompt: (prompt: string) => void;
@@ -74,6 +79,8 @@ export function PromptComposer({
   sharedTabs,
   textSelection,
   regionCaptures,
+  handoffContext = null,
+  focusSignal = 0,
   isCapturingRegion,
   models,
   selectedModel,
@@ -81,9 +88,11 @@ export function PromptComposer({
   onCancelFork,
   onSelectModel,
   onToggleActiveTabShare,
+  onFocusTab,
   onUnshareTab,
   onUnshareAllTabs,
   onDismissSelection,
+  onDismissHandoffContext,
   onRemoveCapture,
   onStartRegionCapture,
   onSelectQuickPrompt,
@@ -170,13 +179,20 @@ export function PromptComposer({
   const isForkLocked = isReadOnly && !isForkUnlocked;
   const inputDisabled = disabled || !isConnected || isForkLocked;
   const showStopButton = isStreaming || isAgentActive;
-  const hasAttachments = Boolean(textSelection) || regionCaptures.length > 0;
+  const hasAttachments =
+    Boolean(handoffContext) || Boolean(textSelection) || regionCaptures.length > 0;
 
   useEffect(() => {
     if (isReadOnly && isForkUnlocked) {
       textareaRef.current?.focus();
     }
   }, [isReadOnly, isForkUnlocked]);
+
+  useEffect(() => {
+    if (focusSignal > 0 && !inputDisabled) {
+      textareaRef.current?.focus();
+    }
+  }, [focusSignal, inputDisabled]);
 
   useEffect(() => {
     if (isForkLocked) {
@@ -300,6 +316,50 @@ export function PromptComposer({
           ) : null}
           {hasAttachments ? (
           <div className="prompt-composer__attachments">
+            {handoffContext ? (
+              <div className="prompt-composer__context-pill prompt-composer__context-pill--handoff">
+                <span
+                  className="prompt-composer__context-pill-body"
+                  tabIndex={0}
+                >
+                  <Icon name="forum" size={14} />
+                  <span className="prompt-composer__context-pill-label">
+                    {handoffContext.appConversationTitle ||
+                      handoffContext.appRequestPreview ||
+                      t('handoff.contextChipFallback')}
+                  </span>
+                </span>
+                {onDismissHandoffContext ? (
+                  <button
+                    type="button"
+                    className="prompt-composer__context-pill-close"
+                    aria-label={t('handoff.removeContextAria')}
+                    title={t('handoff.removeContextAria')}
+                    onClick={() => {
+                      onDismissHandoffContext();
+                      textareaRef.current?.focus();
+                    }}
+                  >
+                    <Icon name="close" size={14} />
+                  </button>
+                ) : null}
+                <div
+                  className="prompt-composer__preview-tooltip"
+                  role="tooltip"
+                >
+                  <p className="prompt-composer__preview-quote">
+                    {handoffContext.actionSummary}
+                  </p>
+                  <span className="prompt-composer__preview-meta">
+                    {handoffContext.appConversationTitle
+                      ? t('handoff.fromConversation', {
+                          title: handoffContext.appConversationTitle,
+                        })
+                      : t('handoff.contextTooltipSource')}
+                  </span>
+                </div>
+              </div>
+            ) : null}
             {textSelection ? (
               <div className="prompt-composer__context-pill">
                 <span
@@ -394,9 +454,11 @@ export function PromptComposer({
           placeholder={t(
             isReadOnly
               ? 'sidePanel.continuePlaceholder'
-              : hasAttachments
-                ? 'sidePanel.selectionPlaceholder'
-                : 'sidePanel.composerPlaceholder'
+              : handoffContext
+                ? 'handoff.composerPlaceholder'
+                : hasAttachments
+                  ? 'sidePanel.selectionPlaceholder'
+                  : 'sidePanel.composerPlaceholder'
           )}
           aria-label={t('sidePanel.composerAriaLabel')}
           disabled={inputDisabled}
@@ -550,26 +612,40 @@ export function PromptComposer({
                     </div>
 
                     <div className="prompt-composer__tabs-list">
-                      {sharedTabs.map((tab) => (
-                        <div key={tab.id} className="prompt-composer__tab-row">
-                          <span
-                            className="prompt-composer__tab-row-title"
-                            title={tab.title || tab.url}
-                          >
-                            {tab.title || tab.url || `Tab ${tab.id}`}
-                          </span>
-                          <button
-                            type="button"
-                            className="prompt-composer__tab-row-remove"
-                            aria-label={t('actions.unshareTabAria')}
-                            title={t('actions.unshareTabAria')}
-                            disabled={isBusy}
-                            onClick={() => onUnshareTab(tab.id)}
-                          >
-                            <Icon name="close" size={16} />
-                          </button>
-                        </div>
-                      ))}
+                      {sharedTabs.map((tab) => {
+                        const tabLabel = tab.title || tab.url || `Tab ${tab.id}`;
+                        return (
+                          <div key={tab.id} className="prompt-composer__tab-row">
+                            <button
+                              type="button"
+                              className="prompt-composer__tab-row-trigger"
+                              aria-label={t('actions.focusTabAria', {
+                                title: tabLabel,
+                              })}
+                              title={tab.title || tab.url}
+                              disabled={isBusy}
+                              onClick={() => {
+                                setOpenPopover(null);
+                                onFocusTab(tab.id);
+                              }}
+                            >
+                              <span className="prompt-composer__tab-row-title">
+                                {tabLabel}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="prompt-composer__tab-row-remove"
+                              aria-label={t('actions.unshareTabAria')}
+                              title={t('actions.unshareTabAria')}
+                              disabled={isBusy}
+                              onClick={() => onUnshareTab(tab.id)}
+                            >
+                              <Icon name="close" size={16} />
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 ) : null}

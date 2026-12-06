@@ -63,11 +63,19 @@
     outline: none;
     cursor: default;
     color: inherit;
+    min-width: 0;
 
     .ag-icon {
       color: var(--blue-400);
       flex: none;
     }
+  }
+
+  &__context-pill-label {
+    max-width: 190px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   &__context-pill--image &__context-pill-body {
@@ -409,12 +417,32 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--s-2);
-    padding: 5px 6px 5px 8px;
+    gap: var(--s-1);
+    padding: 2px 4px;
     border-radius: var(--r-sm);
 
     &:hover {
       background-color: var(--surface);
+    }
+  }
+
+  &__tab-row-trigger {
+    appearance: none;
+    flex: 1;
+    min-width: 0;
+    padding: 4px;
+    border: 0;
+    border-radius: var(--r-xs);
+    background: transparent;
+    font-family: inherit;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+
+    &:disabled {
+      cursor: default;
+      opacity: 0.55;
     }
   }
 

@@ -15,7 +15,7 @@ Connect [Google Antigravity](https://antigravity.google) safely to your everyday
   - **Warm `agy` Pre-Warming**: Pre-warms `agy --input-format stream-json --output-format stream-json` for fast multi-turn responses and supports one-click **Restart bridge**.
   - **Model & Effort Selector**: Pick available models (queried via bounded `agy models` with safe fallback to `Auto`) and reasoning effort directly from the composer.
   - **Live Text Selection & Visual Region Capture**: Highlight text on a page to attach live quote context, or drag-select any screen region to attach cropped visual context to your prompt.
-  - **Unified Conversation History & Contextual App Handoff**: Search and filter Side Panel chats and read-only Antigravity App trajectories (with explicit fork-in-panel confirmation), continue seamlessly when Antigravity App triggers Chrome Use via an inline handoff card (**View in extension** / **Open in App**), and click safe local file links directly from responses.
+  - **Unified Conversation History & Contextual App Handoff**: Search and filter Side Panel chats and read-only Antigravity App trajectories (with explicit fork-in-panel confirmation), continue seamlessly when Antigravity App triggers Chrome Use via an inline handoff card (**New chat** / **View thread** / **Open in App**) with a detachable composer context chip, and click safe local file links directly from responses.
 
 ## Preview
 

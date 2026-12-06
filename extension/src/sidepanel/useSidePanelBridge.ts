@@ -8,6 +8,7 @@ import {
   type ConversationFilterSource,
   type ConversationSummary,
   type ExternalAppHandoff,
+  type ExternalAppHandoffAction,
   type ModelOption,
   STORAGE_MODEL_KEY,
   STORAGE_TOKEN_KEY,
@@ -16,6 +17,7 @@ import {
 
 const SIDEPANEL_WS_URL = 'ws://127.0.0.1:18792/ws/sidepanel';
 const RECONNECT_DELAY_MS = 3000;
+const CLIENT_HANDOFF_TTL_MS = 15 * 60 * 1000;
 export const HISTORY_PAGE_SIZE = 15;
 
 export interface FetchConversationsOptions {
@@ -67,6 +69,7 @@ export interface UseSidePanelBridgeResult {
   selectConversation: (conversationId: string, source: 'cli' | 'app') => void;
   startNewConversation: (options?: { preserveHandoff?: boolean }) => void;
   dismissExternalHandoff: () => void;
+  removeExternalHandoffAction: (actionId: string, index: number) => void;
   openAppConversation: (conversationId?: string | null) => boolean;
   deleteConversations: (conversationIds: string[]) => boolean;
   openLocalFile: (filePath: string, reveal?: boolean) => boolean;
@@ -114,6 +117,61 @@ function normalizeExternalHandoff(raw: unknown): ExternalAppHandoff | null {
       )
     : [actionSummary];
   const nowIso = new Date().toISOString();
+  const normalizedActions = actions.length > 0 ? actions : [actionSummary];
+  const rawTabId =
+    typeof rec.tabId === 'number' &&
+    Number.isInteger(rec.tabId) &&
+    rec.tabId > 0
+      ? rec.tabId
+      : null;
+  const rawTabUrl =
+    typeof rec.tabUrl === 'string' && rec.tabUrl.trim()
+      ? rec.tabUrl.trim()
+      : null;
+  const rawActionItems: ExternalAppHandoffAction[] = Array.isArray(rec.actionItems)
+    ? rec.actionItems
+        .map((entry, idx): ExternalAppHandoffAction | null => {
+          const item = asRecord(entry);
+          const summary =
+            typeof item.summary === 'string' && item.summary.trim()
+              ? item.summary.trim()
+              : null;
+          if (!summary) return null;
+          const itemId =
+            typeof item.id === 'string' && item.id.trim()
+              ? item.id.trim()
+              : `${id}-item-${idx}`;
+          const itemTabId =
+            typeof item.tabId === 'number' &&
+            Number.isInteger(item.tabId) &&
+            item.tabId > 0
+              ? item.tabId
+              : null;
+          const itemTabUrl =
+            typeof item.tabUrl === 'string' && item.tabUrl.trim()
+              ? item.tabUrl.trim()
+              : null;
+          return {
+            id: itemId,
+            summary,
+            tabId: itemTabId,
+            tabUrl: itemTabUrl,
+            ...(typeof item.at === 'string' && item.at.trim()
+              ? { at: item.at.trim() }
+              : {}),
+          };
+        })
+        .filter((entry): entry is ExternalAppHandoffAction => entry !== null)
+    : [];
+  const actionItems: ExternalAppHandoffAction[] =
+    rawActionItems.length > 0
+      ? rawActionItems
+      : normalizedActions.map((summary, idx) => ({
+          id: `${id}-item-${idx}`,
+          summary,
+          tabId: idx === normalizedActions.length - 1 ? rawTabId : null,
+          tabUrl: idx === normalizedActions.length - 1 ? rawTabUrl : null,
+        }));
   return {
     id,
     appConversationId:
@@ -129,11 +187,10 @@ function normalizeExternalHandoff(raw: unknown): ExternalAppHandoff | null {
         ? rec.appRequestPreview.trim()
         : null,
     actionSummary,
-    actions: actions.length > 0 ? actions : [actionSummary],
-    tabUrl:
-      typeof rec.tabUrl === 'string' && rec.tabUrl.trim()
-        ? rec.tabUrl.trim()
-        : null,
+    actions: normalizedActions,
+    actionItems,
+    tabId: rawTabId,
+    tabUrl: rawTabUrl,
     tabTitle:
       typeof rec.tabTitle === 'string' && rec.tabTitle.trim()
         ? rec.tabTitle.trim()
@@ -307,6 +364,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
   const streamingMsgIdRef = useRef<string | null>(null);
   const activeConversationIdRef = useRef<string | null>(null);
   const activeSourceRef = useRef<'cli' | 'app'>('cli');
+  const messagesCountRef = useRef<number>(0);
   const isStreamingRef = useRef<boolean>(false);
   const selectedModelRef = useRef<string>('auto');
   const externalHandoffRef = useRef<ExternalAppHandoff | null>(null);
@@ -386,6 +444,10 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
   ]);
 
   useEffect(() => {
+    messagesCountRef.current = messages.length;
+  }, [messages.length]);
+
+  useEffect(() => {
     isStreamingRef.current = isStreaming;
   }, [isStreaming]);
 
@@ -395,6 +457,25 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
 
   useEffect(() => {
     externalHandoffRef.current = externalHandoff;
+  }, [externalHandoff]);
+
+  useEffect(() => {
+    if (!externalHandoff) {
+      return;
+    }
+    const updatedMs = Date.parse(externalHandoff.updatedAt);
+    const elapsedMs = Number.isFinite(updatedMs) ? Date.now() - updatedMs : 0;
+    const remainingMs = CLIENT_HANDOFF_TTL_MS - elapsedMs;
+    if (remainingMs <= 0) {
+      externalHandoffRef.current = null;
+      setExternalHandoff(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      externalHandoffRef.current = null;
+      setExternalHandoff(null);
+    }, remainingMs);
+    return () => clearTimeout(timer);
   }, [externalHandoff]);
 
   useEffect(() => {
@@ -420,6 +501,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
       setIsReadOnly(false);
       externalHandoffRef.current = null;
       adoptedHandoffIdRef.current = null;
+      messagesCountRef.current = 0;
       setExternalHandoff(null);
       setMessages([]);
       setIsStreaming(false);
@@ -475,18 +557,25 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
             return;
           }
           adoptedHandoffIdRef.current = handoff.id;
+          externalHandoffRef.current = handoff;
+          setExternalHandoff(handoff);
+
+          // Keep any active conversation intact; MessageStream surfaces the compact handoff bar.
+          if (messagesCountRef.current > 0) {
+            return;
+          }
+
           activeConversationIdRef.current = null;
           activeSourceRef.current = 'cli';
           setActiveConversationId(null);
           setActiveSource('cli');
           setIsReadOnly(false);
+          messagesCountRef.current = 0;
           setMessages([]);
           setIsStreaming(false);
           setActiveTool(null);
           setChatError(null);
           streamingMsgIdRef.current = null;
-          externalHandoffRef.current = handoff;
-          setExternalHandoff(handoff);
 
           if (notifyNewConversation && ws.readyState === WebSocket.OPEN) {
             ws.send(
@@ -538,6 +627,12 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
             if (incoming) {
               adoptExternalHandoff(incoming, { notifyNewConversation: true });
             }
+            break;
+          }
+
+          case 'external_handoff_dismissed': {
+            externalHandoffRef.current = null;
+            setExternalHandoff(null);
             break;
           }
 
@@ -717,7 +812,9 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
             setIsReadOnly(Boolean(msg.readOnly));
             externalHandoffRef.current = null;
             setExternalHandoff(null);
-            setMessages(normalizeMessages(msg.messages));
+            const loadedMessages = normalizeMessages(msg.messages);
+            messagesCountRef.current = loadedMessages.length;
+            setMessages(loadedMessages);
             setIsStreaming(false);
             setActiveTool(null);
             setChatError(null);
@@ -750,6 +847,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
               externalHandoffRef.current = null;
               setExternalHandoff(null);
             }
+            messagesCountRef.current = 0;
             setMessages([]);
             setIsStreaming(false);
             setActiveTool(null);
@@ -1068,6 +1166,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
       streamingMsgIdRef.current = assistantId;
       setChatError(null);
       setIsStreaming(true);
+      messagesCountRef.current += 2;
       setMessages((prev) => [
         ...prev,
         {
@@ -1171,6 +1270,53 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
     sendPayload({ type: 'dismiss_external_handoff' });
   }, [sendPayload]);
 
+  const removeExternalHandoffAction = useCallback(
+    (actionId: string, index: number) => {
+      const current = externalHandoffRef.current;
+      if (current) {
+        const currentItems =
+          current.actionItems && current.actionItems.length > 0
+            ? current.actionItems
+            : current.actions.map((summary, idx) => ({
+                id: `${current.id}-item-${idx}`,
+                summary,
+                tabId: idx === current.actions.length - 1 ? (current.tabId ?? null) : null,
+                tabUrl: idx === current.actions.length - 1 ? current.tabUrl : null,
+              }));
+        let nextItems = currentItems.filter((item) => item.id !== actionId);
+        if (
+          nextItems.length === currentItems.length &&
+          index >= 0 &&
+          index < currentItems.length
+        ) {
+          nextItems = currentItems.filter((_, idx) => idx !== index);
+        }
+        if (nextItems.length === 0) {
+          externalHandoffRef.current = null;
+          setExternalHandoff(null);
+        } else {
+          const latest = nextItems[nextItems.length - 1];
+          const nextHandoff: ExternalAppHandoff = {
+            ...current,
+            actionSummary: latest.summary,
+            actions: nextItems.map((item) => item.summary),
+            actionItems: nextItems,
+            tabId: latest.tabId ?? current.tabId ?? null,
+            tabUrl: latest.tabUrl ?? current.tabUrl,
+          };
+          externalHandoffRef.current = nextHandoff;
+          setExternalHandoff(nextHandoff);
+        }
+      }
+      sendPayload({
+        type: 'remove_external_handoff_action',
+        actionId,
+        index,
+      });
+    },
+    [sendPayload]
+  );
+
   const openAppConversation = useCallback(
     (conversationId?: string | null): boolean =>
       sendPayload({
@@ -1227,6 +1373,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
         setActiveConversationId(null);
         setActiveSource('cli');
         setIsReadOnly(false);
+        messagesCountRef.current = 0;
         setMessages([]);
         setIsStreaming(false);
         setActiveTool(null);
@@ -1303,6 +1450,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
     selectConversation,
     startNewConversation,
     dismissExternalHandoff,
+    removeExternalHandoffAction,
     openAppConversation,
     deleteConversations,
     openLocalFile,

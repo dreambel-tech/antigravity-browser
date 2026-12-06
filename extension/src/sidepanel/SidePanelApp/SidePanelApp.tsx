@@ -87,6 +87,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
   const [isForkUnlocked, setIsForkUnlocked] = useState(false);
+  const [composerFocusSignal, setComposerFocusSignal] = useState(0);
   const [chatFontSize, setChatFontSize] = useState<number>(DEFAULT_CHAT_FONT_SIZE);
   const [liveSelection, setLiveSelection] = useState<TextSelectionContext | null>(null);
   const [regionCaptures, setRegionCaptures] = useState<RegionCaptureAttachment[]>([]);
@@ -243,9 +244,6 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
               void refreshStatus();
             }
           } else if (msg.type === 'START_NEW_CONVERSATION') {
-            setIsHistoryOpen(false);
-            setConfirmDeleteActive(false);
-            setIsForkUnlocked(false);
             setPendingNewConversation(true);
             void refreshStatus();
           }
@@ -344,21 +342,34 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
     }
     if (lastSeenHandoffIdRef.current !== nextId) {
       lastSeenHandoffIdRef.current = nextId;
-      setIsHistoryOpen(false);
-      setConfirmDeleteActive(false);
-      setIsForkUnlocked(false);
+      if (chat.messages.length === 0) {
+        setIsHistoryOpen(false);
+        setConfirmDeleteActive(false);
+        setIsForkUnlocked(false);
+      }
       void refreshStatus();
     }
-  }, [chat.externalHandoff?.id, refreshStatus]);
+  }, [chat.externalHandoff?.id, chat.messages.length, refreshStatus]);
 
   useEffect(() => {
     if (!pendingNewConversation || !chat.wsConnected) {
       return;
     }
     setPendingNewConversation(false);
-    chat.startNewConversation({ preserveHandoff: true });
+    if (chat.messages.length === 0) {
+      setIsHistoryOpen(false);
+      setConfirmDeleteActive(false);
+      setIsForkUnlocked(false);
+      chat.startNewConversation({ preserveHandoff: true });
+    }
     void refreshStatus();
-  }, [chat.startNewConversation, chat.wsConnected, pendingNewConversation, refreshStatus]);
+  }, [
+    chat.messages.length,
+    chat.startNewConversation,
+    chat.wsConnected,
+    pendingNewConversation,
+    refreshStatus,
+  ]);
 
   useEffect(() => {
     if (chat.hubExtensionConnected === null) return;
@@ -394,6 +405,18 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
     setIsBusy(true);
     try {
       const response = await sendExtensionMessage({ type: 'UNSHARE_TAB', tabId });
+      if (response.ok && response.status) {
+        setStatus(response.status);
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleFocusTab = async (tabId: number) => {
+    setIsBusy(true);
+    try {
+      const response = await sendExtensionMessage({ type: 'FOCUS_TAB', tabId });
       if (response.ok && response.status) {
         setStatus(response.status);
       }
@@ -616,6 +639,13 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   const isConnected = status.bridgeConnected && chat.wsConnected;
   const canDeleteActiveChat =
     Boolean(chat.activeConversationId) && !chat.isReadOnly && !isHistoryOpen;
+  const activeComposerHandoff =
+    !isHistoryOpen &&
+    !chat.isReadOnly &&
+    !chat.activeConversationId &&
+    chat.messages.length === 0
+      ? chat.externalHandoff
+      : null;
 
   return (
     <main
@@ -666,6 +696,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
                 setIsMenuOpen(false);
                 closeHistory();
                 chat.startNewConversation();
+                setComposerFocusSignal((n) => n + 1);
               }}
             >
               <Icon name="edit_square" size={20} />
@@ -897,6 +928,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
               conversationId={chat.activeConversationId}
               messages={chat.messages}
               externalHandoff={chat.externalHandoff}
+              sharedTabs={status.sharedTabs}
               isStreaming={chat.isStreaming}
               isConnected={isConnected}
               onReconnect={() => void handleReconnect()}
@@ -912,6 +944,19 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
               onOpenHandoffInApp={(conversationId) => {
                 chat.openAppConversation(conversationId);
               }}
+              onStartNewChatFromHandoff={() => {
+                setIsMenuOpen(false);
+                closeHistory();
+                chat.startNewConversation();
+                setComposerFocusSignal((n) => n + 1);
+              }}
+              onDismissHandoff={() => {
+                chat.dismissExternalHandoff();
+              }}
+              onRemoveHandoffAction={(actionId, index) => {
+                chat.removeExternalHandoffAction(actionId, index);
+              }}
+              onFocusTab={(tabId) => void handleFocusTab(tabId)}
             />
           )}
 
@@ -1048,6 +1093,8 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             sharedTabs={status.sharedTabs}
             textSelection={liveSelection}
             regionCaptures={regionCaptures}
+            handoffContext={activeComposerHandoff}
+            focusSignal={composerFocusSignal}
             isCapturingRegion={isCapturingRegion}
             models={chat.models}
             selectedModel={chat.selectedModel}
@@ -1058,9 +1105,11 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             onCancelFork={() => setIsForkUnlocked(false)}
             onSelectModel={chat.setSelectedModel}
             onToggleActiveTabShare={() => void handleToggleActiveTabShare()}
+            onFocusTab={(tabId) => void handleFocusTab(tabId)}
             onUnshareTab={(tabId) => void handleUnshareTab(tabId)}
             onUnshareAllTabs={() => void handleUnshareAllTabs()}
             onDismissSelection={handleDismissSelection}
+            onDismissHandoffContext={() => chat.dismissExternalHandoff()}
             onRemoveCapture={handleRemoveCapture}
             onStartRegionCapture={() => void handleStartRegionCapture()}
             onSelectQuickPrompt={(prompt) => void handleSendPrompt(prompt)}
