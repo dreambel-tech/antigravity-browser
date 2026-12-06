@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "browser-community",
   "displayName": "Browser (Community)",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Unofficial, community-maintained browser plugin for Antigravity: safely inspect and control tabs inside a dedicated Antigravity Tab Group in your Chromium browser, with a live Side Panel chat and instant Stop/Take over control. Not affiliated with or endorsed by Google LLC.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
