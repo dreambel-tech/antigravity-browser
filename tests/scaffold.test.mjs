@@ -7,7 +7,10 @@ import { fileURLToPath } from 'node:url';
 
 import { buildAgyArgs, formatUserTurnMessage } from '../scripts/agy-runner.mjs';
 import { createBridgeHubServer } from '../scripts/bridge-hub.mjs';
-import { handleRpcMessage } from '../scripts/mcp-server.mjs';
+import {
+  computeToolBridgeTimeoutMs,
+  handleRpcMessage,
+} from '../scripts/mcp-server.mjs';
 import {
   isUrlAllowed,
   wrapUntrustedPageContent,
@@ -19,12 +22,14 @@ const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const EXPECTED_TOOL_NAMES = [
   'browser_status',
   'browser_list_tabs',
+  'browser_request_access',
   'browser_open_tab',
   'browser_close_tab',
   'browser_navigate',
   'browser_snapshot',
   'browser_screenshot',
   'browser_click',
+  'browser_hover',
   'browser_type',
   'browser_press_key',
   'browser_select',
@@ -65,8 +70,8 @@ test('JSON manifests have no UTF-8 BOM and valid plugin metadata', () => {
   assert.equal(manifest.side_panel.default_path, 'sidepanel.html');
 });
 
-test('MCP_TOOLS exposes all 16 expected v1 tool schemas', () => {
-  assert.equal(MCP_TOOLS.length, 16);
+test('MCP_TOOLS exposes all 18 expected tool schemas and timeout scaling', () => {
+  assert.equal(MCP_TOOLS.length, 18);
   const actualNames = MCP_TOOLS.map((tool) => tool.name);
   assert.deepEqual(actualNames, EXPECTED_TOOL_NAMES);
 
@@ -74,6 +79,33 @@ test('MCP_TOOLS exposes all 16 expected v1 tool schemas', () => {
     assert.equal(tool.inputSchema.type, 'object');
     assert.ok(typeof tool.description === 'string' && tool.description.length > 0);
   }
+
+  const openTabTool = MCP_TOOLS.find((t) => t.name === 'browser_open_tab');
+  assert.ok(openTabTool.inputSchema.properties.active);
+
+  const clickTool = MCP_TOOLS.find((t) => t.name === 'browser_click');
+  assert.deepEqual(clickTool.inputSchema.required, ['tabId']);
+  assert.ok(clickTool.inputSchema.properties.x);
+  assert.ok(clickTool.inputSchema.properties.y);
+  assert.ok(clickTool.inputSchema.properties.clickCount);
+
+  const typeTool = MCP_TOOLS.find((t) => t.name === 'browser_type');
+  assert.deepEqual(typeTool.inputSchema.required, ['tabId', 'text']);
+
+  const waitTool = MCP_TOOLS.find((t) => t.name === 'browser_wait');
+  assert.ok(waitTool.inputSchema.properties.textGone);
+  assert.ok(waitTool.inputSchema.properties.urlIncludes);
+
+  assert.equal(computeToolBridgeTimeoutMs('browser_click', {}), 30_000);
+  assert.equal(computeToolBridgeTimeoutMs('browser_request_access', {}), 65_000);
+  assert.equal(
+    computeToolBridgeTimeoutMs('browser_request_access', { timeoutMs: 90_000 }),
+    95_000
+  );
+  assert.equal(
+    computeToolBridgeTimeoutMs('browser_wait', { timeoutMs: 30_000 }),
+    35_000
+  );
 });
 
 test('isUrlAllowed blocks dangerous schemes and protected password-manager domains', () => {
@@ -163,7 +195,7 @@ test('MCP handleRpcMessage and Bridge Hub HTTP /health work cleanly', async () =
     assert.deepEqual(sent.at(-1).result, {});
 
     await handleRpcMessage({ jsonrpc: '2.0', id: 3, method: 'tools/list' }, { send });
-    assert.equal(sent.at(-1).result.tools.length, 16);
+    assert.equal(sent.at(-1).result.tools.length, 18);
 
     await handleRpcMessage(
       { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'browser_status', arguments: {} } },

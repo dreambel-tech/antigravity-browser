@@ -1,5 +1,5 @@
 /**
- * MCP tool schemas for browser-community_mcp (16 v1 tools).
+ * MCP tool schemas for browser-community_mcp (18 tools).
  * Zero third-party dependencies.
  */
 
@@ -25,9 +25,33 @@ export const MCP_TOOLS = [
     },
   },
   {
+    name: 'browser_request_access',
+    description:
+      'Ask the user in Chromium for explicit permission to share their currently active HTTP(S) tab into the Antigravity Tab Group. Never exposes unshared tab details unless the user approves.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: {
+          type: 'string',
+          maxLength: 200,
+          description:
+            'Optional short explanation shown in the Allow/Deny prompt inside Chromium.',
+        },
+        timeoutMs: {
+          type: 'integer',
+          minimum: 5000,
+          maximum: 120000,
+          description:
+            'Maximum time in milliseconds to wait for the user decision (default 60000).',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'browser_open_tab',
     description:
-      'Open a new http/https URL in a tab automatically placed inside the isolated Antigravity Tab Group.',
+      'Open a new http/https URL in a background tab automatically placed inside the isolated Antigravity Tab Group without stealing focus by default, and wait for initial load.',
     inputSchema: {
       type: 'object',
       required: ['url'],
@@ -35,6 +59,21 @@ export const MCP_TOOLS = [
         url: {
           type: 'string',
           description: 'Target http:// or https:// URL to open.',
+        },
+        active: {
+          type: 'boolean',
+          description:
+            'Focus the newly created tab immediately when true (default false so the user is not interrupted).',
+        },
+        waitForLoad: {
+          type: 'boolean',
+          description: 'Wait for the page to finish loading before returning (default true).',
+        },
+        timeoutMs: {
+          type: 'integer',
+          minimum: 500,
+          maximum: 30000,
+          description: 'Maximum load wait timeout in milliseconds (default 12000).',
         },
       },
       additionalProperties: false,
@@ -58,7 +97,7 @@ export const MCP_TOOLS = [
   {
     name: 'browser_navigate',
     description:
-      'Navigate an existing shared tab inside the Antigravity Tab Group to an allowed http/https URL.',
+      'Navigate an existing shared tab inside the Antigravity Tab Group to an allowed http/https URL and wait for page load by default.',
     inputSchema: {
       type: 'object',
       required: ['tabId', 'url'],
@@ -71,6 +110,16 @@ export const MCP_TOOLS = [
           type: 'string',
           description: 'Target http:// or https:// URL.',
         },
+        waitForLoad: {
+          type: 'boolean',
+          description: 'Wait for the page to finish loading before returning (default true).',
+        },
+        timeoutMs: {
+          type: 'integer',
+          minimum: 500,
+          maximum: 30000,
+          description: 'Maximum load wait timeout in milliseconds (default 15000).',
+        },
       },
       additionalProperties: false,
     },
@@ -78,7 +127,7 @@ export const MCP_TOOLS = [
   {
     name: 'browser_snapshot',
     description:
-      'Capture a structured accessibility tree snapshot of a shared tab with stable [eN] element references.',
+      'Capture a structured accessibility tree snapshot of a shared tab with stable [eN] element references, ARIA states, and viewport metadata.',
     inputSchema: {
       type: 'object',
       required: ['tabId'],
@@ -91,7 +140,12 @@ export const MCP_TOOLS = [
           type: 'integer',
           minimum: 1,
           maximum: 2000,
-          description: 'Optional maximum number of accessibility nodes to return.',
+          description: 'Optional maximum number of accessibility nodes to return (default 400).',
+        },
+        interactiveOnly: {
+          type: 'boolean',
+          description:
+            'When true, prioritize interactive, editable, focusable, and landmark nodes.',
         },
       },
       additionalProperties: false,
@@ -100,7 +154,7 @@ export const MCP_TOOLS = [
   {
     name: 'browser_screenshot',
     description:
-      'Capture a PNG screenshot of the visible viewport or full page of a shared tab.',
+      'Capture a PNG screenshot of the visible viewport (normalized to 1x CSS pixel coordinates matching browser_click/browser_hover) or full scrollable page of a shared tab.',
     inputSchema: {
       type: 'object',
       required: ['tabId'],
@@ -120,10 +174,10 @@ export const MCP_TOOLS = [
   {
     name: 'browser_click',
     description:
-      'Click an element identified by its [eN] snapshot reference inside a shared tab.',
+      'Click an element identified by its [eN] snapshot reference or by CSS viewport coordinates (x, y) inside a shared tab.',
     inputSchema: {
       type: 'object',
-      required: ['tabId', 'ref'],
+      required: ['tabId'],
       properties: {
         tabId: {
           type: 'integer',
@@ -133,17 +187,48 @@ export const MCP_TOOLS = [
           type: 'string',
           description: 'Element reference from browser_snapshot (e.g., "e12").',
         },
+        x: {
+          type: 'number',
+          minimum: 0,
+          description:
+            'CSS viewport X coordinate in pixels (used when ref is omitted, matches viewport browser_screenshot coordinates).',
+        },
+        y: {
+          type: 'number',
+          minimum: 0,
+          description:
+            'CSS viewport Y coordinate in pixels (used when ref is omitted, matches viewport browser_screenshot coordinates).',
+        },
+        button: {
+          type: 'string',
+          enum: ['left', 'right', 'middle'],
+          description: 'Mouse button to click (default "left").',
+        },
+        clickCount: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 3,
+          description: 'Number of consecutive clicks (e.g., 2 for double-click, default 1).',
+        },
+        modifiers: {
+          type: 'array',
+          items: {
+            type: 'string',
+            enum: ['Alt', 'Control', 'Meta', 'Shift'],
+          },
+          description: 'Optional modifier keys held during the click.',
+        },
       },
       additionalProperties: false,
     },
   },
   {
-    name: 'browser_type',
+    name: 'browser_hover',
     description:
-      'Type text into an input or editable element identified by its [eN] snapshot reference.',
+      'Move the mouse cursor over an element identified by its [eN] snapshot reference or by CSS viewport coordinates (x, y) to trigger hover menus, tooltips, or action controls.',
     inputSchema: {
       type: 'object',
-      required: ['tabId', 'ref', 'text'],
+      required: ['tabId'],
       properties: {
         tabId: {
           type: 'integer',
@@ -151,15 +236,57 @@ export const MCP_TOOLS = [
         },
         ref: {
           type: 'string',
-          description: 'Element reference from browser_snapshot (e.g., "e4").',
+          description: 'Element reference from browser_snapshot (e.g., "e12").',
+        },
+        x: {
+          type: 'number',
+          minimum: 0,
+          description: 'CSS viewport X coordinate in pixels (used when ref is omitted).',
+        },
+        y: {
+          type: 'number',
+          minimum: 0,
+          description: 'CSS viewport Y coordinate in pixels (used when ref is omitted).',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_type',
+    description:
+      'Type text into an input, textarea, or rich-text contenteditable editor (Lexical, Draft.js, ProseMirror, Slate) identified by [eN] ref, viewport coordinates (x, y), or the currently focused element.',
+    inputSchema: {
+      type: 'object',
+      required: ['tabId', 'text'],
+      properties: {
+        tabId: {
+          type: 'integer',
+          description: 'Chromium tab ID belonging to the Antigravity group.',
+        },
+        ref: {
+          type: 'string',
+          description: 'Optional element reference from browser_snapshot (e.g., "e4").',
+        },
+        x: {
+          type: 'number',
+          minimum: 0,
+          description: 'Optional CSS viewport X coordinate to click before typing.',
+        },
+        y: {
+          type: 'number',
+          minimum: 0,
+          description: 'Optional CSS viewport Y coordinate to click before typing.',
         },
         text: {
           type: 'string',
-          description: 'Text to enter into the element.',
+          description:
+            'Text to enter into the element. Embedded newlines are typed safely with Shift+Enter to avoid premature chat submission.',
         },
         clear: {
           type: 'boolean',
-          description: 'Clear existing field value before typing.',
+          description:
+            'Clear existing field content safely using real selection + Backspace before typing.',
         },
         submit: {
           type: 'boolean',
@@ -183,7 +310,7 @@ export const MCP_TOOLS = [
         },
         key: {
           type: 'string',
-          description: 'DOM key name (e.g., "Enter", "Escape", "Tab", "ArrowDown").',
+          description: 'DOM key name (e.g., "Enter", "Escape", "Tab", "Backspace", "ArrowDown", "a").',
         },
         modifiers: {
           type: 'array',
@@ -224,7 +351,7 @@ export const MCP_TOOLS = [
   {
     name: 'browser_scroll',
     description:
-      'Scroll the viewport or a referenced container element inside a shared tab.',
+      'Scroll the viewport or a referenced container element (or coordinates) inside a shared tab.',
     inputSchema: {
       type: 'object',
       required: ['tabId', 'direction'],
@@ -242,11 +369,21 @@ export const MCP_TOOLS = [
           type: 'integer',
           minimum: 1,
           maximum: 10000,
-          description: 'Optional scroll distance in pixels.',
+          description: 'Optional scroll distance in pixels (default 480).',
         },
         ref: {
           type: 'string',
-          description: 'Optional [eN] element reference to scroll into view or within.',
+          description: 'Optional [eN] element reference to scroll into view and wheel over.',
+        },
+        x: {
+          type: 'number',
+          minimum: 0,
+          description: 'Optional CSS viewport X coordinate for wheel scroll target.',
+        },
+        y: {
+          type: 'number',
+          minimum: 0,
+          description: 'Optional CSS viewport Y coordinate for wheel scroll target.',
         },
       },
       additionalProperties: false,
@@ -255,7 +392,7 @@ export const MCP_TOOLS = [
   {
     name: 'browser_wait',
     description:
-      'Wait until matching text or a CSS selector appears on a shared tab, up to timeoutMs.',
+      'Wait until matching text, missing text, a CSS selector, or a URL substring condition is satisfied on a shared tab, up to timeoutMs.',
     inputSchema: {
       type: 'object',
       required: ['tabId'],
@@ -268,9 +405,17 @@ export const MCP_TOOLS = [
           type: 'string',
           description: 'Visible text substring to wait for.',
         },
+        textGone: {
+          type: 'string',
+          description: 'Visible text substring that must disappear.',
+        },
         selector: {
           type: 'string',
           description: 'CSS selector to wait for.',
+        },
+        urlIncludes: {
+          type: 'string',
+          description: 'URL substring to wait for.',
         },
         timeoutMs: {
           type: 'integer',

@@ -16,6 +16,7 @@ export type MaterialSymbolName =
   | 'arrow_upward'
   | 'stop'
   | 'refresh'
+  | 'restart_alt'
   | 'link_off'
   | 'search'
   | 'terminal'
@@ -25,7 +26,11 @@ export type MaterialSymbolName =
   | 'image'
   | 'description'
   | 'error'
-  | 'progress_activity';
+  | 'progress_activity'
+  | 'delete'
+  | 'check_box'
+  | 'check_box_outline_blank'
+  | 'indeterminate_check_box';
 
 export interface IconProps {
   name: MaterialSymbolName;

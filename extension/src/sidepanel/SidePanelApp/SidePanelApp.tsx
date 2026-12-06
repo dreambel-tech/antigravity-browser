@@ -35,6 +35,7 @@ const DEFAULT_STATUS: ExtensionStatus = {
   sharedTabs: [],
   groupId: null,
   activeAction: null,
+  pendingAccessRequest: null,
 };
 
 const SIDE_PANEL_PORT_NAME = 'antigravity-sidepanel';
@@ -78,13 +79,19 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   const [isBusy, setIsBusy] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
+  const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
   const [chatFontSize, setChatFontSize] = useState<number>(DEFAULT_CHAT_FONT_SIZE);
   const [liveSelection, setLiveSelection] = useState<TextSelectionContext | null>(null);
   const [regionCaptures, setRegionCaptures] = useState<RegionCaptureAttachment[]>([]);
   const [isCapturingRegion, setIsCapturingRegion] = useState(false);
   const [captureError, setCaptureError] = useState<string | null>(null);
+  const [bridgeNotice, setBridgeNotice] = useState<{
+    kind: 'pending' | 'success';
+    text: string;
+  } | null>(null);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dismissedSelectionKeyRef = useRef<string | null>(null);
   const chat = useSidePanelBridge(status.paired);
 
@@ -161,6 +168,11 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
           } else if (msg.type === 'REGION_CAPTURE_STATE') {
             setIsCapturingRegion(msg.active);
             setCaptureError(msg.error ?? null);
+          } else if (msg.type === 'ACCESS_REQUEST_UPDATED') {
+            setStatus((prev) => ({
+              ...prev,
+              pendingAccessRequest: msg.request,
+            }));
           }
         });
         nextPort.onDisconnect.addListener(() => {
@@ -237,6 +249,16 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   }, [isMenuOpen]);
 
   useEffect(() => {
+    if (!isMenuOpen) {
+      setConfirmDeleteActive(false);
+    }
+  }, [isMenuOpen]);
+
+  useEffect(() => {
+    setConfirmDeleteActive(false);
+  }, [chat.activeConversationId, chat.isReadOnly]);
+
+  useEffect(() => {
     if (chat.hubExtensionConnected === null) return;
     setStatus((prev) =>
       prev.bridgeConnected === chat.hubExtensionConnected
@@ -300,6 +322,56 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
     }
   };
 
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleRestartBridge = async () => {
+    setIsMenuOpen(false);
+    setIsBusy(true);
+    if (noticeTimerRef.current !== null) {
+      clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+    setBridgeNotice({ kind: 'pending', text: t('actions.restartingBridge') });
+    try {
+      const acked = await chat.restartBridge();
+      if (!acked) {
+        setBridgeNotice(null);
+        setCaptureError(t('actions.bridgeRestartUnsupported'));
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      chat.reconnect();
+      let response = await sendExtensionMessage({ type: 'RECONNECT_BRIDGE' });
+      if (!response.ok || !response.status?.bridgeConnected) {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        chat.reconnect();
+        response = await sendExtensionMessage({ type: 'RECONNECT_BRIDGE' });
+      }
+      if (response.ok && response.status) {
+        setStatus(response.status);
+        if (response.status.bridgeConnected) {
+          setBridgeNotice({ kind: 'success', text: t('actions.bridgeRestarted') });
+          noticeTimerRef.current = setTimeout(() => {
+            noticeTimerRef.current = null;
+            setBridgeNotice(null);
+          }, 2200);
+        } else {
+          setBridgeNotice(null);
+        }
+      } else {
+        setBridgeNotice(null);
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
   const handleEmergencyStop = async () => {
     chat.abortTurn();
     setIsBusy(true);
@@ -347,6 +419,17 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
     }
   };
 
+  const handleDeleteActiveChat = () => {
+    if (!chat.activeConversationId || chat.isReadOnly) {
+      return;
+    }
+    const deleted = chat.deleteConversations([chat.activeConversationId]);
+    if (deleted) {
+      setConfirmDeleteActive(false);
+      setIsMenuOpen(false);
+    }
+  };
+
   const handleDismissSelection = () => {
     if (liveSelection) {
       dismissedSelectionKeyRef.current = `${liveSelection.tabId}:${liveSelection.text}`;
@@ -375,6 +458,24 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   const handleCancelRegionCapture = async () => {
     setIsCapturingRegion(false);
     await sendExtensionMessage({ type: 'CANCEL_REGION_CAPTURE' });
+  };
+
+  const handleResolveAccessRequest = async (requestId: string, approved: boolean) => {
+    setIsBusy(true);
+    try {
+      const response = await sendExtensionMessage({
+        type: 'RESOLVE_ACCESS_REQUEST',
+        requestId,
+        approved,
+      });
+      if (response.ok && response.status) {
+        setStatus(response.status);
+      } else {
+        await refreshStatus();
+      }
+    } finally {
+      setIsBusy(false);
+    }
   };
 
   const handleSendPrompt = async (content: string) => {
@@ -408,6 +509,8 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
       : null);
 
   const isConnected = status.bridgeConnected && chat.wsConnected;
+  const canDeleteActiveChat =
+    Boolean(chat.activeConversationId) && !chat.isReadOnly && !isHistoryOpen;
 
   return (
     <main
@@ -516,7 +619,62 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
                       <span>{t('actions.refreshStatus')}</span>
                     </span>
                   </button>
+                  <button
+                    type="button"
+                    className="side-panel-app__menu-item"
+                    role="menuitem"
+                    disabled={isBusy || !chat.wsConnected}
+                    onClick={() => void handleRestartBridge()}
+                  >
+                    <span className="side-panel-app__menu-item-left">
+                      <Icon name="restart_alt" size={17} />
+                      <span>{t('actions.restartBridge')}</span>
+                    </span>
+                  </button>
                   <div className="side-panel-app__menu-divider" />
+                  {canDeleteActiveChat ? (
+                    confirmDeleteActive ? (
+                      <div
+                        className="side-panel-app__menu-confirm"
+                        role="group"
+                        aria-label={t('actions.confirmDeleteChat')}
+                      >
+                        <span className="side-panel-app__menu-confirm-label">
+                          {t('actions.confirmDeletePrompt')}
+                        </span>
+                        <div className="side-panel-app__menu-confirm-actions">
+                          <button
+                            type="button"
+                            className="side-panel-app__menu-confirm-btn"
+                            onClick={() => setConfirmDeleteActive(false)}
+                          >
+                            {t('actions.cancel')}
+                          </button>
+                          <button
+                            type="button"
+                            className="side-panel-app__menu-confirm-btn side-panel-app__menu-confirm-btn--danger"
+                            disabled={isBusy || !chat.wsConnected}
+                            onClick={handleDeleteActiveChat}
+                          >
+                            {t('actions.delete')}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="side-panel-app__menu-item side-panel-app__menu-item--danger"
+                        role="menuitem"
+                        disabled={isBusy || !chat.wsConnected}
+                        onClick={() => setConfirmDeleteActive(true)}
+                      >
+                        <span className="side-panel-app__menu-item-left">
+                          <Icon name="delete" size={17} />
+                          <span>{t('actions.deleteChat')}</span>
+                        </span>
+                      </button>
+                    )
+                  ) : null}
                   <button
                     type="button"
                     className="side-panel-app__menu-item side-panel-app__menu-item--danger"
@@ -580,9 +738,13 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             <ConversationDrawer
               conversations={chat.conversations}
               activeConversationId={chat.activeConversationId}
+              canDelete={chat.wsConnected}
               onSelect={(id, source) => {
                 chat.selectConversation(id, source);
                 setIsHistoryOpen(false);
+              }}
+              onDelete={(ids) => {
+                chat.deleteConversations(ids);
               }}
               onClose={() => setIsHistoryOpen(false)}
             />
@@ -601,6 +763,59 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             />
           )}
 
+          {status.pendingAccessRequest ? (
+            <section
+              className="side-panel-app__access-banner"
+              role="alertdialog"
+              aria-label={t('accessRequest.title')}
+            >
+              <div className="side-panel-app__access-copy">
+                <strong className="side-panel-app__access-title">
+                  {t('accessRequest.title')}
+                </strong>
+                <span className="side-panel-app__access-meta">
+                  {status.pendingAccessRequest.tabTitle} ·{' '}
+                  {status.pendingAccessRequest.tabOrigin}
+                </span>
+                {status.pendingAccessRequest.reason ? (
+                  <p className="side-panel-app__access-reason">
+                    {status.pendingAccessRequest.reason}
+                  </p>
+                ) : null}
+              </div>
+              <div className="side-panel-app__access-actions">
+                <button
+                  type="button"
+                  className="side-panel-app__access-btn side-panel-app__access-btn--deny"
+                  aria-label={t('accessRequest.denyAria')}
+                  disabled={isBusy}
+                  onClick={() =>
+                    void handleResolveAccessRequest(
+                      status.pendingAccessRequest!.requestId,
+                      false
+                    )
+                  }
+                >
+                  {t('accessRequest.deny')}
+                </button>
+                <button
+                  type="button"
+                  className="side-panel-app__access-btn side-panel-app__access-btn--allow"
+                  aria-label={t('accessRequest.allowAria')}
+                  disabled={isBusy}
+                  onClick={() =>
+                    void handleResolveAccessRequest(
+                      status.pendingAccessRequest!.requestId,
+                      true
+                    )
+                  }
+                >
+                  {t('accessRequest.allow')}
+                </button>
+              </div>
+            </section>
+          ) : null}
+
           {status.activeAction && !chat.isStreaming ? (
             <div className="side-panel-app__live-capsule">
               <div className="en-lit en-lit--blue">
@@ -611,6 +826,26 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
                   {status.activeAction}
                 </span>
               </div>
+            </div>
+          ) : null}
+
+          {bridgeNotice ? (
+            <div
+              className={`side-panel-app__notice-banner side-panel-app__notice-banner--${bridgeNotice.kind}`}
+              role="status"
+            >
+              <Icon
+                name={
+                  bridgeNotice.kind === 'pending' ? 'progress_activity' : 'check'
+                }
+                size={16}
+                className={
+                  bridgeNotice.kind === 'pending'
+                    ? 'side-panel-app__notice-spin'
+                    : undefined
+                }
+              />
+              <span>{bridgeNotice.text}</span>
             </div>
           ) : null}
 
@@ -654,7 +889,6 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             isConnected={isConnected}
             isStreaming={chat.isStreaming}
             isAgentActive={Boolean(activeCapsuleLabel)}
-            lit={chat.isStreaming && !activeCapsuleLabel}
             isReadOnly={chat.isReadOnly}
             isBusy={isBusy}
             activeTabShared={status.activeTabShared}

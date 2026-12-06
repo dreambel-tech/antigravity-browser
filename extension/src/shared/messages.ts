@@ -13,6 +13,14 @@ export interface SharedTabSummary {
   url: string;
 }
 
+export interface PendingAccessRequest {
+  requestId: string;
+  reason: string | null;
+  tabTitle: string;
+  tabOrigin: string;
+  requestedAt: string;
+}
+
 export interface ExtensionStatus {
   bridgeConnected: boolean;
   paired: boolean;
@@ -21,6 +29,7 @@ export interface ExtensionStatus {
   sharedTabs: SharedTabSummary[];
   groupId: number | null;
   activeAction: string | null;
+  pendingAccessRequest: PendingAccessRequest | null;
 }
 
 export interface ChatToolStep {
@@ -90,7 +99,8 @@ export interface ConversationSummary {
 export type SidePanelPortMessage =
   | { type: 'TEXT_SELECTION_UPDATED'; selection: TextSelectionContext | null }
   | { type: 'REGION_CAPTURE_READY'; capture: RegionCaptureAttachment }
-  | { type: 'REGION_CAPTURE_STATE'; active: boolean; error?: string };
+  | { type: 'REGION_CAPTURE_STATE'; active: boolean; error?: string }
+  | { type: 'ACCESS_REQUEST_UPDATED'; request: PendingAccessRequest | null };
 
 export type ExtensionRuntimeMessage =
   | { type: 'GET_STATUS' }
@@ -104,12 +114,25 @@ export type ExtensionRuntimeMessage =
   | { type: 'RECONNECT_BRIDGE' }
   | { type: 'START_REGION_CAPTURE' }
   | { type: 'CANCEL_REGION_CAPTURE' }
+  | { type: 'RESOLVE_ACCESS_REQUEST'; requestId: string; approved: boolean }
   | { type: 'OVERLAY_SHOW'; label?: string }
   | { type: 'OVERLAY_HIDE' }
-  | { type: 'OVERLAY_ACTION'; action: 'click' | 'focus'; x: number; y: number }
+  | {
+      type: 'OVERLAY_ACTION';
+      action: 'click' | 'focus' | 'hover';
+      x: number;
+      y: number;
+    }
   | { type: 'OVERLAY_START_REGION_CAPTURE' }
   | { type: 'OVERLAY_CANCEL_REGION_CAPTURE' }
   | { type: 'OVERLAY_ENABLE_SELECTION_TRACKING'; enabled: boolean }
+  | {
+      type: 'OVERLAY_SHOW_ACCESS_REQUEST';
+      requestId: string;
+      reason: string | null;
+    }
+  | { type: 'OVERLAY_HIDE_ACCESS_REQUEST'; requestId?: string }
+  | { type: 'ACCESS_REQUEST_DECISION'; requestId: string; approved: boolean }
   | { type: 'PAGE_SELECTION_CHANGED'; text: string; url: string; title: string }
   | {
       type: 'REGION_CAPTURE_SELECTED';

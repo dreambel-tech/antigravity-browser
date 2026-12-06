@@ -344,7 +344,7 @@ export async function handleRpcMessage(message, context) {
             ? 'Enter this 6-character pairingCode inside the Antigravity Browser Chromium extension Side Panel to pair.'
             : !ipc.body?.extensionConnected
               ? 'Open Chromium with the Antigravity Browser extension enabled so it connects to the local hub.'
-              : 'Ready. Share an active tab or open one with browser_open_tab.',
+              : 'Ready. Open a tab with browser_open_tab or ask to share the active tab with browser_request_access.',
         };
 
         send({
@@ -373,9 +373,11 @@ export async function handleRpcMessage(message, context) {
         return;
       }
 
+      const bridgeTimeoutMs = computeToolBridgeTimeoutMs(toolName, toolArgs);
       const ipc = await callHubIpc(hub.hubUrl, hub.hubSecret, '/ipc/tool', {
         method: 'POST',
-        body: { tool: toolName, args: toolArgs },
+        body: { tool: toolName, args: toolArgs, timeoutMs: bridgeTimeoutMs },
+        timeoutMs: bridgeTimeoutMs + 5_000,
       });
 
       if (!ipc.body?.ok) {
@@ -422,6 +424,21 @@ export async function handleRpcMessage(message, context) {
                     tabId: data.tabId,
                     origin,
                     fullPage: Boolean(data.fullPage),
+                    ...(typeof data.viewportWidth === 'number'
+                      ? { viewportWidth: data.viewportWidth }
+                      : {}),
+                    ...(typeof data.viewportHeight === 'number'
+                      ? { viewportHeight: data.viewportHeight }
+                      : {}),
+                    ...(typeof data.devicePixelRatio === 'number'
+                      ? { devicePixelRatio: data.devicePixelRatio }
+                      : {}),
+                    ...(typeof data.imageWidth === 'number'
+                      ? { imageWidth: data.imageWidth }
+                      : {}),
+                    ...(typeof data.imageHeight === 'number'
+                      ? { imageHeight: data.imageHeight }
+                      : {}),
                   },
                   null,
                   2
@@ -477,6 +494,36 @@ export async function handleRpcMessage(message, context) {
 
 function paramsOrEmpty(value) {
   return value && typeof value === 'object' ? value : {};
+}
+
+/**
+ * Computes an appropriate Bridge Hub wait timeout for interactive or long-wait tools.
+ * @param {string} toolName
+ * @param {Record<string, unknown>} toolArgs
+ * @returns {number}
+ */
+export function computeToolBridgeTimeoutMs(toolName, toolArgs) {
+  if (toolName === 'browser_request_access') {
+    const requested =
+      typeof toolArgs.timeoutMs === 'number' && Number.isFinite(toolArgs.timeoutMs)
+        ? Math.min(120_000, Math.max(5_000, Math.round(toolArgs.timeoutMs)))
+        : 60_000;
+    return requested + 5_000;
+  }
+
+  if (
+    toolName === 'browser_wait' ||
+    toolName === 'browser_navigate' ||
+    toolName === 'browser_open_tab'
+  ) {
+    const requested =
+      typeof toolArgs.timeoutMs === 'number' && Number.isFinite(toolArgs.timeoutMs)
+        ? Math.min(30_000, Math.max(500, Math.round(toolArgs.timeoutMs)))
+        : 0;
+    return Math.max(30_000, requested + 5_000);
+  }
+
+  return 30_000;
 }
 
 const isMain =

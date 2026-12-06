@@ -45,7 +45,9 @@ export interface UseSidePanelBridgeResult {
   refreshConversations: () => void;
   selectConversation: (conversationId: string, source: 'cli' | 'app') => void;
   startNewConversation: () => void;
+  deleteConversations: (conversationIds: string[]) => boolean;
   openLocalFile: (filePath: string, reveal?: boolean) => boolean;
+  restartBridge: () => Promise<boolean>;
   reconnect: () => void;
   clearChatError: () => void;
 }
@@ -172,13 +174,18 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
   );
   const [models, setModels] = useState<ModelOption[]>(DEFAULT_MODELS);
   const [selectedModel, setSelectedModelState] = useState<string>('auto');
+  const [modelLoaded, setModelLoaded] = useState<boolean>(false);
 
   const socketRef = useRef<WebSocket | null>(null);
   const streamingMsgIdRef = useRef<string | null>(null);
+  const activeConversationIdRef = useRef<string | null>(null);
+  const activeSourceRef = useRef<'cli' | 'app'>('cli');
   const reconnectNowRef = useRef<(() => void) | null>(null);
+  const restartAckResolveRef = useRef<((acked: boolean) => void) | null>(null);
 
   useEffect(() => {
     if (typeof chrome === 'undefined' || !chrome.storage?.local) {
+      setModelLoaded(true);
       return;
     }
     void chrome.storage.local
@@ -189,7 +196,10 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
           setSelectedModelState(stored.trim());
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        setModelLoaded(true);
+      });
   }, []);
 
   const setSelectedModel = useCallback((modelId: string) => {
@@ -210,6 +220,30 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
   }, []);
 
   useEffect(() => {
+    if (!wsConnected || !modelLoaded || isStreaming) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      sendPayload({
+        type: 'warm_session',
+        model: selectedModel,
+        conversationId: activeSource === 'cli' ? activeConversationId : null,
+      });
+    }, 280);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [
+    wsConnected,
+    modelLoaded,
+    isStreaming,
+    selectedModel,
+    activeConversationId,
+    activeSource,
+    sendPayload,
+  ]);
+
+  useEffect(() => {
     if (!paired) {
       socketRef.current?.close(1000, 'Extension unpaired');
       socketRef.current = null;
@@ -217,6 +251,8 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
       setConversations([]);
       setActiveConversationId(null);
       setActiveSource('cli');
+      activeConversationIdRef.current = null;
+      activeSourceRef.current = 'cli';
       setIsReadOnly(false);
       setMessages([]);
       setIsStreaming(false);
@@ -227,6 +263,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
     }
 
     let disposed = false;
+    let fastReconnect = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     const connect = async () => {
@@ -260,6 +297,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
             setWsConnected(true);
             setHubExtensionConnected(Boolean(msg.extensionConnected));
             if (typeof msg.activeConversationId === 'string') {
+              activeConversationIdRef.current = msg.activeConversationId;
               setActiveConversationId(msg.activeConversationId);
             }
             setIsStreaming(Boolean(msg.chatBusy));
@@ -331,6 +369,8 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
             const convId =
               typeof msg.conversationId === 'string' ? msg.conversationId : null;
             const convSource = msg.source === 'app' ? 'app' : 'cli';
+            activeConversationIdRef.current = convId;
+            activeSourceRef.current = convSource;
             setActiveConversationId(convId);
             setActiveSource(convSource);
             setIsReadOnly(Boolean(msg.readOnly));
@@ -343,6 +383,23 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
           }
 
           case 'conversation_started': {
+            const deletedIds = Array.isArray(msg.deletedIds)
+              ? msg.deletedIds.filter(
+                  (entry): entry is string => typeof entry === 'string'
+                )
+              : null;
+            if (deletedIds) {
+              const currentId = activeConversationIdRef.current;
+              if (
+                activeSourceRef.current !== 'cli' ||
+                !currentId ||
+                !deletedIds.includes(currentId)
+              ) {
+                break;
+              }
+            }
+            activeConversationIdRef.current = null;
+            activeSourceRef.current = 'cli';
             setActiveConversationId(null);
             setActiveSource('cli');
             setIsReadOnly(false);
@@ -356,6 +413,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
 
           case 'chat_init': {
             if (typeof msg.conversationId === 'string' && msg.conversationId) {
+              activeConversationIdRef.current = msg.conversationId;
               setActiveConversationId(msg.conversationId);
             }
             break;
@@ -430,6 +488,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
             const convId =
               typeof msg.conversationId === 'string' ? msg.conversationId : null;
             if (convId) {
+              activeConversationIdRef.current = convId;
               setActiveConversationId(convId);
             }
             const finalText =
@@ -445,16 +504,19 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
             setMessages((prev) =>
               prev.map((m) => {
                 if (m.id !== streamId) return m;
-                const fallbackDuration =
-                  rawDuration ??
-                  Math.max(
-                    0,
-                    (Date.now() - Date.parse(m.timestamp || '')) / 1000 || 0
-                  );
+                const localElapsed = Math.max(
+                  0,
+                  (Date.now() - Date.parse(m.timestamp || '')) / 1000 || 0
+                );
+                const trustedDuration =
+                  rawDuration !== undefined &&
+                  (localElapsed <= 0 || rawDuration <= localElapsed + 5)
+                    ? rawDuration
+                    : localElapsed;
                 return {
                   ...m,
                   content: finalText || m.content,
-                  durationSeconds: fallbackDuration,
+                  durationSeconds: trustedDuration,
                   ...(finalTools ? { tools: finalTools } : {}),
                 };
               })
@@ -485,6 +547,17 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
             break;
           }
 
+          case 'bridge_restarting': {
+            fastReconnect = true;
+            setIsStreaming(false);
+            setActiveTool(null);
+            if (restartAckResolveRef.current) {
+              restartAckResolveRef.current(true);
+              restartAckResolveRef.current = null;
+            }
+            break;
+          }
+
           default:
             break;
         }
@@ -498,10 +571,12 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
         setIsStreaming(false);
         setActiveTool(null);
         if (!disposed && event.code !== 4001) {
+          const delayMs = fastReconnect ? 650 : RECONNECT_DELAY_MS;
+          fastReconnect = false;
           reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
             void connect();
-          }, RECONNECT_DELAY_MS);
+          }, delayMs);
         }
       });
 
@@ -606,6 +681,8 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
       });
 
       if (continuingApp) {
+        activeSourceRef.current = 'cli';
+        activeConversationIdRef.current = null;
         setActiveSource('cli');
         setIsReadOnly(false);
         setActiveConversationId(null);
@@ -646,14 +723,87 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
   );
 
   const startNewConversation = useCallback(() => {
-    sendPayload({ type: 'new_conversation' });
-  }, [sendPayload]);
+    sendPayload({ type: 'new_conversation', model: selectedModel });
+  }, [selectedModel, sendPayload]);
+
+  const deleteConversations = useCallback(
+    (conversationIds: string[]): boolean => {
+      const uniqueIds = Array.from(
+        new Set(
+          conversationIds
+            .map((id) => (typeof id === 'string' ? id.trim() : ''))
+            .filter((id) => id.length > 0)
+        )
+      );
+      if (uniqueIds.length === 0) {
+        return false;
+      }
+
+      const sent = sendPayload({
+        type: 'delete_conversations',
+        conversationIds: uniqueIds,
+        model: selectedModel,
+      });
+      if (!sent) {
+        setChatError(t('sidePanel.wsOffline'));
+        return false;
+      }
+
+      const deletedSet = new Set(uniqueIds);
+      setConversations((prev) =>
+        prev.filter((item) => !(item.source === 'cli' && deletedSet.has(item.id)))
+      );
+
+      const currentId = activeConversationIdRef.current;
+      if (
+        activeSourceRef.current === 'cli' &&
+        currentId &&
+        deletedSet.has(currentId)
+      ) {
+        activeConversationIdRef.current = null;
+        activeSourceRef.current = 'cli';
+        setActiveConversationId(null);
+        setActiveSource('cli');
+        setIsReadOnly(false);
+        setMessages([]);
+        setIsStreaming(false);
+        setActiveTool(null);
+        setChatError(null);
+        streamingMsgIdRef.current = null;
+      }
+      return true;
+    },
+    [selectedModel, sendPayload]
+  );
 
   const openLocalFile = useCallback(
     (filePath: string, reveal = false): boolean =>
       sendPayload({ type: 'open_local_file', path: filePath, reveal: Boolean(reveal) }),
     [sendPayload]
   );
+
+  const restartBridge = useCallback((): Promise<boolean> => {
+    const sent = sendPayload({ type: 'restart_bridge' });
+    if (!sent) {
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve) => {
+      if (restartAckResolveRef.current) {
+        restartAckResolveRef.current(false);
+      }
+      const timer = setTimeout(() => {
+        if (restartAckResolveRef.current === finish) {
+          restartAckResolveRef.current = null;
+        }
+        resolve(false);
+      }, 800);
+      const finish = (acked: boolean) => {
+        clearTimeout(timer);
+        resolve(acked);
+      };
+      restartAckResolveRef.current = finish;
+    });
+  }, [sendPayload]);
 
   const reconnect = useCallback(() => {
     reconnectNowRef.current?.();
@@ -681,7 +831,9 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
     refreshConversations,
     selectConversation,
     startNewConversation,
+    deleteConversations,
     openLocalFile,
+    restartBridge,
     reconnect,
     clearChatError,
   };

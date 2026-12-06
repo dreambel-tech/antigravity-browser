@@ -31,7 +31,9 @@ import {
 } from './shared/constants.mjs';
 import {
   buildAppContinuationPreamble,
+  deleteSidePanelConversations,
   getSidePanelConversation,
+  isValidConversationId,
   listAllConversationsAsync,
   readAppTranscript,
   saveSidePanelConversation,
@@ -613,6 +615,7 @@ function mapToolErrorStatus(errorCode) {
  *   csrfToken?: string | null,
  *   fetchImpl?: typeof fetch,
  *   openLocalFileFn?: typeof openLocalFileSafe,
+ *   onRestartRequested?: ((ctx: { port: number, stateDir: string }) => void | Promise<void>) | null,
  * }} [options]
  */
 export function createBridgeHubServer({
@@ -630,6 +633,7 @@ export function createBridgeHubServer({
   csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || null,
   fetchImpl = globalThis.fetch,
   openLocalFileFn = openLocalFileSafe,
+  onRestartRequested = null,
 } = {}) {
   const hubFilePath = path.join(stateDir, 'hub.json');
   const pairingFilePath = path.join(stateDir, 'pairing.json');
@@ -647,6 +651,9 @@ export function createBridgeHubServer({
 
   /** @type {AgySessionRunner | null} */
   let activeRunner = null;
+  let activeRunnerFresh = false;
+  let idleRunnerTimer = null;
+  const IDLE_RUNNER_TIMEOUT_MS = 2 * 60 * 1000;
   /** @type {string | null} */
   let activeConversationId = null;
   /** @type {string | null} */
@@ -875,6 +882,76 @@ export function createBridgeHubServer({
     }
   }
 
+  function clearIdleRunnerTimer() {
+    if (idleRunnerTimer) {
+      clearTimeout(idleRunnerTimer);
+      idleRunnerTimer = null;
+    }
+  }
+
+  function scheduleIdleRunnerCleanup() {
+    clearIdleRunnerTimer();
+    if (sidepanelSockets.size > 0 || activeTurn || !activeRunner) {
+      return;
+    }
+    idleRunnerTimer = setTimeout(() => {
+      idleRunnerTimer = null;
+      if (sidepanelSockets.size > 0 || activeTurn || !activeRunner) {
+        return;
+      }
+      const runnerToStop = activeRunner;
+      activeRunner = null;
+      activeRunnerFresh = false;
+      void runnerToStop.stop();
+    }, IDLE_RUNNER_TIMEOUT_MS);
+    idleRunnerTimer.unref?.();
+  }
+
+  function prewarmRunner({ conversationId = null, model = activeModel } = {}) {
+    clearIdleRunnerTimer();
+    if (activeTurn) {
+      return;
+    }
+    const targetConvId =
+      typeof conversationId === 'string' && conversationId.trim()
+        ? conversationId.trim()
+        : null;
+    const targetModel = normalizeModelId(model);
+    activeModel = targetModel;
+
+    const currentModel = normalizeModelId(activeRunner?.model);
+    const matchesExisting =
+      Boolean(activeRunner) &&
+      activeRunner.running !== false &&
+      currentModel === targetModel &&
+      (targetConvId
+        ? activeRunner.conversationId === targetConvId
+        : activeRunnerFresh && activeRunner.conversationId === null);
+
+    if (matchesExisting) {
+      return;
+    }
+
+    const prevRunner = activeRunner;
+    activeRunner = null;
+    activeRunnerFresh = false;
+    if (prevRunner) {
+      void prevRunner.stop();
+    }
+
+    const runner = runnerFactory({
+      conversationId: targetConvId,
+      model: targetModel,
+      cwd: workspaceCwd,
+    });
+    activeRunner = runner;
+    activeRunnerFresh = targetConvId === null;
+    attachRunnerListeners(runner);
+    if (typeof runner.start === 'function') {
+      void Promise.resolve(runner.start()).catch(() => {});
+    }
+  }
+
   function attachRunnerListeners(runner) {
     runner.on('init', (evt) => {
       if (activeRunner !== runner) return;
@@ -934,10 +1011,12 @@ export function createBridgeHubServer({
 
       const previous = getSidePanelConversation(stateDir, finalId);
       const nowIso = new Date().toISOString();
-      const durationSec =
-        typeof evt.durationSeconds === 'number' && Number.isFinite(evt.durationSeconds)
-          ? evt.durationSeconds
-          : Math.max(0, (Date.now() - Date.parse(turn.startedAt)) / 1000);
+      const startedMs = Date.parse(turn.startedAt);
+      const durationSec = Number.isFinite(startedMs)
+        ? Math.max(0, Number(((Date.now() - startedMs) / 1000).toFixed(2)))
+        : typeof evt.durationSeconds === 'number' && Number.isFinite(evt.durationSeconds)
+          ? Math.max(0, evt.durationSeconds)
+          : 0;
       const updatedMessages = [
         ...(previous?.messages ?? turn.seededMessages ?? []),
         {
@@ -1056,6 +1135,26 @@ export function createBridgeHubServer({
   function broadcastToSidepanels(payload) {
     for (const ws of sidepanelSockets) {
       ws.sendJson(payload);
+    }
+  }
+
+  async function loadAndCacheConversations() {
+    try {
+      const conversations = await listAllConversationsAsync({
+        stateDir,
+        appBrainDir,
+        lsAddress,
+        csrfToken,
+        fetchImpl,
+      });
+      for (const conv of conversations) {
+        if (conv.source === 'app' && conv.title) {
+          appTitleCache.set(conv.id, conv.title);
+        }
+      }
+      return conversations;
+    } catch {
+      return [];
     }
   }
 
@@ -1212,7 +1311,7 @@ export function createBridgeHubServer({
             : {};
         const timeoutMs =
           typeof body.timeoutMs === 'number' && body.timeoutMs > 0
-            ? Math.min(body.timeoutMs, 120_000)
+            ? Math.min(body.timeoutMs, 130_000)
             : DEFAULT_TOOL_TIMEOUT_MS;
 
         if (!tool) {
@@ -1353,6 +1452,7 @@ export function createBridgeHubServer({
           ws.sendJson({ type: 'auth_ok', extensionId: pairing.extensionId });
           broadcastToSidepanels({ type: 'extension_status', connected: true });
         } else {
+          clearIdleRunnerTimer();
           sidepanelSockets.add(ws);
           ws.sendJson({
             type: 'auth_ok',
@@ -1446,23 +1546,8 @@ export function createBridgeHubServer({
 
         if (msg?.type === 'list_conversations') {
           void (async () => {
-            try {
-              const conversations = await listAllConversationsAsync({
-                stateDir,
-                appBrainDir,
-                lsAddress,
-                csrfToken,
-                fetchImpl,
-              });
-              for (const conv of conversations) {
-                if (conv.source === 'app' && conv.title) {
-                  appTitleCache.set(conv.id, conv.title);
-                }
-              }
-              ws.sendJson({ type: 'conversations_list', conversations });
-            } catch {
-              ws.sendJson({ type: 'conversations_list', conversations: [] });
-            }
+            const conversations = await loadAndCacheConversations();
+            ws.sendJson({ type: 'conversations_list', conversations });
           })();
           return;
         }
@@ -1517,21 +1602,114 @@ export function createBridgeHubServer({
           return;
         }
 
+        if (msg?.type === 'warm_session') {
+          prewarmRunner({
+            conversationId: msg.conversationId ?? activeConversationId,
+            model: msg.model !== undefined ? msg.model : activeModel,
+          });
+          return;
+        }
+
         if (msg?.type === 'new_conversation') {
-          const prevRunner = activeRunner;
-          activeRunner = null;
-          if (activeTurn) {
-            activeTurn.aborted = true;
-            activeTurn = null;
-          }
-          activeConversationId = null;
-          if (prevRunner) {
-            void prevRunner.stop();
+          const requestedModel =
+            msg.model !== undefined ? normalizeModelId(msg.model) : activeModel;
+          const canKeepFresh =
+            Boolean(activeRunner) &&
+            activeRunnerFresh &&
+            !activeTurn &&
+            activeConversationId === null &&
+            normalizeModelId(activeRunner.model) === requestedModel;
+
+          if (!canKeepFresh) {
+            const prevRunner = activeRunner;
+            activeRunner = null;
+            activeRunnerFresh = false;
+            if (activeTurn) {
+              activeTurn.aborted = true;
+              activeTurn = null;
+            }
+            activeConversationId = null;
+            if (prevRunner) {
+              void prevRunner.stop();
+            }
           }
           broadcastToSidepanels({
             type: 'conversation_started',
             conversationId: null,
           });
+          if (!canKeepFresh && msg.model !== undefined) {
+            prewarmRunner({ conversationId: null, model: requestedModel });
+          }
+          return;
+        }
+
+        if (msg?.type === 'delete_conversations') {
+          const rawIds = Array.isArray(msg.conversationIds)
+            ? msg.conversationIds
+            : Array.isArray(msg.ids)
+              ? msg.ids
+              : null;
+
+          if (
+            !rawIds ||
+            rawIds.length === 0 ||
+            rawIds.length > 100 ||
+            rawIds.some((id) => !isValidConversationId(id))
+          ) {
+            ws.sendJson({
+              type: 'chat_error',
+              error: 'INVALID_CONVERSATION',
+              message: 'Valid conversation id(s) are required.',
+            });
+            return;
+          }
+
+          const uniqueIds = Array.from(new Set(rawIds));
+          const deletedIds = deleteSidePanelConversations(stateDir, uniqueIds);
+          const deletedSet = new Set(deletedIds);
+          const requestedSet = new Set(uniqueIds);
+
+          const activeDeleted =
+            (activeConversationId !== null &&
+              (deletedSet.has(activeConversationId) ||
+                requestedSet.has(activeConversationId))) ||
+            (Boolean(activeRunner?.conversationId) &&
+              (deletedSet.has(activeRunner.conversationId) ||
+                requestedSet.has(activeRunner.conversationId)));
+
+          if (activeDeleted) {
+            const wasTurnRunning = Boolean(activeTurn);
+            if (activeTurn) {
+              activeTurn.aborted = true;
+              activeTurn = null;
+            }
+            const prevRunner = activeRunner;
+            activeRunner = null;
+            activeRunnerFresh = false;
+            activeConversationId = null;
+            if (prevRunner) {
+              void prevRunner.stop();
+            }
+            if (wasTurnRunning) {
+              notifyExtensionTurnFinished();
+            }
+            broadcastToSidepanels({
+              type: 'conversation_started',
+              conversationId: null,
+              deletedIds: deletedIds.length > 0 ? deletedIds : uniqueIds,
+            });
+            if (msg.model !== undefined) {
+              prewarmRunner({
+                conversationId: null,
+                model: normalizeModelId(msg.model),
+              });
+            }
+          }
+
+          void (async () => {
+            const conversations = await loadAndCacheConversations();
+            broadcastToSidepanels({ type: 'conversations_list', conversations });
+          })();
           return;
         }
 
@@ -1602,18 +1780,28 @@ export function createBridgeHubServer({
             seededMessages = appMessages;
             seededTitle = appTitleCache.get(continueFromAppId) ?? null;
 
-            const prevRunner = activeRunner;
-            activeRunner = null;
-            if (prevRunner) {
-              void prevRunner.stop();
-            }
+            const canReuseFreshForApp =
+              Boolean(activeRunner) &&
+              activeRunnerFresh &&
+              activeRunner.running !== false &&
+              normalizeModelId(activeRunner.model) === requestedModel;
+
             activeConversationId = null;
-            activeRunner = runnerFactory({
-              conversationId: null,
-              model: requestedModel,
-              cwd: workspaceCwd,
-            });
-            attachRunnerListeners(activeRunner);
+            if (!canReuseFreshForApp) {
+              const prevRunner = activeRunner;
+              activeRunner = null;
+              activeRunnerFresh = false;
+              if (prevRunner) {
+                void prevRunner.stop();
+              }
+              activeRunner = runnerFactory({
+                conversationId: null,
+                model: requestedModel,
+                cwd: workspaceCwd,
+              });
+              attachRunnerListeners(activeRunner);
+            }
+            activeRunnerFresh = false;
           } else {
             const requestedId =
               typeof msg.conversationId === 'string' && msg.conversationId.trim()
@@ -1624,11 +1812,15 @@ export function createBridgeHubServer({
             const needsNewRunner =
               !activeRunner ||
               (requestedId && activeRunner.conversationId !== requestedId) ||
+              (!requestedId &&
+                !activeRunnerFresh &&
+                activeRunner.conversationId !== null) ||
               currentRunnerModel !== requestedModel;
 
             if (needsNewRunner) {
               const prevRunner = activeRunner;
               activeRunner = null;
+              activeRunnerFresh = false;
               if (prevRunner) {
                 void prevRunner.stop();
               }
@@ -1640,6 +1832,7 @@ export function createBridgeHubServer({
               });
               attachRunnerListeners(activeRunner);
             }
+            activeRunnerFresh = false;
           }
 
           activeTurn = {
@@ -1692,6 +1885,19 @@ export function createBridgeHubServer({
                 message: err instanceof Error ? err.message : String(err),
               });
             });
+          return;
+        }
+
+        if (msg?.type === 'restart_bridge') {
+          broadcastToSidepanels({ type: 'bridge_restarting' });
+          if (typeof onRestartRequested === 'function') {
+            setTimeout(() => {
+              void Promise.resolve(
+                onRestartRequested({ port: boundPort, stateDir })
+              ).catch(() => {});
+            }, 40);
+          }
+          return;
         }
       }
     });
@@ -1708,6 +1914,9 @@ export function createBridgeHubServer({
         broadcastToSidepanels({ type: 'extension_status', connected: false });
       }
       sidepanelSockets.delete(ws);
+      if (route === '/ws/sidepanel' && sidepanelSockets.size === 0) {
+        scheduleIdleRunnerCleanup();
+      }
     });
 
     ws.on('error', () => {
@@ -1763,6 +1972,8 @@ export function createBridgeHubServer({
         clearInterval(pingTimer);
         pingTimer = null;
       }
+      clearIdleRunnerTimer();
+      activeRunnerFresh = false;
 
       if (activeTurn) {
         activeTurn.aborted = true;
@@ -1825,10 +2036,34 @@ if (isMain) {
   const stateDir =
     process.env.ANTIGRAVITY_BROWSER_STATE_DIR || path.dirname(getHubStatePath());
 
+  let restarting = false;
   const hub = createBridgeHubServer({
     host: DEFAULT_HUB_HOST,
     port,
     stateDir,
+    onRestartRequested: async ({ port: targetPort, stateDir: targetStateDir }) => {
+      if (restarting) return;
+      restarting = true;
+      process.stderr.write('[antigravity-browser-hub] restarting on Side Panel request\n');
+      try {
+        await hub.stop();
+      } catch {
+        // Proceed with respawn even if shutdown returned a transient error.
+      }
+      const scriptPath = fileURLToPath(import.meta.url);
+      const child = spawn(process.execPath, [scriptPath], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          ANTIGRAVITY_BROWSER_PORT: String(targetPort),
+          ANTIGRAVITY_BROWSER_STATE_DIR: targetStateDir,
+        },
+      });
+      child.unref();
+      process.exit(0);
+    },
   });
 
   hub

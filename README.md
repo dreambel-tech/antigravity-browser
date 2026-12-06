@@ -77,9 +77,9 @@ Never pass `--dangerously-skip-permissions`. To allow headless `agy` Side Panel 
 
 | Category | Tools |
 | --- | --- |
-| **Connection & Tabs** | `browser_status`, `browser_list_tabs`, `browser_open_tab`, `browser_close_tab`, `browser_navigate` |
+| **Connection & Tabs** | `browser_status`, `browser_list_tabs`, `browser_request_access`, `browser_open_tab`, `browser_close_tab`, `browser_navigate` |
 | **Inspection** | `browser_snapshot` (AXTree + `[eN]` refs), `browser_screenshot`, `browser_console_logs`, `browser_network_requests`, `browser_evaluate` |
-| **Interaction** | `browser_click`, `browser_type`, `browser_press_key`, `browser_select`, `browser_scroll`, `browser_wait` |
+| **Interaction** | `browser_click` (`ref` or `x, y`), `browser_hover`, `browser_type`, `browser_press_key`, `browser_select`, `browser_scroll`, `browser_wait` |
 
 ## Testing
 

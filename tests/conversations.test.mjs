@@ -7,7 +7,9 @@ import test from 'node:test';
 import {
   buildAppContinuationPreamble,
   cleanAppUserContent,
+  deleteSidePanelConversations,
   getSidePanelConversation,
+  isValidConversationId,
   listAllConversations,
   listAllConversationsAsync,
   listAppConversations,
@@ -338,6 +340,76 @@ test('app-titles cache supplies real titles, hides archived entries, and syncApp
 
     saveAppTitlesCache(stateDir, { 'app-cached-1111': { title: 'Overwritten Title' } });
     assert.equal(loadAppTitlesCache(stateDir)['app-cached-1111']?.title, 'Overwritten Title');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('deleteSidePanelConversations supports single and bulk delete, rejects invalid IDs, and leaves App transcripts intact', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-conv-del-'));
+  const stateDir = path.join(tmpDir, 'state');
+  const appBrainDir = path.join(tmpDir, 'brain');
+  const appConvId = 'app-readonly-9999';
+
+  try {
+    const appLogsDir = path.join(appBrainDir, appConvId, '.system_generated', 'logs');
+    fs.mkdirSync(appLogsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(appLogsDir, 'transcript.jsonl'),
+      `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nApp chat\n</USER_REQUEST>' })}\n`,
+      'utf8'
+    );
+
+    for (const [id, ts] of [
+      ['cli-chat-1', '2026-12-05T01:00:00Z'],
+      ['cli-chat-2', '2026-12-05T02:00:00Z'],
+      ['cli-chat-3', '2026-12-05T03:00:00Z'],
+      ['cli-chat-4', '2026-12-05T04:00:00Z'],
+    ]) {
+      saveSidePanelConversation(stateDir, {
+        id,
+        updatedAt: ts,
+        messages: [{ id: `u-${id}`, role: 'user', content: `Prompt ${id}`, timestamp: ts }],
+      });
+    }
+
+    assert.equal(isValidConversationId('cli-chat-1'), true);
+    assert.equal(isValidConversationId('../evil'), false);
+    assert.equal(isValidConversationId('bad/id'), false);
+    assert.equal(isValidConversationId('ab'), false);
+
+    // Invalid, empty, missing, and App IDs are rejected / ignored without touching disk
+    assert.deepEqual(deleteSidePanelConversations(stateDir, []), []);
+    assert.deepEqual(
+      deleteSidePanelConversations(stateDir, ['../evil', 'bad/id', 'x', '', null, appConvId, 'non-existent-id']),
+      []
+    );
+    assert.equal(loadSidePanelConversations(stateDir).length, 4);
+
+    // Single deletion
+    const singleDeleted = deleteSidePanelConversations(stateDir, ['cli-chat-2']);
+    assert.deepEqual(singleDeleted, ['cli-chat-2']);
+    assert.equal(getSidePanelConversation(stateDir, 'cli-chat-2'), null);
+    assert.equal(loadSidePanelConversations(stateDir).length, 3);
+
+    // Bulk deletion (with duplicates and mixed invalid/unknown IDs)
+    const bulkDeleted = deleteSidePanelConversations(stateDir, [
+      'cli-chat-1',
+      'cli-chat-4',
+      'cli-chat-1',
+      '../traversal',
+      appConvId,
+    ]);
+    assert.deepEqual(bulkDeleted.sort(), ['cli-chat-1', 'cli-chat-4']);
+
+    const remaining = loadSidePanelConversations(stateDir);
+    assert.equal(remaining.length, 1);
+    assert.equal(remaining[0].id, 'cli-chat-3');
+
+    // App transcript must remain completely untouched
+    const appTranscript = readAppTranscript(appConvId, { appBrainDir });
+    assert.ok(appTranscript && appTranscript.length === 1);
+    assert.equal(fs.existsSync(path.join(stateDir, 'conversations.json.tmp')), false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -28,6 +28,192 @@
     color: var(--ink);
   }
 
+  &__header-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--s-1);
+  }
+
+  &__select-toggle {
+    appearance: none;
+    height: 26px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--r-pill);
+    background-color: var(--tonal);
+    color: var(--ink-2);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background var(--dur-micro) var(--ease-standard),
+      color var(--dur-micro) var(--ease-standard);
+
+    &:hover {
+      background-color: var(--tonal-hover);
+      color: var(--ink);
+    }
+
+    &--active {
+      background-color: var(--surface);
+      color: var(--ink);
+    }
+  }
+
+  &__selection-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s-2);
+    flex-wrap: wrap;
+    padding: 6px 8px;
+    border-radius: var(--r-md);
+    background-color: var(--surface);
+    border: 1px solid var(--hairline);
+    flex: none;
+  }
+
+  &__selection-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  &__select-all-btn {
+    appearance: none;
+    height: 26px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: var(--r-xs);
+    background: transparent;
+    color: var(--ink-2);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    transition:
+      background var(--dur-micro) var(--ease-standard),
+      color var(--dur-micro) var(--ease-standard);
+
+    &:hover {
+      background-color: var(--tonal);
+      color: var(--ink);
+    }
+  }
+
+  &__select-all-icon--checked {
+    color: var(--blue-500);
+  }
+
+  &__selection-count {
+    font-size: 11.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
+  }
+
+  &__bulk-delete-btn {
+    appearance: none;
+    height: 28px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--r-pill);
+    background-color: var(--critical);
+    color: var(--on-critical);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+    cursor: pointer;
+    transition:
+      opacity var(--dur-micro) var(--ease-standard),
+      background var(--dur-micro) var(--ease-standard);
+
+    &:hover:not(:disabled) {
+      opacity: 0.9;
+    }
+
+    &:disabled {
+      background-color: var(--tonal);
+      color: var(--ink-3);
+      opacity: 0.55;
+      cursor: default;
+    }
+  }
+
+  &__confirm-bar {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s-2);
+  }
+
+  &__confirm-text {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--critical);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__confirm-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+  }
+
+  &__confirm-btn {
+    appearance: none;
+    height: 26px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--r-pill);
+    background-color: var(--tonal);
+    color: var(--ink-2);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background var(--dur-micro) var(--ease-standard),
+      color var(--dur-micro) var(--ease-standard);
+
+    &:hover:not(:disabled) {
+      background-color: var(--tonal-hover);
+      color: var(--ink);
+    }
+
+    &--danger {
+      background-color: var(--critical);
+      color: var(--on-critical);
+      font-weight: 600;
+
+      &:hover:not(:disabled) {
+        opacity: 0.9;
+        background-color: var(--critical);
+        color: var(--on-critical);
+      }
+    }
+
+    &:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+  }
+
   &__close-button {
     appearance: none;
     width: 28px;
@@ -96,7 +282,24 @@
   }
 
   &__item {
+    position: relative;
     display: block;
+
+    &--deletable:hover,
+    &--deletable:focus-within {
+      .conversation-drawer__entry {
+        padding-right: 38px;
+      }
+
+      .conversation-drawer__entry:not(.conversation-drawer__entry--active) {
+        background-color: var(--surface);
+      }
+
+      .conversation-drawer__delete-btn {
+        opacity: 1;
+        pointer-events: auto;
+      }
+    }
   }
 
   &__entry {
@@ -112,14 +315,133 @@
     color: var(--ink);
     text-align: left;
     cursor: pointer;
-    transition: background var(--dur-micro) var(--ease-standard);
+    transition:
+      background var(--dur-micro) var(--ease-standard),
+      padding-right var(--dur-micro) var(--ease-standard);
 
-    &:hover {
+    &:hover:not(:disabled) {
       background-color: var(--surface);
     }
 
     &--active {
       background-color: var(--tonal);
+    }
+
+    &--selectable {
+      position: relative;
+      flex-direction: row;
+      align-items: center;
+      gap: 10px;
+      user-select: none;
+    }
+
+    &--selected {
+      background-color: var(--tonal);
+
+      &:hover {
+        background-color: var(--tonal-hover);
+      }
+    }
+
+    &--dimmed {
+      opacity: 0.52;
+      cursor: default;
+    }
+  }
+
+  &__checkbox-input {
+    position: absolute;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    pointer-events: none;
+
+    &:focus-visible + .conversation-drawer__checkbox-box {
+      outline: 2px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    &:checked + .conversation-drawer__checkbox-box {
+      border-color: var(--blue-500);
+      background-color: var(--blue-500);
+      color: #ffffff;
+    }
+  }
+
+  &__checkbox-box {
+    width: 17px;
+    height: 17px;
+    flex: none;
+    border-radius: 5px;
+    border: 1.5px solid var(--ink-3);
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition:
+      border-color var(--dur-micro) var(--ease-standard),
+      background-color var(--dur-micro) var(--ease-standard);
+  }
+
+  &__entry-body {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  &__delete-btn {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    appearance: none;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-pill);
+    background: transparent;
+    color: var(--ink-3);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    pointer-events: none;
+    cursor: pointer;
+    transition:
+      opacity var(--dur-micro) var(--ease-standard),
+      background var(--dur-micro) var(--ease-standard),
+      color var(--dur-micro) var(--ease-standard);
+
+    &:hover:not(:disabled) {
+      background-color: var(--critical-soft);
+      color: var(--critical);
+    }
+
+    &:focus-visible {
+      opacity: 1;
+      pointer-events: auto;
+      outline: 2px solid var(--focus);
+      outline-offset: 1px;
+    }
+
+    &:disabled {
+      opacity: 0.35;
+      cursor: default;
+    }
+  }
+
+  @media (hover: none) {
+    &__item--deletable .conversation-drawer__entry {
+      padding-right: 38px;
+    }
+
+    &__delete-btn {
+      opacity: 1;
+      pointer-events: auto;
     }
   }
 

@@ -34,20 +34,30 @@ function getActiveStepLabel(tools?: ChatToolStep[]): string {
   return t('sidePanel.thinkingLabel');
 }
 
+function formatDuration(seconds: number, minSeconds = 1): string {
+  const total = Math.max(minSeconds, Math.round(seconds));
+  if (total < 60) {
+    return `${total}s`;
+  }
+  const mins = Math.floor(total / 60);
+  const rem = total % 60;
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
 function formatWorkedSummary(
   stepCount: number,
   durationSeconds?: number
 ): string {
-  const secs =
+  const duration =
     typeof durationSeconds === 'number' && Number.isFinite(durationSeconds)
-      ? Math.max(1, Math.round(durationSeconds))
+      ? formatDuration(durationSeconds)
       : null;
 
-  if (stepCount > 0 && secs !== null) {
-    return t('sidePanel.workedSteps', { count: stepCount, seconds: secs });
+  if (stepCount > 0 && duration !== null) {
+    return t('sidePanel.workedSteps', { count: stepCount, duration });
   }
-  if (secs !== null) {
-    return t('sidePanel.workedFor', { seconds: secs });
+  if (duration !== null) {
+    return t('sidePanel.workedFor', { duration });
   }
   return t('sidePanel.stepsCompleted', { count: stepCount });
 }
@@ -197,14 +207,10 @@ export function MessageStream({
                     {isActiveStream ? (
                       <div className="message-stream__activity" role="status">
                         <div className="message-stream__activity-live">
-                          <span
-                            className="message-stream__live-dot"
-                            aria-hidden="true"
-                          />
                           <span className="message-stream__pending">
                             {t('sidePanel.workingElapsed', {
                               label: getActiveStepLabel(steps),
-                              seconds: elapsedSeconds,
+                              duration: formatDuration(elapsedSeconds, 0),
                             })}
                           </span>
                         </div>

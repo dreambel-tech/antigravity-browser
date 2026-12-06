@@ -16,6 +16,18 @@ const MAX_TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
 const VALID_CONVERSATION_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/;
 
 /**
+ * Validates that a conversation ID contains only safe identifier characters.
+ * @param {unknown} conversationId
+ * @returns {boolean}
+ */
+export function isValidConversationId(conversationId) {
+  return (
+    typeof conversationId === 'string' &&
+    VALID_CONVERSATION_ID_RE.test(conversationId)
+  );
+}
+
+/**
  * Normalizes whitespace and truncates a label or preview string safely.
  * @param {unknown} text
  * @param {number} [maxLen]
@@ -174,6 +186,17 @@ export function loadSidePanelConversations(stateDir) {
   }
 }
 
+function writeSidePanelConversationsFile(stateDir, conversations) {
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const filePath = getConversationsFilePath(stateDir);
+  const tmpPath = `${filePath}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(conversations, null, 2), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  fs.renameSync(tmpPath, filePath);
+}
+
 /**
  * Upserts a Side Panel CLI conversation in `<stateDir>/conversations.json` (mode 0600).
  * @param {string} stateDir
@@ -220,15 +243,58 @@ export function saveSidePanelConversation(stateDir, conversation) {
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, MAX_SAVED_CONVERSATIONS);
 
-  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  const filePath = getConversationsFilePath(stateDir);
-  const tmpPath = `${filePath}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(nextList, null, 2), {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
-  fs.renameSync(tmpPath, filePath);
+  writeSidePanelConversationsFile(stateDir, nextList);
   return normalized;
+}
+
+/**
+ * Deletes one or more Side Panel CLI conversations from `<stateDir>/conversations.json` atomically.
+ * Ignores invalid or non-existent IDs and never modifies Antigravity App transcripts.
+ * Returns the list of IDs that were deleted.
+ *
+ * @param {string} stateDir
+ * @param {string[]} ids
+ * @returns {string[]}
+ */
+export function deleteSidePanelConversations(stateDir, ids) {
+  if (typeof stateDir !== 'string' || !stateDir.trim()) {
+    throw new Error('stateDir is required.');
+  }
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return [];
+  }
+
+  const requestedIds = new Set();
+  for (const rawId of ids) {
+    if (isValidConversationId(rawId)) {
+      requestedIds.add(rawId);
+    }
+  }
+  if (requestedIds.size === 0) {
+    return [];
+  }
+
+  const existing = loadSidePanelConversations(stateDir);
+  if (existing.length === 0) {
+    return [];
+  }
+
+  const deletedIds = [];
+  const remaining = [];
+  for (const entry of existing) {
+    if (requestedIds.has(entry.id)) {
+      deletedIds.push(entry.id);
+    } else {
+      remaining.push(entry);
+    }
+  }
+
+  if (deletedIds.length === 0) {
+    return [];
+  }
+
+  writeSidePanelConversationsFile(stateDir, remaining);
+  return deletedIds;
 }
 
 /**

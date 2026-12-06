@@ -3,6 +3,7 @@ import type {
   ExtensionActionResponse,
   ExtensionRuntimeMessage,
   ExtensionStatus,
+  PendingAccessRequest,
   RegionCaptureRect,
   SidePanelPortMessage,
 } from '../shared/messages';
@@ -16,13 +17,16 @@ import {
   unpairBridge,
 } from './bridge-client';
 import {
+  BrowserControlError,
   emergencyStopAll,
   registerCdpListeners,
   releaseTabControl,
+  setAccessRequestHandler,
 } from './cdp-controller';
 import {
   ensureAntigravityTabGroup,
   findAntigravityGroup,
+  isTabInAntigravityGroup,
   unshareAllTabs,
   unshareTab,
 } from './tab-group';
@@ -36,6 +40,251 @@ const MAX_CAPTURE_EDGE = 1600;
 const activeSidePanelPorts = new Set<chrome.runtime.Port>();
 const trackedSelectionTabIds = new Set<number>();
 let sidePanelCloseTimer: ReturnType<typeof setTimeout> | null = null;
+
+interface PendingAccessState {
+  requestId: string;
+  tabId: number;
+  reason: string | null;
+  tabTitle: string;
+  tabOrigin: string;
+  requestedAt: string;
+  resolve: (decision: { approved: boolean; reason?: string }) => void;
+}
+
+let pendingAccessState: PendingAccessState | null = null;
+
+function toPendingAccessRequest(
+  state: PendingAccessState | null
+): PendingAccessRequest | null {
+  if (!state) return null;
+  return {
+    requestId: state.requestId,
+    reason: state.reason,
+    tabTitle: state.tabTitle,
+    tabOrigin: state.tabOrigin,
+    requestedAt: state.requestedAt,
+  };
+}
+
+function setAccessBadge(active: boolean): void {
+  try {
+    void chrome.action?.setBadgeText?.({ text: active ? '!' : '' });
+    if (active) {
+      void chrome.action?.setBadgeBackgroundColor?.({ color: '#2563eb' });
+    }
+  } catch {
+    // Ignore badge API errors on browsers that restrict action badges.
+  }
+}
+
+function resolvePendingAccess(
+  requestId: string,
+  approved: boolean,
+  reasonCode?: string
+): boolean {
+  if (!pendingAccessState || pendingAccessState.requestId !== requestId) {
+    return false;
+  }
+  const target = pendingAccessState;
+  target.resolve({ approved, reason: reasonCode });
+  return true;
+}
+
+async function handleBrowserAccessRequest(
+  args: Record<string, unknown>,
+  signal: AbortSignal
+): Promise<{ data: unknown; origin: string | null }> {
+  const rawReason =
+    typeof args.reason === 'string'
+      ? args.reason.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200)
+      : '';
+  const reason = rawReason.length > 0 ? rawReason : null;
+  const timeoutMs =
+    typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs)
+      ? Math.min(120_000, Math.max(5_000, Math.round(args.timeoutMs)))
+      : 60_000;
+
+  const activeTab = await queryActiveTab();
+  if (!activeTab?.id) {
+    return {
+      data: {
+        approved: false,
+        reason: 'NO_ACTIVE_TAB',
+        message:
+          'No active Chromium tab is open. Use browser_open_tab to open a URL in the Antigravity group.',
+      },
+      origin: null,
+    };
+  }
+
+  const tabId = activeTab.id;
+  const tabUrl = activeTab.url ?? '';
+  const urlCheck = isUrlAllowed(tabUrl);
+
+  if (await isTabInAntigravityGroup(tabId)) {
+    if (!urlCheck.allowed) {
+      throw new BrowserControlError('URL_BLOCKED', urlCheck.reason);
+    }
+    return {
+      data: {
+        approved: true,
+        alreadyShared: true,
+        tabId,
+        title: activeTab.title ?? '',
+        url: tabUrl,
+        origin: urlCheck.origin,
+        groupId: activeTab.groupId,
+      },
+      origin: urlCheck.origin,
+    };
+  }
+
+  if (!urlCheck.allowed) {
+    return {
+      data: {
+        approved: false,
+        reason: 'ACTIVE_TAB_NOT_SHAREABLE',
+        message:
+          'The active Chromium tab is a browser internal page or protected domain and cannot be shared. Ask the user to switch to an HTTP(S) tab or use browser_open_tab.',
+      },
+      origin: null,
+    };
+  }
+
+  if (pendingAccessState) {
+    pendingAccessState.resolve({ approved: false, reason: 'SUPERSEDED' });
+    pendingAccessState = null;
+  }
+
+  const requestId = crypto.randomUUID();
+  const requestedAt = new Date().toISOString();
+
+  const decision = await new Promise<{ approved: boolean; reason?: string }>(
+    (resolve) => {
+      let settled = false;
+      const finish = (result: { approved: boolean; reason?: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        chrome.tabs.onRemoved.removeListener(onRemoved);
+        signal.removeEventListener('abort', onAbort);
+        if (pendingAccessState?.requestId === requestId) {
+          pendingAccessState = null;
+        }
+        setAccessBadge(false);
+        broadcastToSidePanelPorts({ type: 'ACCESS_REQUEST_UPDATED', request: null });
+        void chrome.tabs
+          .sendMessage(tabId, {
+            type: 'OVERLAY_HIDE_ACCESS_REQUEST',
+            requestId,
+          })
+          .catch(() => {});
+        resolve(result);
+      };
+
+      const onRemoved = (removedTabId: number) => {
+        if (removedTabId === tabId) {
+          finish({ approved: false, reason: 'TAB_CLOSED' });
+        }
+      };
+
+      const onAbort = () => {
+        finish({ approved: false, reason: 'USER_TAKEOVER' });
+      };
+
+      const timer = setTimeout(() => {
+        finish({ approved: false, reason: 'TIMEOUT' });
+      }, timeoutMs);
+
+      pendingAccessState = {
+        requestId,
+        tabId,
+        reason,
+        tabTitle: activeTab.title?.trim() || 'Active tab',
+        tabOrigin: urlCheck.origin,
+        requestedAt,
+        resolve: finish,
+      };
+
+      chrome.tabs.onRemoved.addListener(onRemoved);
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      setAccessBadge(true);
+      broadcastToSidePanelPorts({
+        type: 'ACCESS_REQUEST_UPDATED',
+        request: toPendingAccessRequest(pendingAccessState),
+      });
+
+      if (activeTab.windowId !== undefined) {
+        void chrome.windows
+          .update(activeTab.windowId, { drawAttention: true })
+          .catch(() => {});
+      }
+
+      void chrome.scripting
+        .executeScript({
+          target: { tabId },
+          files: ['content-overlay.js'],
+        })
+        .then(() =>
+          chrome.tabs.sendMessage(tabId, {
+            type: 'OVERLAY_SHOW_ACCESS_REQUEST',
+            requestId,
+            reason,
+          })
+        )
+        .catch(() => {
+          // Even if in-page prompt injection fails, Side Panel and Popup show the prompt.
+        });
+    }
+  );
+
+  if (!decision.approved) {
+    if (decision.reason === 'USER_TAKEOVER') {
+      throw new BrowserControlError(
+        'USER_TAKEOVER',
+        'User stopped automation and took over control.'
+      );
+    }
+    const reasonCode = decision.reason ?? 'USER_DENIED';
+    return {
+      data: {
+        approved: false,
+        reason: reasonCode,
+        message:
+          reasonCode === 'TIMEOUT'
+            ? 'Timed out waiting for the user to approve tab access in Chromium.'
+            : reasonCode === 'TAB_CLOSED'
+              ? 'The requested tab was closed before approval.'
+              : 'User declined sharing the active tab.',
+      },
+      origin: null,
+    };
+  }
+
+  const latestTab = await chrome.tabs.get(tabId);
+  const latestUrl = latestTab.url ?? '';
+  const latestCheck = isUrlAllowed(latestUrl);
+  if (!latestCheck.allowed) {
+    throw new BrowserControlError('URL_BLOCKED', latestCheck.reason);
+  }
+
+  const groupId = await ensureAntigravityTabGroup(tabId);
+  void syncSelectionTrackingForActiveTab();
+
+  return {
+    data: {
+      approved: true,
+      alreadyShared: false,
+      tabId,
+      title: latestTab.title ?? '',
+      url: latestUrl,
+      origin: latestCheck.origin,
+      groupId,
+    },
+    origin: latestCheck.origin,
+  };
+}
 
 function broadcastToSidePanelPorts(message: SidePanelPortMessage): void {
   for (const port of activeSidePanelPorts) {
@@ -213,6 +462,7 @@ function ensureWatchdogAlarm(): void {
 
 enableSidePanelOnActionClick();
 registerCdpListeners();
+setAccessRequestHandler(handleBrowserAccessRequest);
 ensureWatchdogAlarm();
 void refreshPairingState().then(() => connectToBridge());
 
@@ -237,8 +487,16 @@ function isRuntimeMessage(value: unknown): value is ExtensionRuntimeMessage {
     case 'OVERLAY_START_REGION_CAPTURE':
     case 'OVERLAY_CANCEL_REGION_CAPTURE':
     case 'OVERLAY_ENABLE_SELECTION_TRACKING':
+    case 'OVERLAY_SHOW_ACCESS_REQUEST':
+    case 'OVERLAY_HIDE_ACCESS_REQUEST':
     case 'REGION_CAPTURE_CANCELLED':
       return true;
+    case 'RESOLVE_ACCESS_REQUEST':
+    case 'ACCESS_REQUEST_DECISION':
+      return (
+        typeof (candidate as { requestId?: unknown }).requestId === 'string' &&
+        typeof (candidate as { approved?: unknown }).approved === 'boolean'
+      );
     case 'PAGE_SELECTION_CHANGED':
       return typeof (candidate as { text?: unknown }).text === 'string';
     case 'REGION_CAPTURE_SELECTED': {
@@ -296,12 +554,16 @@ export async function getExtensionStatus(): Promise<ExtensionStatus> {
     sharedTabs,
     groupId: group ? group.id : null,
     activeAction: bridge.activeAction,
+    pendingAccessRequest: toPendingAccessRequest(pendingAccessState),
   };
 }
 
 async function handleShareActiveTab(): Promise<ExtensionStatus> {
   const activeTab = await queryActiveTab();
   if (activeTab?.id !== undefined) {
+    if (pendingAccessState && pendingAccessState.tabId === activeTab.id) {
+      resolvePendingAccess(pendingAccessState.requestId, true);
+    }
     await ensureAntigravityTabGroup(activeTab.id);
     void syncSelectionTrackingForActiveTab();
   }
@@ -449,6 +711,16 @@ chrome.runtime.onConnect.addListener((port) => {
     return;
   }
   activeSidePanelPorts.add(port);
+  if (pendingAccessState) {
+    try {
+      port.postMessage({
+        type: 'ACCESS_REQUEST_UPDATED',
+        request: toPendingAccessRequest(pendingAccessState),
+      } satisfies SidePanelPortMessage);
+    } catch {
+      // Ignore transient disconnect.
+    }
+  }
   if (sidePanelCloseTimer !== null) {
     clearTimeout(sidePanelCloseTimer);
     sidePanelCloseTimer = null;
@@ -509,6 +781,20 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
         return handleStartRegionCapture();
       case 'CANCEL_REGION_CAPTURE':
         return handleCancelRegionCapture();
+      case 'RESOLVE_ACCESS_REQUEST': {
+        if (sender.tab) {
+          return { ok: false, error: 'Unauthorized sender' };
+        }
+        resolvePendingAccess(rawMessage.requestId, rawMessage.approved);
+        return { ok: true, status: await getExtensionStatus() };
+      }
+      case 'ACCESS_REQUEST_DECISION': {
+        if (!sender.tab?.id || pendingAccessState?.tabId !== sender.tab.id) {
+          return { ok: false, error: 'No matching pending access request for this tab.' };
+        }
+        resolvePendingAccess(rawMessage.requestId, rawMessage.approved);
+        return { ok: true };
+      }
       case 'PAGE_SELECTION_CHANGED': {
         const senderTab = sender.tab;
         if (!senderTab?.id || !senderTab.active) {

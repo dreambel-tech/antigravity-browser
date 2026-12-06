@@ -21,6 +21,7 @@ const DEFAULT_STATUS: ExtensionStatus = {
   sharedTabs: [],
   groupId: null,
   activeAction: null,
+  pendingAccessRequest: null,
 };
 
 function sendPopupMessage(
@@ -86,6 +87,23 @@ export function ExtensionPopup({ initialStatus }: ExtensionPopupProps) {
     setIsBusy(true);
     try {
       const response = await sendPopupMessage({ type });
+      if (response.ok && response.status) {
+        setStatus(response.status);
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleResolveAccess = async (requestId: string, approved: boolean) => {
+    setActionError(null);
+    setIsBusy(true);
+    try {
+      const response = await sendPopupMessage({
+        type: 'RESOLVE_ACCESS_REQUEST',
+        requestId,
+        approved,
+      });
       if (response.ok && response.status) {
         setStatus(response.status);
       }
@@ -162,6 +180,57 @@ export function ExtensionPopup({ initialStatus }: ExtensionPopupProps) {
               {t('pairing.submit')}
             </button>
           </form>
+        </section>
+      ) : null}
+
+      {status.pendingAccessRequest ? (
+        <section
+          className="extension-popup__access-request"
+          role="alertdialog"
+          aria-label={t('accessRequest.title')}
+        >
+          <h2 className="extension-popup__access-title">
+            {t('accessRequest.title')}
+          </h2>
+          <p className="extension-popup__access-meta">
+            {status.pendingAccessRequest.tabTitle} ·{' '}
+            {status.pendingAccessRequest.tabOrigin}
+          </p>
+          {status.pendingAccessRequest.reason ? (
+            <p className="extension-popup__access-reason">
+              {status.pendingAccessRequest.reason}
+            </p>
+          ) : null}
+          <div className="extension-popup__access-actions">
+            <button
+              type="button"
+              className="extension-popup__button extension-popup__button--tonal extension-popup__button--compact"
+              aria-label={t('accessRequest.denyAria')}
+              disabled={isBusy}
+              onClick={() =>
+                void handleResolveAccess(
+                  status.pendingAccessRequest!.requestId,
+                  false
+                )
+              }
+            >
+              {t('accessRequest.deny')}
+            </button>
+            <button
+              type="button"
+              className="extension-popup__button extension-popup__button--filled extension-popup__button--compact"
+              aria-label={t('accessRequest.allowAria')}
+              disabled={isBusy}
+              onClick={() =>
+                void handleResolveAccess(
+                  status.pendingAccessRequest!.requestId,
+                  true
+                )
+              }
+            >
+              {t('accessRequest.allow')}
+            </button>
+          </div>
         </section>
       ) : null}
 

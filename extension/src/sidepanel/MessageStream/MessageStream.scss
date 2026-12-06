@@ -186,16 +186,6 @@
   &__activity-live {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-  }
-
-  &__live-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background-color: var(--blue-400);
-    flex: none;
-    animation: ms-pulse 1.4s ease-in-out infinite;
   }
 
   &__pending {
@@ -338,7 +328,6 @@
     -webkit-text-fill-color: currentColor;
   }
 
-  .message-stream__live-dot,
   .message-stream__step--running .message-stream__step-icon {
     animation: none;
   }

@@ -29,7 +29,6 @@ export interface PromptComposerProps {
   isConnected: boolean;
   isStreaming: boolean;
   isAgentActive: boolean;
-  lit: boolean;
   isReadOnly: boolean;
   isBusy: boolean;
   activeTabShared: boolean;
@@ -65,7 +64,6 @@ export function PromptComposer({
   isConnected,
   isStreaming,
   isAgentActive,
-  lit,
   isReadOnly,
   isBusy,
   activeTabShared,
@@ -229,20 +227,11 @@ export function PromptComposer({
 
   return (
     <div
-      className={`prompt-composer${lit ? ' en-lit' : ''}${
+      className={`prompt-composer${
         !isConnected ? ' prompt-composer--offline' : ''
       }`}
     >
-      {lit ? (
-        <span className="en-lit__glow" aria-hidden="true">
-          <i />
-        </span>
-      ) : null}
-
-      <form
-        className={`prompt-composer__card${lit ? ' en-rim' : ''}`}
-        onSubmit={handleSubmit}
-      >
+      <form className="prompt-composer__card" onSubmit={handleSubmit}>
         {hasAttachments ? (
           <div className="prompt-composer__attachments">
             {textSelection ? (

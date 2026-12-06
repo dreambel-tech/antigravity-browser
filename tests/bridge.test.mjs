@@ -1133,7 +1133,7 @@ test('Bridge Hub humanizes call_mcp_tool steps, hides internal schema reads, and
           conversationId: this.conversationId,
           status: 'SUCCESS',
           response: 'Captured cleanly.',
-          durationSeconds: 2.5,
+          durationSeconds: 4063.66,
         });
       });
     }
@@ -1209,7 +1209,8 @@ test('Bridge Hub humanizes call_mcp_tool steps, hides internal schema reads, and
     assert.equal(spToolEvents[0].toolLabel, 'Capturing screenshot');
     assert.equal(resultMsg.tools.length, 1);
     assert.equal(resultMsg.tools[0].label, 'Capturing screenshot');
-    assert.equal(resultMsg.durationSeconds, 2.5);
+    assert.equal(typeof resultMsg.durationSeconds, 'number');
+    assert.ok(resultMsg.durationSeconds >= 0 && resultMsg.durationSeconds < 10);
 
     const extTurnFinished = await nextJsonFrame(
       extWs,
@@ -1496,6 +1497,464 @@ test('Side Panel WS chat_send persists captured region PNG and sends combined co
       (m) => m.type === 'conversation_history'
     );
     assert.equal(historyMsg.messages[0].content, 'Que veut dire ce passage ?');
+    spWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('MCP forwards browser_request_access, browser_hover, and normalized browser_screenshot metadata through Bridge Hub', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-browser-generic-'));
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    pingIntervalMs: 0,
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const extWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/extension',
+      origin: VALID_EXT_ORIGIN,
+    });
+    extWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(extWs, (m) => m.type === 'auth_ok');
+
+    const sent = [];
+    const send = (msg) => sent.push(msg);
+
+    // 1. browser_request_access
+    const accessPromise = handleRpcMessage(
+      {
+        jsonrpc: '2.0',
+        id: 101,
+        method: 'tools/call',
+        params: {
+          name: 'browser_request_access',
+          arguments: { reason: 'Inspect profile context', timeoutMs: 15000 },
+        },
+      },
+      { send, hubHost: host, hubPort: port, stateDir, autoSpawn: false }
+    );
+    const accessReq = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    assert.equal(accessReq.tool, 'browser_request_access');
+    assert.equal(accessReq.args.reason, 'Inspect profile context');
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: accessReq.requestId,
+      ok: true,
+      origin: 'https://example.com',
+      data: {
+        approved: true,
+        alreadyShared: false,
+        tabId: 42,
+        title: 'Example Profile',
+        url: 'https://example.com/profile',
+        origin: 'https://example.com',
+        groupId: 9,
+      },
+    });
+    await accessPromise;
+    const accessBody = JSON.parse(sent.at(-1).result.content[0].text);
+    assert.equal(accessBody.approved, true);
+    assert.equal(accessBody.tabId, 42);
+
+    // 2. browser_hover by coordinates
+    const hoverPromise = handleRpcMessage(
+      {
+        jsonrpc: '2.0',
+        id: 102,
+        method: 'tools/call',
+        params: {
+          name: 'browser_hover',
+          arguments: { tabId: 42, x: 320, y: 180 },
+        },
+      },
+      { send, hubHost: host, hubPort: port, stateDir, autoSpawn: false }
+    );
+    const hoverReq = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    assert.equal(hoverReq.tool, 'browser_hover');
+    assert.deepEqual(hoverReq.args, { tabId: 42, x: 320, y: 180 });
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: hoverReq.requestId,
+      ok: true,
+      origin: 'https://example.com',
+      data: { tabId: 42, x: 320, y: 180 },
+    });
+    await hoverPromise;
+    const hoverBody = JSON.parse(sent.at(-1).result.content[0].text);
+    assert.deepEqual(hoverBody, { tabId: 42, x: 320, y: 180 });
+
+    // 3. browser_screenshot includes viewport/image coordinate metadata
+    const shotPromise = handleRpcMessage(
+      {
+        jsonrpc: '2.0',
+        id: 103,
+        method: 'tools/call',
+        params: {
+          name: 'browser_screenshot',
+          arguments: { tabId: 42, fullPage: false },
+        },
+      },
+      { send, hubHost: host, hubPort: port, stateDir, autoSpawn: false }
+    );
+    const shotReq = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    assert.equal(shotReq.tool, 'browser_screenshot');
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: shotReq.requestId,
+      ok: true,
+      origin: 'https://example.com',
+      data: {
+        tabId: 42,
+        origin: 'https://example.com',
+        fullPage: false,
+        base64Png: 'iVBORw0KGgo=',
+        viewportWidth: 1280,
+        viewportHeight: 720,
+        devicePixelRatio: 1.5,
+        imageWidth: 1280,
+        imageHeight: 720,
+      },
+    });
+    await shotPromise;
+    const shotResult = sent.at(-1).result;
+    assert.equal(shotResult.content[0].type, 'image');
+    const shotMeta = JSON.parse(shotResult.content[1].text);
+    assert.equal(shotMeta.viewportWidth, 1280);
+    assert.equal(shotMeta.viewportHeight, 720);
+    assert.equal(shotMeta.devicePixelRatio, 1.5);
+    assert.equal(shotMeta.imageWidth, 1280);
+    assert.equal(shotMeta.imageHeight, 720);
+
+    extWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('Side Panel WS restart_bridge broadcasts bridge_restarting and invokes onRestartRequested', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-browser-restart-'));
+  let restartCtx = null;
+  let resolveRestart;
+  const restartCalled = new Promise((resolve) => {
+    resolveRestart = resolve;
+  });
+
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    pingIntervalMs: 0,
+    onRestartRequested: (ctx) => {
+      restartCtx = ctx;
+      resolveRestart();
+    },
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+
+    spWs.sendJson({ type: 'restart_bridge' });
+    const restartingMsg = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'bridge_restarting'
+    );
+    assert.equal(restartingMsg.type, 'bridge_restarting');
+
+    await restartCalled;
+    assert.deepEqual(restartCtx, { port, stateDir });
+    spWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('Side Panel WS warm_session pre-warms agy runner and chat_send reuses it without respawning', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-browser-warm-'));
+  const createdRunners = [];
+
+  class PrewarmTrackingRunner extends MockChatRunner {
+    constructor(opts) {
+      super(opts);
+      this.running = false;
+      this.startCount = 0;
+      this.turnCount = 0;
+      createdRunners.push(this);
+    }
+
+    async start() {
+      this.running = true;
+      this.startCount += 1;
+    }
+
+    async sendTurn(content) {
+      this.turnCount += 1;
+      await super.sendTurn(content);
+    }
+  }
+
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    pingIntervalMs: 0,
+    runnerFactory: (opts) => new PrewarmTrackingRunner(opts),
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+
+    spWs.sendJson({ type: 'warm_session', model: 'gemini-3-flash', conversationId: null });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(createdRunners.length, 1);
+    assert.equal(createdRunners[0].startCount, 1);
+    assert.equal(createdRunners[0].model, 'gemini-3-flash');
+
+    spWs.sendJson({
+      type: 'chat_send',
+      content: 'Bonjour',
+      model: 'gemini-3-flash',
+    });
+    const resultMsg = await nextJsonFrame(spWs, (m) => m.type === 'chat_result');
+    assert.equal(resultMsg.status, 'ok');
+    assert.equal(createdRunners.length, 1);
+    assert.equal(createdRunners[0].turnCount, 1);
+
+    spWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('Side Panel WS delete_conversations handles single/bulk deletes, rejects invalid IDs, and resets active chat + runner', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-sp-delete-'));
+  const appBrainDir = path.join(stateDir, 'brain');
+  const appConvId = 'app-preserve-7777';
+  const logsDir = path.join(appBrainDir, appConvId, '.system_generated', 'logs');
+  fs.mkdirSync(logsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(logsDir, 'transcript.jsonl'),
+    `${JSON.stringify({
+      step_index: 0,
+      type: 'USER_INPUT',
+      created_at: '2026-12-05T01:00:00Z',
+      content: '<USER_REQUEST>\nRead-only App session\n</USER_REQUEST>',
+    })}\n`,
+    'utf8'
+  );
+
+  let nextMockConvIndex = 0;
+  const createdRunners = [];
+  class MultiConvMockRunner extends MockChatRunner {
+    constructor(opts) {
+      super(opts);
+      this.stopCount = 0;
+      createdRunners.push(this);
+    }
+
+    async sendTurn(content) {
+      this.sentPrompts.push(content);
+      this.busy = true;
+      if (!this.conversationId) {
+        nextMockConvIndex += 1;
+        this.conversationId = `cli-created-${nextMockConvIndex}`;
+      }
+      const convId = this.conversationId;
+      queueMicrotask(() => {
+        this.emit('init', { conversationId: convId });
+        if (content.includes('HANG_WITH_TOOL')) {
+          this.emit('step_update', {
+            stepIndex: 1,
+            state: 'ACTIVE',
+            textDelta: '',
+            toolName: 'browser_wait',
+            toolInfo: 'Waiting',
+          });
+          return;
+        }
+        this.busy = false;
+        this.emit('result', {
+          conversationId: convId,
+          status: 'ok',
+          response: `Reply for ${convId}`,
+          durationSeconds: 0.2,
+        });
+      });
+    }
+
+    async stop() {
+      this.stopCount += 1;
+      await super.stop();
+    }
+  }
+
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    appBrainDir,
+    pingIntervalMs: 0,
+    lsAddress: null,
+    csrfToken: null,
+    runnerFactory: (opts) => new MultiConvMockRunner(opts),
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+
+    // Create 3 saved CLI conversations sequentially
+    for (let i = 1; i <= 3; i += 1) {
+      spWs.sendJson({ type: 'new_conversation' });
+      await nextJsonFrame(spWs, (m) => m.type === 'conversation_started');
+      spWs.sendJson({ type: 'chat_send', content: `Prompt ${i}` });
+      await nextJsonFrame(spWs, (m) => m.type === 'chat_result');
+    }
+
+    // Active conversation is now cli-created-3
+    spWs.sendJson({ type: 'list_conversations' });
+    const listBefore = await nextJsonFrame(spWs, (m) => m.type === 'conversations_list');
+    assert.equal(
+      listBefore.conversations.filter((c) => c.source === 'cli').length,
+      3
+    );
+
+    // 1. Invalid / traversal / empty delete payloads are rejected cleanly
+    spWs.sendJson({ type: 'delete_conversations', conversationIds: [] });
+    const emptyErr = await nextJsonFrame(spWs, (m) => m.type === 'chat_error');
+    assert.equal(emptyErr.error, 'INVALID_CONVERSATION');
+
+    spWs.sendJson({
+      type: 'delete_conversations',
+      conversationIds: ['cli-created-1', '../evil'],
+    });
+    const badIdErr = await nextJsonFrame(spWs, (m) => m.type === 'chat_error');
+    assert.equal(badIdErr.error, 'INVALID_CONVERSATION');
+
+    // 2. Delete a non-active CLI chat: list updates, active chat & runner stay intact
+    spWs.sendJson({
+      type: 'delete_conversations',
+      conversationIds: ['cli-created-1'],
+    });
+    const listAfterSingle = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'conversations_list'
+    );
+    const cliIdsAfterSingle = listAfterSingle.conversations
+      .filter((c) => c.source === 'cli')
+      .map((c) => c.id);
+    assert.deepEqual(cliIdsAfterSingle.sort(), ['cli-created-2', 'cli-created-3']);
+    const activeRunnerBefore = createdRunners.at(-1);
+    assert.equal(activeRunnerBefore.running, true);
+    assert.equal(activeRunnerBefore.stopCount, 0);
+
+    // 3. Delete active CLI chat while a turn is running + another CLI chat + attempt App ID
+    spWs.sendJson({ type: 'chat_send', content: 'HANG_WITH_TOOL' });
+    await nextJsonFrame(spWs, (m) => m.type === 'chat_tool' && m.toolName === 'browser_wait');
+
+    spWs.sendJson({
+      type: 'delete_conversations',
+      conversationIds: ['cli-created-2', 'cli-created-3', appConvId],
+    });
+    const resetMsg = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'conversation_started'
+    );
+    assert.equal(resetMsg.conversationId, null);
+    assert.deepEqual(resetMsg.deletedIds.sort(), ['cli-created-2', 'cli-created-3']);
+    assert.equal(activeRunnerBefore.stopCount, 1);
+
+    const listAfterBulk = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'conversations_list'
+    );
+    assert.deepEqual(
+      listAfterBulk.conversations.map((c) => c.id),
+      [appConvId]
+    );
+    assert.equal(listAfterBulk.conversations[0].source, 'app');
+
+    // 4. Subsequent chat_send starts a brand new conversation cleanly
+    spWs.sendJson({ type: 'chat_send', content: 'Fresh chat after delete' });
+    const freshResult = await nextJsonFrame(spWs, (m) => m.type === 'chat_result');
+    assert.equal(freshResult.conversationId, 'cli-created-4');
+
     spWs.close();
   } finally {
     await hub.stop();
