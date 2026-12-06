@@ -19,13 +19,17 @@ Connect [Google Antigravity](https://antigravity.google) safely to your everyday
 
 ## Preview
 
-<!-- Add 2-3 screenshots or short GIFs in docs/media/ before tagging v0.1.0:
-![Side Panel streaming chat with live selection and region capture](docs/media/side-panel.png)
-![In-page Antigravity Tab Group isolation and Stop / Take over overlay](docs/media/tab-group-overlay.png)
-![Multi-window confirmation prompt in Light and Dark mode](docs/media/confirm-window.png)
--->
+**Live Chrome Use overlay, Antigravity Tab Group isolation, and contextual App Handoff**
 
-_Screenshots and demo GIFs coming with the `v0.1.0` release._
+![In-page Antigravity Tab Group isolation, live AGY cursor overlay, and contextual App Handoff card](docs/media/tab-group-overlay.png)
+
+**Streaming Side Panel chat with live text selection, step traces, clickable local file links, and model/effort selector**
+
+![Side Panel streaming chat with live selection context and model selector](docs/media/side-panel.png)
+
+**Multi-window target confirmation (`confirm.html`)**
+
+![Multi-window confirmation prompt](docs/media/confirm-window.png)
 
 ## Architecture
 
