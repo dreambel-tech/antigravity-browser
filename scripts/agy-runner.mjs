@@ -2,7 +2,7 @@
  * Warm `agy` CLI stream-json session runner.
  *
  * Security & compatibility constraints:
- * - Never spawns `agy models` headlessly (blocks waiting for a TTY).
+ * - Queries `agy models` with a strict 4-second timeout and falls back to `Auto`.
  * - Never passes `--dangerously-skip-permissions`.
  * - Zero third-party dependencies (Node.js built-ins only).
  */
