@@ -9,6 +9,7 @@ import {
 import { Icon } from '../../components/Icon';
 import { t } from '../../i18n';
 import {
+  type ConversationFilterSource,
   type ExtensionActionResponse,
   type ExtensionRuntimeMessage,
   type ExtensionStatus,
@@ -20,7 +21,8 @@ import {
 import { ConversationDrawer } from '../ConversationDrawer';
 import { MessageStream } from '../MessageStream';
 import { PromptComposer } from '../PromptComposer';
-import { useSidePanelBridge } from '../useSidePanelBridge';
+import { HISTORY_PAGE_SIZE, useSidePanelBridge } from '../useSidePanelBridge';
+import { HistorySearchBar } from './HistorySearchBar';
 import './SidePanelApp.scss';
 
 export interface SidePanelAppProps {
@@ -78,8 +80,12 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [isBusy, setIsBusy] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [historySearch, setHistorySearch] = useState('');
+  const [historyFilter, setHistoryFilter] =
+    useState<ConversationFilterSource>('all');
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
+  const [isForkUnlocked, setIsForkUnlocked] = useState(false);
   const [chatFontSize, setChatFontSize] = useState<number>(DEFAULT_CHAT_FONT_SIZE);
   const [liveSelection, setLiveSelection] = useState<TextSelectionContext | null>(null);
   const [regionCaptures, setRegionCaptures] = useState<RegionCaptureAttachment[]>([]);
@@ -91,9 +97,63 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   } | null>(null);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const prevHistoryOpenRef = useRef(false);
+  const prevHistorySearchRef = useRef('');
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dismissedSelectionKeyRef = useRef<string | null>(null);
   const chat = useSidePanelBridge(status.paired);
+  const { fetchConversations, wsConnected } = chat;
+
+  const closeHistory = useCallback(() => {
+    setIsHistoryOpen(false);
+    setHistorySearch('');
+    setHistoryFilter('all');
+    prevHistorySearchRef.current = '';
+  }, []);
+
+  useEffect(() => {
+    if (!isHistoryOpen) {
+      prevHistoryOpenRef.current = false;
+      return;
+    }
+    if (!wsConnected) {
+      return;
+    }
+
+    const justOpened = !prevHistoryOpenRef.current;
+    prevHistoryOpenRef.current = true;
+
+    const searchChanged = prevHistorySearchRef.current !== historySearch;
+    prevHistorySearchRef.current = historySearch;
+
+    const shouldDebounce =
+      !justOpened && searchChanged && historySearch.trim().length > 0;
+    const runFetch = () => {
+      fetchConversations({
+        source: historyFilter,
+        query: historySearch,
+        offset: 0,
+        limit: HISTORY_PAGE_SIZE,
+        append: false,
+        refresh: justOpened,
+      });
+    };
+
+    if (!shouldDebounce) {
+      runFetch();
+      return;
+    }
+
+    const timer = setTimeout(runFetch, 180);
+    return () => clearTimeout(timer);
+  }, [
+    isHistoryOpen,
+    historyFilter,
+    historySearch,
+    wsConnected,
+    fetchConversations,
+  ]);
 
   const refreshStatus = useCallback(async () => {
     const response = await sendExtensionMessage({ type: 'GET_STATUS' });
@@ -256,6 +316,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
 
   useEffect(() => {
     setConfirmDeleteActive(false);
+    setIsForkUnlocked(false);
   }, [chat.activeConversationId, chat.isReadOnly]);
 
   useEffect(() => {
@@ -411,7 +472,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
       const response = await sendExtensionMessage({ type: 'UNPAIR' });
       if (response.ok && response.status) {
         setStatus(response.status);
-        setIsHistoryOpen(false);
+        closeHistory();
         setIsMenuOpen(false);
       }
     } finally {
@@ -479,7 +540,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   };
 
   const handleSendPrompt = async (content: string) => {
-    setIsHistoryOpen(false);
+    closeHistory();
     const latest = await sendExtensionMessage({ type: 'GET_STATUS' });
     const currentTabs =
       latest.ok && latest.status ? latest.status.sharedTabs : status.sharedTabs;
@@ -518,7 +579,20 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
       style={{ '--chat-font-size': `${chatFontSize}px` } as CSSProperties}
     >
       {status.paired ? (
-        <header className="side-panel-app__topbar">
+        <header
+          className={`side-panel-app__topbar${
+            isHistoryOpen ? ' side-panel-app__topbar--history' : ''
+          }`}
+        >
+          {isHistoryOpen ? (
+            <HistorySearchBar
+              value={historySearch}
+              inputRef={searchInputRef}
+              onChange={setHistorySearch}
+              onClear={() => setHistorySearch('')}
+              onEscapeWhenEmpty={closeHistory}
+            />
+          ) : null}
           <div className="side-panel-app__topbar-actions">
             <button
               type="button"
@@ -529,10 +603,11 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
               title={t('actions.history')}
               onClick={() => {
                 setIsMenuOpen(false);
-                if (!isHistoryOpen) {
-                  chat.refreshConversations();
+                if (isHistoryOpen) {
+                  closeHistory();
+                } else {
+                  setIsHistoryOpen(true);
                 }
-                setIsHistoryOpen((prev) => !prev);
               }}
             >
               <Icon name="history" size={20} />
@@ -545,7 +620,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
               title={t('actions.newChat')}
               onClick={() => {
                 setIsMenuOpen(false);
-                setIsHistoryOpen(false);
+                closeHistory();
                 chat.startNewConversation();
               }}
             >
@@ -737,22 +812,47 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
           {isHistoryOpen ? (
             <ConversationDrawer
               conversations={chat.conversations}
+              loadedFilter={chat.conversationsFilter}
+              totalCount={chat.conversationsTotal}
+              hasMore={chat.conversationsHasMore}
+              isLoading={chat.isLoadingConversations}
+              isLoadingMore={chat.isLoadingMoreConversations}
+              hasLoadedOnce={chat.hasLoadedConversations}
+              lastAppendedIndex={chat.lastAppendedIndex}
+              filter={historyFilter}
+              searchQuery={historySearch}
               activeConversationId={chat.activeConversationId}
               canDelete={chat.wsConnected}
+              onFilterChange={setHistoryFilter}
+              onClearSearch={() => {
+                setHistorySearch('');
+                searchInputRef.current?.focus();
+              }}
+              onFocusSearch={() => searchInputRef.current?.focus()}
+              onLoadMore={() => {
+                chat.fetchConversations({
+                  source: historyFilter,
+                  query: historySearch,
+                  offset: chat.conversations.length,
+                  limit: HISTORY_PAGE_SIZE,
+                  append: true,
+                  refresh: false,
+                });
+              }}
               onSelect={(id, source) => {
                 chat.selectConversation(id, source);
-                setIsHistoryOpen(false);
+                closeHistory();
               }}
               onDelete={(ids) => {
                 chat.deleteConversations(ids);
               }}
-              onClose={() => setIsHistoryOpen(false)}
+              onClose={closeHistory}
             />
           ) : (
             <MessageStream
+              conversationId={chat.activeConversationId}
               messages={chat.messages}
               isStreaming={chat.isStreaming}
-              isReadOnly={chat.isReadOnly}
               isConnected={isConnected}
               onReconnect={() => void handleReconnect()}
               onOpenLocalFile={(filePath, reveal) => {
@@ -890,6 +990,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             isStreaming={chat.isStreaming}
             isAgentActive={Boolean(activeCapsuleLabel)}
             isReadOnly={chat.isReadOnly}
+            isForkUnlocked={isForkUnlocked}
             isBusy={isBusy}
             activeTabShared={status.activeTabShared}
             sharedTabs={status.sharedTabs}
@@ -898,6 +999,11 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             isCapturingRegion={isCapturingRegion}
             models={chat.models}
             selectedModel={chat.selectedModel}
+            onUnlockFork={() => {
+              closeHistory();
+              setIsForkUnlocked(true);
+            }}
+            onCancelFork={() => setIsForkUnlocked(false)}
             onSelectModel={chat.setSelectedModel}
             onToggleActiveTabShare={() => void handleToggleActiveTabShare()}
             onUnshareTab={(tabId) => void handleUnshareTab(tabId)}

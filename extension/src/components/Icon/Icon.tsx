@@ -19,6 +19,7 @@ export type MaterialSymbolName =
   | 'restart_alt'
   | 'link_off'
   | 'search'
+  | 'search_off'
   | 'terminal'
   | 'photo_camera'
   | 'crop'
@@ -30,7 +31,9 @@ export type MaterialSymbolName =
   | 'delete'
   | 'check_box'
   | 'check_box_outline_blank'
-  | 'indeterminate_check_box';
+  | 'indeterminate_check_box'
+  | 'forum'
+  | 'call_split';
 
 export interface IconProps {
   name: MaterialSymbolName;

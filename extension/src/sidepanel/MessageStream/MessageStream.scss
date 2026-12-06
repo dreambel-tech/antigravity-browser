@@ -9,23 +9,6 @@
   gap: var(--s-3);
   padding: 46px 0 var(--s-2);
 
-  &__readonly-banner {
-    display: flex;
-    flex-direction: column;
-    gap: var(--s-2);
-    padding: var(--s-3);
-    border-radius: var(--r-md);
-    background-color: var(--surface);
-    border: 1px solid var(--hairline);
-  }
-
-  &__readonly-copy {
-    margin: 0;
-    font-size: 13px;
-    line-height: 19px;
-    color: var(--ink-2);
-  }
-
   &__offline-bar {
     display: flex;
     align-items: center;

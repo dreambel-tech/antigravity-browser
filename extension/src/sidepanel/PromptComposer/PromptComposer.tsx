@@ -30,6 +30,7 @@ export interface PromptComposerProps {
   isStreaming: boolean;
   isAgentActive: boolean;
   isReadOnly: boolean;
+  isForkUnlocked: boolean;
   isBusy: boolean;
   activeTabShared: boolean;
   sharedTabs: SharedTabSummary[];
@@ -38,6 +39,8 @@ export interface PromptComposerProps {
   isCapturingRegion: boolean;
   models: ModelOption[];
   selectedModel: string;
+  onUnlockFork: () => void;
+  onCancelFork: () => void;
   onSelectModel: (modelId: string) => void;
   onToggleActiveTabShare: () => void;
   onUnshareTab: (tabId: number) => void;
@@ -65,6 +68,7 @@ export function PromptComposer({
   isStreaming,
   isAgentActive,
   isReadOnly,
+  isForkUnlocked,
   isBusy,
   activeTabShared,
   sharedTabs,
@@ -73,6 +77,8 @@ export function PromptComposer({
   isCapturingRegion,
   models,
   selectedModel,
+  onUnlockFork,
+  onCancelFork,
   onSelectModel,
   onToggleActiveTabShare,
   onUnshareTab,
@@ -161,9 +167,23 @@ export function PromptComposer({
     };
   }, [openPopover]);
 
-  const inputDisabled = disabled || !isConnected;
+  const isForkLocked = isReadOnly && !isForkUnlocked;
+  const inputDisabled = disabled || !isConnected || isForkLocked;
   const showStopButton = isStreaming || isAgentActive;
   const hasAttachments = Boolean(textSelection) || regionCaptures.length > 0;
+
+  useEffect(() => {
+    if (isReadOnly && isForkUnlocked) {
+      textareaRef.current?.focus();
+    }
+  }, [isReadOnly, isForkUnlocked]);
+
+  useEffect(() => {
+    if (isForkLocked) {
+      setOpenPopover(null);
+      setDraft('');
+    }
+  }, [isForkLocked]);
 
   const activeVariantIdx = useMemo(() => {
     if (!activeVariant || activeFamily.variants.length === 0) {
@@ -229,10 +249,56 @@ export function PromptComposer({
     <div
       className={`prompt-composer${
         !isConnected ? ' prompt-composer--offline' : ''
-      }`}
+      }${isForkLocked ? ' prompt-composer--locked' : ''}`}
     >
-      <form className="prompt-composer__card" onSubmit={handleSubmit}>
-        {hasAttachments ? (
+      {isForkLocked ? (
+        <div
+          className="prompt-composer__card prompt-composer__fork-gate"
+          role="region"
+          aria-label={t('sidePanel.appForkGateTitle')}
+        >
+          <div className="prompt-composer__fork-gate-copy">
+            <span className="prompt-composer__fork-gate-title">
+              <Icon name="call_split" size={15} />
+              <span>{t('sidePanel.appForkGateTitle')}</span>
+            </span>
+            <p className="prompt-composer__fork-gate-body">
+              {t('sidePanel.appForkGateBody')}
+            </p>
+          </div>
+          <div className="prompt-composer__fork-gate-actions">
+            <button
+              type="button"
+              className="prompt-composer__fork-gate-btn"
+              disabled={disabled || !isConnected}
+              onClick={onUnlockFork}
+            >
+              <Icon name="call_split" size={15} />
+              <span>{t('actions.forkInPanel')}</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        <form className="prompt-composer__card" onSubmit={handleSubmit}>
+          {isReadOnly && isForkUnlocked ? (
+            <div className="prompt-composer__fork-notice" role="status">
+              <span className="prompt-composer__fork-notice-left">
+                <Icon name="call_split" size={14} />
+                <span>{t('sidePanel.appForkBanner')}</span>
+              </span>
+              <button
+                type="button"
+                className="prompt-composer__fork-notice-cancel"
+                onClick={() => {
+                  setDraft('');
+                  onCancelFork();
+                }}
+              >
+                {t('actions.cancel')}
+              </button>
+            </div>
+          ) : null}
+          {hasAttachments ? (
           <div className="prompt-composer__attachments">
             {textSelection ? (
               <div className="prompt-composer__context-pill">
@@ -695,6 +761,7 @@ export function PromptComposer({
           </div>
         </div>
       </form>
+      )}
     </div>
   );
 }

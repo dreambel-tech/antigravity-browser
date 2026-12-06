@@ -537,6 +537,8 @@ test('Side Panel WS streams agy chat turns, lists conversations, and emergency_s
     stateDir,
     appBrainDir,
     pingIntervalMs: 0,
+    lsAddress: null,
+    csrfToken: null,
     runnerFactory: ({ conversationId }) => {
       const r = new MockChatRunner({ conversationId });
       runners.push(r);
@@ -687,6 +689,8 @@ test('Side Panel chat_send with continueFromAppId injects App context and fails 
     stateDir,
     appBrainDir,
     pingIntervalMs: 0,
+    lsAddress: null,
+    csrfToken: null,
     runnerFactory: ({ conversationId }) => {
       const r = new MockChatRunner({ conversationId });
       runners.push(r);
@@ -1954,6 +1958,183 @@ test('Side Panel WS delete_conversations handles single/bulk deletes, rejects in
     spWs.sendJson({ type: 'chat_send', content: 'Fresh chat after delete' });
     const freshResult = await nextJsonFrame(spWs, (m) => m.type === 'chat_result');
     assert.equal(freshResult.conversationId, 'cli-created-4');
+
+    spWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('Side Panel list_conversations supports unified search, source filter, pagination, and requestId correlation', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-bridge-history-'));
+  const appBrainDir = path.join(stateDir, 'brain');
+  const nextJsonFrame = async (ws, predicate) => {
+    for (let i = 0; i < 12; i += 1) {
+      const frame = await ws.nextFrame();
+      const parsed = JSON.parse(frame.payload.toString('utf8'));
+      if (predicate(parsed)) return parsed;
+    }
+    throw new Error('Expected matching WS message not received');
+  };
+
+  // Seed 2 App transcripts
+  for (const [id, text, ts] of [
+    ['app-hist-0001', 'Deploy worker script', '2026-12-06T06:00:00Z'],
+    ['app-hist-0002', 'Audit checkout latency', '2026-12-06T04:00:00Z'],
+  ]) {
+    const logsDir = path.join(appBrainDir, id, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const filePath = path.join(logsDir, 'transcript.jsonl');
+    fs.writeFileSync(
+      filePath,
+      `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: ts, content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` })}\n`,
+      'utf8'
+    );
+    const sec = Date.parse(ts) / 1000;
+    fs.utimesSync(filePath, sec, sec);
+  }
+
+  // Seed 2 Side Panel CLI chats
+  fs.writeFileSync(
+    path.join(stateDir, 'conversations.json'),
+    JSON.stringify([
+      {
+        id: 'cli-hist-0001',
+        title: 'Checkout sidebar tweak',
+        source: 'cli',
+        readOnly: false,
+        updatedAt: '2026-12-06T05:00:00Z',
+        preview: 'Adjusted filter chip radius',
+        messages: [],
+      },
+      {
+        id: 'cli-hist-0002',
+        title: 'Inspect network errors',
+        source: 'cli',
+        readOnly: false,
+        updatedAt: '2026-12-06T03:00:00Z',
+        preview: 'Found 401 token failure',
+        messages: [],
+      },
+    ]),
+    'utf8'
+  );
+
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    appBrainDir,
+    pingIntervalMs: 0,
+    lsAddress: null,
+    csrfToken: null,
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+
+    // Page 1 (limit=2)
+    spWs.sendJson({
+      type: 'list_conversations',
+      source: 'all',
+      query: '',
+      offset: 0,
+      limit: 2,
+      append: false,
+      refresh: true,
+      requestId: 'req-p1',
+    });
+    const p1 = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'conversations_list' && m.requestId === 'req-p1'
+    );
+    assert.equal(p1.total, 4);
+    assert.equal(p1.hasMore, true);
+    assert.equal(p1.append, false);
+    assert.deepEqual(
+      p1.conversations.map((c) => c.id),
+      ['app-hist-0001', 'cli-hist-0001']
+    );
+
+    // Page 2 (Load more)
+    spWs.sendJson({
+      type: 'list_conversations',
+      source: 'all',
+      query: '',
+      offset: 2,
+      limit: 2,
+      append: true,
+      requestId: 'req-p2',
+    });
+    const p2 = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'conversations_list' && m.requestId === 'req-p2'
+    );
+    assert.equal(p2.total, 4);
+    assert.equal(p2.hasMore, false);
+    assert.equal(p2.append, true);
+    assert.deepEqual(
+      p2.conversations.map((c) => c.id),
+      ['app-hist-0002', 'cli-hist-0002']
+    );
+
+    // Search + filter
+    spWs.sendJson({
+      type: 'list_conversations',
+      source: 'all',
+      query: 'checkout',
+      offset: 0,
+      limit: 15,
+      requestId: 'req-search',
+    });
+    const searchRes = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'conversations_list' && m.requestId === 'req-search'
+    );
+    assert.equal(searchRes.total, 2);
+    assert.deepEqual(
+      searchRes.conversations.map((c) => c.id),
+      ['cli-hist-0001', 'app-hist-0002']
+    );
+
+    spWs.sendJson({
+      type: 'list_conversations',
+      source: 'cli',
+      query: 'checkout',
+      offset: 0,
+      limit: 15,
+      requestId: 'req-panel',
+    });
+    const panelRes = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'conversations_list' && m.requestId === 'req-panel'
+    );
+    assert.equal(panelRes.total, 1);
+    assert.equal(panelRes.source, 'cli');
+    assert.deepEqual(
+      panelRes.conversations.map((c) => c.id),
+      ['cli-hist-0001']
+    );
 
     spWs.close();
   } finally {

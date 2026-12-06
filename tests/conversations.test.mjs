@@ -8,6 +8,7 @@ import {
   buildAppContinuationPreamble,
   cleanAppUserContent,
   deleteSidePanelConversations,
+  filterAndPaginateConversations,
   getSidePanelConversation,
   isValidConversationId,
   listAllConversations,
@@ -15,6 +16,8 @@ import {
   listAppConversations,
   loadAppTitlesCache,
   loadSidePanelConversations,
+  normalizeConversationFilter,
+  queryConversationsAsync,
   readAppTranscript,
   saveAppTitlesCache,
   saveSidePanelConversation,
@@ -410,6 +413,145 @@ test('deleteSidePanelConversations supports single and bulk delete, rejects inva
     const appTranscript = readAppTranscript(appConvId, { appBrainDir });
     assert.ok(appTranscript && appTranscript.length === 1);
     assert.equal(fs.existsSync(path.join(stateDir, 'conversations.json.tmp')), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('filterAndPaginateConversations and queryConversationsAsync support source filters, accent-insensitive search, and pagination', async () => {
+  assert.equal(normalizeConversationFilter('all'), 'all');
+  assert.equal(normalizeConversationFilter('panel'), 'cli');
+  assert.equal(normalizeConversationFilter('cli'), 'cli');
+  assert.equal(normalizeConversationFilter('app'), 'app');
+  assert.equal(normalizeConversationFilter('unknown'), 'all');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-conv-query-'));
+  const stateDir = path.join(tmpDir, 'state');
+  const appBrainDir = path.join(tmpDir, 'brain');
+
+  try {
+    saveSidePanelConversation(stateDir, {
+      id: 'cli-panel-1',
+      title: 'Résumé des onglets ouverts',
+      preview: 'Deux onglets ouverts',
+      updatedAt: '2026-12-06T05:00:00Z',
+      messages: [{ id: 'u1', role: 'user', content: 'Résumé des onglets', timestamp: '2026-12-06T05:00:00Z' }],
+    });
+    saveSidePanelConversation(stateDir, {
+      id: 'cli-panel-2',
+      title: 'Checkout CSS audit',
+      preview: 'Fixed broken pill spacing',
+      updatedAt: '2026-12-06T03:00:00Z',
+      messages: [{ id: 'u2', role: 'user', content: 'Checkout CSS audit', timestamp: '2026-12-06T03:00:00Z' }],
+    });
+
+    for (const [id, prompt, ts] of [
+      ['app-conv-alpha', 'Investigate auth redirect loop', '2026-12-06T04:00:00Z'],
+      ['app-conv-beta', 'Checkout webhook retry test', '2026-12-06T02:00:00Z'],
+      ['app-conv-gamma', 'Build plugin release checklist', '2026-12-06T01:00:00Z'],
+    ]) {
+      const logsDir = path.join(appBrainDir, id, '.system_generated', 'logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(logsDir, 'transcript.jsonl'),
+        `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: ts, content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>` })}\n`,
+        'utf8'
+      );
+      const tMs = Date.parse(ts) / 1000;
+      fs.utimesSync(path.join(logsDir, 'transcript.jsonl'), tMs, tMs);
+    }
+
+    // 1. Unified chronological page 1 + page 2
+    const page1 = await queryConversationsAsync({
+      stateDir,
+      appBrainDir,
+      source: 'all',
+      offset: 0,
+      limit: 2,
+    });
+    assert.equal(page1.total, 5);
+    assert.equal(page1.hasMore, true);
+    assert.deepEqual(
+      page1.conversations.map((c) => c.id),
+      ['cli-panel-1', 'app-conv-alpha']
+    );
+
+    const page2 = await queryConversationsAsync({
+      stateDir,
+      appBrainDir,
+      source: 'all',
+      offset: 2,
+      limit: 2,
+    });
+    assert.equal(page2.total, 5);
+    assert.equal(page2.hasMore, true);
+    assert.deepEqual(
+      page2.conversations.map((c) => c.id),
+      ['cli-panel-2', 'app-conv-beta']
+    );
+
+    const page3 = await queryConversationsAsync({
+      stateDir,
+      appBrainDir,
+      source: 'all',
+      offset: 4,
+      limit: 2,
+    });
+    assert.equal(page3.hasMore, false);
+    assert.deepEqual(
+      page3.conversations.map((c) => c.id),
+      ['app-conv-gamma']
+    );
+
+    // 2. Source filtering: panel (`cli`) vs `app`
+    const panelOnly = await queryConversationsAsync({
+      stateDir,
+      appBrainDir,
+      source: 'cli',
+      limit: 10,
+    });
+    assert.equal(panelOnly.total, 2);
+    assert.equal(panelOnly.hasMore, false);
+    assert.ok(panelOnly.conversations.every((c) => c.source === 'cli'));
+
+    const appOnly = await queryConversationsAsync({
+      stateDir,
+      appBrainDir,
+      source: 'app',
+      limit: 10,
+    });
+    assert.equal(appOnly.total, 3);
+    assert.ok(appOnly.conversations.every((c) => c.source === 'app'));
+
+    // 3. Accent-insensitive, case-insensitive, multi-token search across title & preview
+    const accentMatch = await queryConversationsAsync({
+      stateDir,
+      appBrainDir,
+      source: 'all',
+      query: 'resume onglets',
+    });
+    assert.equal(accentMatch.total, 1);
+    assert.equal(accentMatch.conversations[0].id, 'cli-panel-1');
+
+    const crossSourceSearch = await queryConversationsAsync({
+      stateDir,
+      appBrainDir,
+      source: 'all',
+      query: 'checkout',
+    });
+    assert.deepEqual(
+      crossSourceSearch.conversations.map((c) => c.id),
+      ['cli-panel-2', 'app-conv-beta']
+    );
+
+    const combinedFilterAndSearch = filterAndPaginateConversations(
+      crossSourceSearch.conversations,
+      { source: 'app', query: 'checkout' }
+    );
+    assert.deepEqual(
+      combinedFilterAndSearch.conversations.map((c) => c.id),
+      ['app-conv-beta']
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

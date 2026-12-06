@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from '../../components/Icon';
 import { t } from '../../i18n';
 import type { ChatMessage, ChatToolStep } from '../../shared/messages';
@@ -6,9 +6,9 @@ import { MarkdownText } from '../MarkdownText';
 import './MessageStream.scss';
 
 export interface MessageStreamProps {
+  conversationId?: string | null;
   messages: ChatMessage[];
   isStreaming: boolean;
-  isReadOnly: boolean;
   isConnected: boolean;
   onReconnect: () => void;
   onOpenLocalFile?: (filePath: string, reveal?: boolean) => void;
@@ -63,20 +63,61 @@ function formatWorkedSummary(
 }
 
 export function MessageStream({
+  conversationId = null,
   messages,
   isStreaming,
-  isReadOnly,
   isConnected,
   onReconnect,
   onOpenLocalFile,
 }: MessageStreamProps) {
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const containerRef = useRef<HTMLElement | null>(null);
+  const lastScrolledStateRef = useRef<{
+    conversationId: string | null;
+    firstMessageId: string | null;
+    count: number;
+  }>({
+    conversationId: null,
+    firstMessageId: null,
+    count: 0,
+  });
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
 
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages, isStreaming]);
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    const prev = lastScrolledStateRef.current;
+    const firstMessageId = messages[0]?.id ?? null;
+    const nextState = {
+      conversationId,
+      firstMessageId,
+      count: messages.length,
+    };
+    lastScrolledStateRef.current = nextState;
+
+    if (!container || messages.length === 0) {
+      return;
+    }
+
+    const isConversationLoad =
+      prev.count === 0 ||
+      prev.conversationId !== conversationId ||
+      prev.firstMessageId !== firstMessageId;
+
+    if (isConversationLoad) {
+      container.scrollTop = container.scrollHeight;
+      return;
+    }
+
+    const distanceFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    const isNewTurn = messages.length > prev.count;
+
+    if (isNewTurn) {
+      container.scrollTop = container.scrollHeight;
+    } else if (isStreaming && distanceFromBottom < 120) {
+      container.scrollTop = container.scrollHeight;
+    }
+  }, [conversationId, messages, isStreaming]);
 
   useEffect(() => {
     if (!isStreaming) {
@@ -101,17 +142,10 @@ export function MessageStream({
 
   return (
     <section
+      ref={containerRef}
       className="message-stream"
       aria-label={t('sidePanel.chatFeedAria')}
     >
-      {isReadOnly ? (
-        <div className="message-stream__readonly-banner" role="status">
-          <p className="message-stream__readonly-copy">
-            {t('sidePanel.readOnlyBanner')}
-          </p>
-        </div>
-      ) : null}
-
       {messages.length > 0 && !isConnected ? (
         <div className="message-stream__offline-bar" role="status">
           <span className="message-stream__offline-copy">
@@ -318,7 +352,6 @@ export function MessageStream({
               </article>
             );
           })}
-          <div ref={endRef} />
         </div>
       )}
     </section>

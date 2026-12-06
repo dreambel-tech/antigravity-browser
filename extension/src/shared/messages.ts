@@ -87,6 +87,8 @@ export interface ChatMessage {
   attachments?: ChatMessageAttachmentSummary[];
 }
 
+export type ConversationFilterSource = 'all' | 'cli' | 'app';
+
 export interface ConversationSummary {
   id: string;
   title: string;

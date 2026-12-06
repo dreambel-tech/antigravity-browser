@@ -1,0 +1,145 @@
+.history-search-bar {
+  pointer-events: auto;
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  padding: 0 8px 0 12px;
+  border-radius: var(--r-pill);
+  background: rgba(255, 255, 255, 0.7);
+  border: 1px solid rgba(22, 24, 27, 0.065);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.58),
+    0 3px 14px rgba(16, 24, 40, 0.06);
+  backdrop-filter: blur(16px) saturate(150%);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  animation: hsb-enter var(--dur-short) var(--ease-enter) both;
+  transition:
+    border-color var(--dur-micro) var(--ease-standard),
+    box-shadow var(--dur-micro) var(--ease-standard),
+    background-color var(--dur-micro) var(--ease-standard);
+
+  &:focus-within {
+    background: rgba(255, 255, 255, 0.92);
+    border-color: rgba(22, 24, 27, 0.22);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.85),
+      0 4px 16px rgba(16, 24, 40, 0.1);
+  }
+
+  &__icon {
+    color: var(--ink-3);
+    transition: color var(--dur-micro) var(--ease-standard);
+  }
+
+  &:focus-within &__icon {
+    color: var(--ink-2);
+  }
+
+  &__input {
+    appearance: none;
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--ink);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 450;
+    line-height: 18px;
+
+    &:focus {
+      outline: none;
+    }
+
+    &::placeholder {
+      color: var(--ink-3);
+    }
+
+    &::-webkit-search-decoration,
+    &::-webkit-search-cancel-button,
+    &::-webkit-search-results-button,
+    &::-webkit-search-results-decoration {
+      -webkit-appearance: none;
+      appearance: none;
+    }
+  }
+
+  &__clear {
+    appearance: none;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-pill);
+    background-color: var(--tonal);
+    color: var(--ink-2);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: pointer;
+    animation: hsb-clear-enter 140ms var(--ease-enter) both;
+    transition:
+      background-color var(--dur-micro) var(--ease-standard),
+      color var(--dur-micro) var(--ease-standard);
+
+    &:hover {
+      background-color: var(--tonal-hover);
+      color: var(--ink);
+    }
+  }
+}
+
+@keyframes hsb-enter {
+  from {
+    opacity: 0;
+    transform: translateX(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes hsb-clear-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.8);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  .history-search-bar {
+    background: rgba(30, 34, 44, 0.54);
+    border-color: rgba(255, 255, 255, 0.07);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.06),
+      0 5px 16px rgba(0, 0, 0, 0.28);
+    backdrop-filter: blur(16px) saturate(140%);
+    -webkit-backdrop-filter: blur(16px) saturate(140%);
+
+    &:focus-within {
+      background: rgba(36, 41, 53, 0.74);
+      border-color: rgba(255, 255, 255, 0.16);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.1),
+        0 5px 18px rgba(0, 0, 0, 0.34);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .history-search-bar,
+  .history-search-bar__clear {
+    animation: none;
+  }
+}

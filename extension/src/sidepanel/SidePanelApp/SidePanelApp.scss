@@ -18,6 +18,7 @@
     display: flex;
     align-items: center;
     justify-content: flex-end;
+    gap: var(--s-2);
     padding: 10px 12px;
     pointer-events: none;
 
@@ -42,16 +43,17 @@
 
   &__topbar-actions {
     pointer-events: auto;
+    flex: none;
     display: inline-flex;
     align-items: center;
     gap: 2px;
     padding: 3px;
     border-radius: var(--r-pill);
     background: rgba(255, 255, 255, 0.68);
-    border: 1px solid rgba(22, 24, 27, 0.09);
+    border: 1px solid rgba(22, 24, 27, 0.065);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.75),
-      0 4px 16px rgba(16, 24, 40, 0.08);
+      inset 0 1px 0 rgba(255, 255, 255, 0.58),
+      0 3px 14px rgba(16, 24, 40, 0.06);
     backdrop-filter: blur(16px) saturate(150%);
     -webkit-backdrop-filter: blur(16px) saturate(150%);
   }
@@ -627,11 +629,11 @@
     }
 
     &__topbar-actions {
-      background: rgba(30, 34, 44, 0.56);
-      border-color: rgba(255, 255, 255, 0.12);
+      background: rgba(30, 34, 44, 0.54);
+      border-color: rgba(255, 255, 255, 0.07);
       box-shadow:
-        inset 0 1px 0 rgba(255, 255, 255, 0.14),
-        0 6px 20px rgba(0, 0, 0, 0.38);
+        inset 0 1px 0 rgba(255, 255, 255, 0.06),
+        0 5px 16px rgba(0, 0, 0, 0.28);
       backdrop-filter: blur(16px) saturate(140%);
       -webkit-backdrop-filter: blur(16px) saturate(140%);
     }

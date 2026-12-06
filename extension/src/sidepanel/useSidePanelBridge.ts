@@ -5,6 +5,7 @@ import {
   type ChatMessage,
   type ChatMessageAttachmentSummary,
   type ChatToolStep,
+  type ConversationFilterSource,
   type ConversationSummary,
   type ModelOption,
   STORAGE_MODEL_KEY,
@@ -14,6 +15,16 @@ import {
 
 const SIDEPANEL_WS_URL = 'ws://127.0.0.1:18792/ws/sidepanel';
 const RECONNECT_DELAY_MS = 3000;
+export const HISTORY_PAGE_SIZE = 15;
+
+export interface FetchConversationsOptions {
+  source?: ConversationFilterSource;
+  query?: string;
+  offset?: number;
+  limit?: number;
+  append?: boolean;
+  refresh?: boolean;
+}
 
 export interface ActiveToolIndicator {
   name: string;
@@ -26,6 +37,13 @@ const DEFAULT_MODELS: ModelOption[] = [{ id: 'auto', label: 'Auto' }];
 export interface UseSidePanelBridgeResult {
   wsConnected: boolean;
   conversations: ConversationSummary[];
+  conversationsFilter: ConversationFilterSource;
+  conversationsTotal: number;
+  conversationsHasMore: boolean;
+  isLoadingConversations: boolean;
+  isLoadingMoreConversations: boolean;
+  hasLoadedConversations: boolean;
+  lastAppendedIndex: number | null;
   activeConversationId: string | null;
   isReadOnly: boolean;
   messages: ChatMessage[];
@@ -42,6 +60,7 @@ export interface UseSidePanelBridgeResult {
     attachments?: ChatContextAttachments
   ) => boolean;
   abortTurn: () => void;
+  fetchConversations: (options?: FetchConversationsOptions) => boolean;
   refreshConversations: () => void;
   selectConversation: (conversationId: string, source: 'cli' | 'app') => void;
   startNewConversation: () => void;
@@ -157,9 +176,55 @@ function upsertStreamingTool(
   return next;
 }
 
+function normalizeSearchFallback(text: string): string {
+  return text
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+function filterFallbackConversations(
+  items: ConversationSummary[],
+  source: ConversationFilterSource,
+  query: string
+): ConversationSummary[] {
+  const tokens = query
+    .trim()
+    ? normalizeSearchFallback(query.trim())
+        .split(/\s+/)
+        .filter((token) => token.length > 0)
+    : [];
+  return items.filter((item) => {
+    if (source !== 'all' && item.source !== source) {
+      return false;
+    }
+    if (tokens.length === 0) {
+      return true;
+    }
+    const haystack = normalizeSearchFallback(`${item.title} ${item.preview}`);
+    return tokens.every((token) => haystack.includes(token));
+  });
+}
+
 export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
   const [wsConnected, setWsConnected] = useState(false);
-  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [conversationList, setConversationList] = useState<{
+    items: ConversationSummary[];
+    filter: ConversationFilterSource;
+    total: number;
+    hasMore: boolean;
+    lastAppendedIndex: number | null;
+  }>({
+    items: [],
+    filter: 'all',
+    total: 0,
+    hasMore: false,
+    lastAppendedIndex: null,
+  });
+  const [isLoadingConversations, setIsLoadingConversations] = useState(false);
+  const [isLoadingMoreConversations, setIsLoadingMoreConversations] =
+    useState(false);
+  const [hasLoadedConversations, setHasLoadedConversations] = useState(false);
   const [activeConversationId, setActiveConversationId] = useState<string | null>(
     null
   );
@@ -182,6 +247,17 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
   const activeSourceRef = useRef<'cli' | 'app'>('cli');
   const reconnectNowRef = useRef<(() => void) | null>(null);
   const restartAckResolveRef = useRef<((acked: boolean) => void) | null>(null);
+  const convRequestSeqRef = useRef<number>(0);
+  const latestConvRequestIdRef = useRef<string | null>(null);
+  const activeHistoryQueryRef = useRef<{
+    source: ConversationFilterSource;
+    query: string;
+    limit: number;
+  }>({
+    source: 'all',
+    query: '',
+    limit: HISTORY_PAGE_SIZE,
+  });
 
   useEffect(() => {
     if (typeof chrome === 'undefined' || !chrome.storage?.local) {
@@ -248,7 +324,17 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
       socketRef.current?.close(1000, 'Extension unpaired');
       socketRef.current = null;
       setWsConnected(false);
-      setConversations([]);
+      setConversationList({
+        items: [],
+        filter: 'all',
+        total: 0,
+        hasMore: false,
+        lastAppendedIndex: null,
+      });
+      setIsLoadingConversations(false);
+      setIsLoadingMoreConversations(false);
+      setHasLoadedConversations(false);
+      latestConvRequestIdRef.current = null;
       setActiveConversationId(null);
       setActiveSource('cli');
       activeConversationIdRef.current = null;
@@ -301,7 +387,22 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
               setActiveConversationId(msg.activeConversationId);
             }
             setIsStreaming(Boolean(msg.chatBusy));
-            ws.send(JSON.stringify({ type: 'list_conversations' }));
+            const initialReqId = `conv-${++convRequestSeqRef.current}`;
+            latestConvRequestIdRef.current = initialReqId;
+            setIsLoadingConversations(true);
+            setIsLoadingMoreConversations(false);
+            ws.send(
+              JSON.stringify({
+                type: 'list_conversations',
+                source: activeHistoryQueryRef.current.source,
+                query: activeHistoryQueryRef.current.query,
+                offset: 0,
+                limit: activeHistoryQueryRef.current.limit,
+                append: false,
+                refresh: true,
+                requestId: initialReqId,
+              })
+            );
             ws.send(JSON.stringify({ type: 'list_models' }));
             break;
           }
@@ -341,26 +442,121 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
           }
 
           case 'conversations_list': {
-            if (Array.isArray(msg.conversations)) {
-              const items: ConversationSummary[] = msg.conversations
-                .map((entry) => asRecord(entry))
-                .filter((entry) => typeof entry.id === 'string')
-                .map((entry) => ({
-                  id: String(entry.id),
-                  title:
-                    typeof entry.title === 'string'
-                      ? entry.title
-                      : String(entry.id),
-                  source: entry.source === 'app' ? 'app' : 'cli',
-                  readOnly: Boolean(entry.readOnly),
-                  updatedAt:
-                    typeof entry.updatedAt === 'string'
-                      ? entry.updatedAt
-                      : new Date(0).toISOString(),
-                  preview:
-                    typeof entry.preview === 'string' ? entry.preview : '',
-                }));
-              setConversations(items);
+            if (!Array.isArray(msg.conversations)) {
+              setIsLoadingConversations(false);
+              setIsLoadingMoreConversations(false);
+              break;
+            }
+            const responseReqId =
+              typeof msg.requestId === 'string' && msg.requestId
+                ? msg.requestId
+                : null;
+            const isBroadcast = msg.broadcast === true;
+            const currentQuery = activeHistoryQueryRef.current;
+
+            if (responseReqId) {
+              if (
+                latestConvRequestIdRef.current &&
+                responseReqId !== latestConvRequestIdRef.current
+              ) {
+                break;
+              }
+            } else if (isBroadcast) {
+              if (currentQuery.source !== 'all' || currentQuery.query !== '') {
+                const syncReqId = `conv-${++convRequestSeqRef.current}`;
+                latestConvRequestIdRef.current = syncReqId;
+                setIsLoadingConversations(true);
+                ws.send(
+                  JSON.stringify({
+                    type: 'list_conversations',
+                    source: currentQuery.source,
+                    query: currentQuery.query,
+                    offset: 0,
+                    limit: currentQuery.limit,
+                    append: false,
+                    refresh: true,
+                    requestId: syncReqId,
+                  })
+                );
+                break;
+              }
+            }
+
+            const rawItems: ConversationSummary[] = msg.conversations
+              .map((entry) => asRecord(entry))
+              .filter((entry) => typeof entry.id === 'string')
+              .map((entry) => ({
+                id: String(entry.id),
+                title:
+                  typeof entry.title === 'string'
+                    ? entry.title
+                    : String(entry.id),
+                source: entry.source === 'app' ? 'app' : 'cli',
+                readOnly: Boolean(entry.readOnly),
+                updatedAt:
+                  typeof entry.updatedAt === 'string'
+                    ? entry.updatedAt
+                    : new Date(0).toISOString(),
+                preview:
+                  typeof entry.preview === 'string' ? entry.preview : '',
+              }));
+
+            const isLegacyResponse =
+              responseReqId === null &&
+              !isBroadcast &&
+              typeof msg.hasMore !== 'boolean';
+            const items = isLegacyResponse
+              ? filterFallbackConversations(
+                  rawItems,
+                  currentQuery.source,
+                  currentQuery.query
+                )
+              : rawItems;
+
+            const isAppend = msg.append === true && !isLegacyResponse;
+            const nextHasMore =
+              typeof msg.hasMore === 'boolean' ? msg.hasMore : false;
+            const resolvedFilter: ConversationFilterSource =
+              msg.source === 'cli' || msg.source === 'app' || msg.source === 'all'
+                ? msg.source
+                : currentQuery.source;
+
+            if (isAppend) {
+              const serverTotal =
+                typeof msg.total === 'number' && Number.isFinite(msg.total)
+                  ? msg.total
+                  : null;
+              setConversationList((prev) => {
+                const seen = new Set(
+                  prev.items.map((entry) => `${entry.source}:${entry.id}`)
+                );
+                const fresh = items.filter(
+                  (entry) => !seen.has(`${entry.source}:${entry.id}`)
+                );
+                const merged = [...prev.items, ...fresh];
+                return {
+                  items: merged,
+                  filter: resolvedFilter,
+                  total: serverTotal ?? merged.length,
+                  hasMore: nextHasMore,
+                  lastAppendedIndex: prev.items.length,
+                };
+              });
+              setIsLoadingMoreConversations(false);
+            } else {
+              setConversationList({
+                items,
+                filter: resolvedFilter,
+                total:
+                  typeof msg.total === 'number' && Number.isFinite(msg.total)
+                    ? msg.total
+                    : items.length,
+                hasMore: nextHasMore,
+                lastAppendedIndex: 0,
+              });
+              setHasLoadedConversations(true);
+              setIsLoadingConversations(false);
+              setIsLoadingMoreConversations(false);
             }
             break;
           }
@@ -524,7 +720,20 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
             streamingMsgIdRef.current = null;
             setIsStreaming(false);
             setActiveTool(null);
-            ws.send(JSON.stringify({ type: 'list_conversations' }));
+            const postTurnReqId = `conv-${++convRequestSeqRef.current}`;
+            latestConvRequestIdRef.current = postTurnReqId;
+            ws.send(
+              JSON.stringify({
+                type: 'list_conversations',
+                source: activeHistoryQueryRef.current.source,
+                query: activeHistoryQueryRef.current.query,
+                offset: 0,
+                limit: activeHistoryQueryRef.current.limit,
+                append: false,
+                refresh: true,
+                requestId: postTurnReqId,
+              })
+            );
             break;
           }
 
@@ -569,6 +778,8 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
         }
         setWsConnected(false);
         setIsStreaming(false);
+        setIsLoadingConversations(false);
+        setIsLoadingMoreConversations(false);
         setActiveTool(null);
         if (!disposed && event.code !== 4001) {
           const delayMs = fastReconnect ? 650 : RECONNECT_DELAY_MS;
@@ -711,9 +922,59 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
     sendPayload({ type: 'emergency_stop' });
   }, [sendPayload]);
 
+  const fetchConversations = useCallback(
+    (options: FetchConversationsOptions = {}): boolean => {
+      const source = options.source ?? activeHistoryQueryRef.current.source;
+      const query =
+        options.query !== undefined
+          ? options.query.trim()
+          : activeHistoryQueryRef.current.query;
+      const limit = options.limit ?? activeHistoryQueryRef.current.limit;
+      const offset = options.offset ?? 0;
+      const append = Boolean(options.append);
+      const refresh = Boolean(options.refresh);
+
+      activeHistoryQueryRef.current = { source, query, limit };
+      const requestId = `conv-${++convRequestSeqRef.current}`;
+      latestConvRequestIdRef.current = requestId;
+
+      if (append) {
+        setIsLoadingMoreConversations(true);
+      } else {
+        setIsLoadingConversations(true);
+        setIsLoadingMoreConversations(false);
+      }
+
+      const sent = sendPayload({
+        type: 'list_conversations',
+        source,
+        query,
+        offset,
+        limit,
+        append,
+        refresh,
+        requestId,
+      });
+
+      if (!sent) {
+        setIsLoadingConversations(false);
+        setIsLoadingMoreConversations(false);
+      }
+      return sent;
+    },
+    [sendPayload]
+  );
+
   const refreshConversations = useCallback(() => {
-    sendPayload({ type: 'list_conversations' });
-  }, [sendPayload]);
+    fetchConversations({
+      source: activeHistoryQueryRef.current.source,
+      query: activeHistoryQueryRef.current.query,
+      offset: 0,
+      limit: activeHistoryQueryRef.current.limit,
+      append: false,
+      refresh: true,
+    });
+  }, [fetchConversations]);
 
   const selectConversation = useCallback(
     (conversationId: string, source: 'cli' | 'app') => {
@@ -750,9 +1011,17 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
       }
 
       const deletedSet = new Set(uniqueIds);
-      setConversations((prev) =>
-        prev.filter((item) => !(item.source === 'cli' && deletedSet.has(item.id)))
-      );
+      setConversationList((prev) => {
+        const nextItems = prev.items.filter(
+          (item) => !(item.source === 'cli' && deletedSet.has(item.id))
+        );
+        const removedCount = prev.items.length - nextItems.length;
+        return {
+          ...prev,
+          items: nextItems,
+          total: Math.max(0, prev.total - removedCount),
+        };
+      });
 
       const currentId = activeConversationIdRef.current;
       if (
@@ -815,7 +1084,14 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
 
   return {
     wsConnected,
-    conversations,
+    conversations: conversationList.items,
+    conversationsFilter: conversationList.filter,
+    conversationsTotal: conversationList.total,
+    conversationsHasMore: conversationList.hasMore,
+    isLoadingConversations,
+    isLoadingMoreConversations,
+    hasLoadedConversations,
+    lastAppendedIndex: conversationList.lastAppendedIndex,
     activeConversationId,
     isReadOnly,
     messages,
@@ -828,6 +1104,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
     setSelectedModel,
     sendMessage,
     abortTurn,
+    fetchConversations,
     refreshConversations,
     selectConversation,
     startNewConversation,

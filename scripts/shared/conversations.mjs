@@ -465,9 +465,10 @@ export function listAppConversations({
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const titleCache = stateDir ? loadAppTitlesCache(stateDir) : {};
     const maxItems = Math.max(0, limit);
+    const scanCap = Math.max(maxItems * 2, 500);
     const results = [];
 
-    for (const candidate of candidates) {
+    for (const candidate of candidates.slice(0, scanCap)) {
       const cached = titleCache[candidate.id];
       if (cached?.archived === true) {
         continue;
@@ -672,85 +673,308 @@ export async function fetchAppConversationsFromLs({
   }
 
   try {
-    const pageSize = Math.min(Math.max(1, limit), 100);
-    const response = await fetchImpl(
-      `http://${lsAddress.trim()}/product.v1.ConversationService/ListConversations`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Connect-Protocol-Version': '1',
-          'x-antigravity-csrf-token': csrfToken.trim(),
-        },
-        body: JSON.stringify({ pageSize, includeArchived: false }),
-        signal: AbortSignal.timeout(1500),
-      }
-    );
-    if (!response?.ok) {
-      return null;
-    }
-
-    const data = await response.json();
-    if (!data || !Array.isArray(data.conversations)) {
-      return null;
-    }
-
+    const targetLimit = Math.max(1, limit);
+    const pageSize = Math.min(targetLimit, 100);
     const results = [];
-    for (const conv of data.conversations) {
-      const id = typeof conv?.id === 'string' ? conv.id.trim() : '';
-      if (!id || !VALID_CONVERSATION_ID_RE.test(id)) {
-        continue;
-      }
-      if (conv?.annotations?.archived === true) {
-        continue;
-      }
-      if (!hasAppTranscript(id, appBrainDir)) {
-        continue;
-      }
-      const transcriptPath = resolveAppTranscriptPath(id, appBrainDir);
-      if (!transcriptPath) {
-        continue;
+    const seenIds = new Set();
+    let pageToken = '';
+    const maxPages = 10;
+
+    for (let pageIdx = 0; pageIdx < maxPages; pageIdx += 1) {
+      const requestBody = pageToken
+        ? { pageSize, includeArchived: false, pageToken }
+        : { pageSize, includeArchived: false };
+      const response = await fetchImpl(
+        `http://${lsAddress.trim()}/product.v1.ConversationService/ListConversations`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-antigravity-csrf-token': csrfToken.trim(),
+          },
+          body: JSON.stringify(requestBody),
+          signal: AbortSignal.timeout(4500),
+        }
+      );
+      if (!response?.ok) {
+        return pageIdx === 0 ? null : results;
       }
 
-      const rawTitle = String(conv?.annotations?.title ?? '').trim();
-      const rawSummary = String(conv?.state?.summary ?? '').trim();
-      const titleSource = rawTitle || rawSummary || readFirstUserTitle(transcriptPath) || '';
-      const title = summarizeText(titleSource, 60);
-      if (!title) {
-        continue;
+      const data = await response.json();
+      if (!data || !Array.isArray(data.conversations)) {
+        return pageIdx === 0 ? null : results;
       }
 
-      const preview = rawTitle && rawSummary ? summarizeText(rawSummary, 80) : '';
-      let updatedAt =
-        typeof conv?.state?.updateTime === 'string' && conv.state.updateTime.trim()
-          ? conv.state.updateTime.trim()
-          : '';
-      if (!updatedAt) {
-        try {
-          updatedAt = new Date(fs.statSync(transcriptPath).mtimeMs).toISOString();
-        } catch {
-          updatedAt = new Date(0).toISOString();
+      for (const conv of data.conversations) {
+        const id = typeof conv?.id === 'string' ? conv.id.trim() : '';
+        if (!id || !VALID_CONVERSATION_ID_RE.test(id) || seenIds.has(id)) {
+          continue;
+        }
+        seenIds.add(id);
+        if (conv?.annotations?.archived === true) {
+          continue;
+        }
+        if (!hasAppTranscript(id, appBrainDir)) {
+          continue;
+        }
+        const transcriptPath = resolveAppTranscriptPath(id, appBrainDir);
+        if (!transcriptPath) {
+          continue;
+        }
+
+        const rawTitle = String(conv?.annotations?.title ?? '').trim();
+        const rawSummary = String(conv?.state?.summary ?? '').trim();
+        const titleSource = rawTitle || rawSummary || readFirstUserTitle(transcriptPath) || '';
+        const title = summarizeText(titleSource, 60);
+        if (!title) {
+          continue;
+        }
+
+        const preview = rawTitle && rawSummary ? summarizeText(rawSummary, 80) : '';
+        let updatedAt =
+          typeof conv?.state?.updateTime === 'string' && conv.state.updateTime.trim()
+            ? conv.state.updateTime.trim()
+            : '';
+        if (!updatedAt) {
+          try {
+            updatedAt = new Date(fs.statSync(transcriptPath).mtimeMs).toISOString();
+          } catch {
+            updatedAt = new Date(0).toISOString();
+          }
+        }
+
+        results.push({
+          id,
+          title,
+          source: 'app',
+          readOnly: true,
+          updatedAt,
+          preview,
+        });
+
+        if (results.length >= targetLimit) {
+          return results;
         }
       }
 
-      results.push({
-        id,
-        title,
-        source: 'app',
-        readOnly: true,
-        updatedAt,
-        preview,
-      });
-
-      if (results.length >= pageSize) {
+      const nextToken =
+        typeof data.nextPageToken === 'string' ? data.nextPageToken.trim() : '';
+      if (!nextToken) {
         break;
       }
+      pageToken = nextToken;
     }
 
     return results;
   } catch {
     return null;
   }
+}
+
+/**
+ * Normalizes a conversation filter source value into `'all' | 'cli' | 'app'`.
+ * @param {unknown} rawSource
+ * @returns {'all' | 'cli' | 'app'}
+ */
+export function normalizeConversationFilter(rawSource) {
+  if (rawSource === 'cli' || rawSource === 'panel') {
+    return 'cli';
+  }
+  if (rawSource === 'app') {
+    return 'app';
+  }
+  return 'all';
+}
+
+/**
+ * Normalizes text for case-insensitive, accent-insensitive substring search.
+ * @param {unknown} text
+ * @returns {string}
+ */
+function normalizeSearchText(text) {
+  return String(text ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+/**
+ * Filters a merged conversation pool by source and multi-token search query,
+ * then returns a paginated slice with metadata.
+ *
+ * @param {Array<{
+ *   id: string,
+ *   title: string,
+ *   source: 'cli' | 'app',
+ *   readOnly: boolean,
+ *   updatedAt: string,
+ *   preview: string,
+ * }>} entries
+ * @param {{
+ *   source?: unknown,
+ *   query?: unknown,
+ *   offset?: unknown,
+ *   limit?: unknown,
+ * }} [options]
+ */
+export function filterAndPaginateConversations(
+  entries,
+  { source = 'all', query = '', offset = 0, limit = 25 } = {}
+) {
+  const normalizedSource = normalizeConversationFilter(source);
+  const rawQuery = typeof query === 'string' ? query.trim().slice(0, 200) : '';
+  const tokens = rawQuery
+    ? normalizeSearchText(rawQuery)
+        .split(/\s+/)
+        .filter((token) => token.length > 0)
+    : [];
+
+  const safeOffset =
+    typeof offset === 'number' && Number.isFinite(offset) && offset > 0
+      ? Math.floor(offset)
+      : 0;
+  const safeLimit =
+    typeof limit === 'number' && Number.isFinite(limit) && limit > 0
+      ? Math.min(100, Math.floor(limit))
+      : 25;
+
+  const list = Array.isArray(entries) ? entries : [];
+  const filtered = list.filter((entry) => {
+    if (!entry || typeof entry !== 'object') {
+      return false;
+    }
+    if (normalizedSource !== 'all' && entry.source !== normalizedSource) {
+      return false;
+    }
+    if (tokens.length === 0) {
+      return true;
+    }
+    const haystack = normalizeSearchText(`${entry.title ?? ''} ${entry.preview ?? ''}`);
+    return tokens.every((token) => haystack.includes(token));
+  });
+
+  const page = filtered.slice(safeOffset, safeOffset + safeLimit);
+  return {
+    conversations: page,
+    total: filtered.length,
+    hasMore: safeOffset + page.length < filtered.length,
+    offset: safeOffset,
+    limit: safeLimit,
+    source: normalizedSource,
+    query: rawQuery,
+  };
+}
+
+/**
+ * Loads the full merged pool of Side Panel CLI conversations and Antigravity App
+ * conversations sorted chronologically (newest first) for search and pagination.
+ *
+ * @param {{
+ *   stateDir: string,
+ *   appBrainDir?: string,
+ *   maxAppLimit?: number,
+ *   lsAddress?: string | null,
+ *   csrfToken?: string | null,
+ *   fetchImpl?: typeof fetch,
+ * }} options
+ */
+export async function listAllConversationsPoolAsync({
+  stateDir,
+  appBrainDir = getDefaultAppBrainDir(),
+  maxAppLimit = 500,
+  lsAddress = null,
+  csrfToken = null,
+  fetchImpl = globalThis.fetch,
+}) {
+  const cliEntries = loadSidePanelConversations(stateDir).map((conv) => ({
+    id: conv.id,
+    title: conv.title,
+    source: conv.source,
+    readOnly: false,
+    updatedAt: conv.updatedAt,
+    preview: conv.preview,
+  }));
+
+  const cappedAppLimit = Math.min(500, Math.max(1, maxAppLimit));
+  const lsEntries = await fetchAppConversationsFromLs({
+    lsAddress,
+    csrfToken,
+    appBrainDir,
+    limit: cappedAppLimit,
+    fetchImpl,
+  });
+  const appEntries =
+    lsEntries !== null
+      ? lsEntries
+      : listAppConversations({ appBrainDir, stateDir, limit: cappedAppLimit });
+
+  return [...cliEntries, ...appEntries].sort((a, b) =>
+    b.updatedAt.localeCompare(a.updatedAt)
+  );
+}
+
+/**
+ * Queries Side Panel CLI and Antigravity App conversations with source filtering,
+ * case/accent-insensitive search, and offset/limit pagination.
+ *
+ * @param {{
+ *   stateDir: string,
+ *   appBrainDir?: string,
+ *   source?: unknown,
+ *   query?: unknown,
+ *   offset?: unknown,
+ *   limit?: unknown,
+ *   maxAppLimit?: number,
+ *   lsAddress?: string | null,
+ *   csrfToken?: string | null,
+ *   fetchImpl?: typeof fetch,
+ * }} options
+ */
+export async function queryConversationsAsync({
+  stateDir,
+  appBrainDir = getDefaultAppBrainDir(),
+  source = 'all',
+  query = '',
+  offset = 0,
+  limit = 25,
+  maxAppLimit = 100,
+  lsAddress = null,
+  csrfToken = null,
+  fetchImpl = globalThis.fetch,
+}) {
+  const normalizedSource = normalizeConversationFilter(source);
+  if (normalizedSource === 'cli') {
+    const cliEntries = loadSidePanelConversations(stateDir).map((conv) => ({
+      id: conv.id,
+      title: conv.title,
+      source: conv.source,
+      readOnly: false,
+      updatedAt: conv.updatedAt,
+      preview: conv.preview,
+    }));
+    return filterAndPaginateConversations(cliEntries, {
+      source: 'cli',
+      query,
+      offset,
+      limit,
+    });
+  }
+
+  const pool = await listAllConversationsPoolAsync({
+    stateDir,
+    appBrainDir,
+    maxAppLimit,
+    lsAddress,
+    csrfToken,
+    fetchImpl,
+  });
+  return filterAndPaginateConversations(pool, {
+    source: normalizedSource,
+    query,
+    offset,
+    limit,
+  });
 }
 
 /**

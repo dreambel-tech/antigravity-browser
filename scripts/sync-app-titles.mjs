@@ -58,50 +58,71 @@ export async function syncAppTitles({
     return { synced: false };
   }
 
-  const response = await fetchImpl(
-    `http://${lsAddress.trim()}/product.v1.ConversationService/ListConversations`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'x-antigravity-csrf-token': csrfToken.trim(),
-      },
-      body: JSON.stringify({ pageSize: 100, includeArchived: true }),
-      signal: AbortSignal.timeout(2000),
-    }
-  );
-
-  if (!response?.ok) {
-    return { synced: false };
-  }
-
-  const data = await response.json();
-  if (!data || !Array.isArray(data.conversations)) {
-    return { synced: false };
-  }
-
   /** @type {Record<string, { title?: string, summary?: string, archived?: boolean, updateTime?: string }>} */
   const conversationsMap = {};
-  for (const conv of data.conversations) {
-    const id = typeof conv?.id === 'string' ? conv.id.trim() : '';
-    if (!id || !VALID_ID_RE.test(id)) {
-      continue;
-    }
-    const title = String(conv?.annotations?.title ?? '').trim();
-    const summary = String(conv?.state?.summary ?? '').trim();
-    const archived = conv?.annotations?.archived === true;
-    const updateTime =
-      typeof conv?.state?.updateTime === 'string' && conv.state.updateTime.trim()
-        ? conv.state.updateTime.trim()
-        : undefined;
+  let pageToken = '';
+  const maxPages = 10;
 
-    conversationsMap[id] = {
-      ...(title ? { title } : {}),
-      ...(summary ? { summary } : {}),
-      ...(archived ? { archived: true } : {}),
-      ...(updateTime ? { updateTime } : {}),
-    };
+  for (let pageIdx = 0; pageIdx < maxPages; pageIdx += 1) {
+    const body = pageToken
+      ? { pageSize: 100, includeArchived: true, pageToken }
+      : { pageSize: 100, includeArchived: true };
+    const response = await fetchImpl(
+      `http://${lsAddress.trim()}/product.v1.ConversationService/ListConversations`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrfToken.trim(),
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(4500),
+      }
+    );
+
+    if (!response?.ok) {
+      if (pageIdx === 0) {
+        return { synced: false };
+      }
+      break;
+    }
+
+    const data = await response.json();
+    if (!data || !Array.isArray(data.conversations)) {
+      if (pageIdx === 0) {
+        return { synced: false };
+      }
+      break;
+    }
+
+    for (const conv of data.conversations) {
+      const id = typeof conv?.id === 'string' ? conv.id.trim() : '';
+      if (!id || !VALID_ID_RE.test(id)) {
+        continue;
+      }
+      const title = String(conv?.annotations?.title ?? '').trim();
+      const summary = String(conv?.state?.summary ?? '').trim();
+      const archived = conv?.annotations?.archived === true;
+      const updateTime =
+        typeof conv?.state?.updateTime === 'string' && conv.state.updateTime.trim()
+          ? conv.state.updateTime.trim()
+          : undefined;
+
+      conversationsMap[id] = {
+        ...(title ? { title } : {}),
+        ...(summary ? { summary } : {}),
+        ...(archived ? { archived: true } : {}),
+        ...(updateTime ? { updateTime } : {}),
+      };
+    }
+
+    const nextToken =
+      typeof data.nextPageToken === 'string' ? data.nextPageToken.trim() : '';
+    if (!nextToken) {
+      break;
+    }
+    pageToken = nextToken;
   }
 
   saveAppTitlesCache(stateDir, conversationsMap);
@@ -145,8 +166,9 @@ function parseHookFlag(argv) {
 }
 
 const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]).toLowerCase() ===
+    path.resolve(fileURLToPath(import.meta.url)).toLowerCase();
 
 if (isMain) {
   const hookName = parseHookFlag(process.argv.slice(2));

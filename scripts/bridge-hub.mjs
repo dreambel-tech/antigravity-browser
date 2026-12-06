@@ -32,9 +32,10 @@ import {
 import {
   buildAppContinuationPreamble,
   deleteSidePanelConversations,
+  filterAndPaginateConversations,
   getSidePanelConversation,
   isValidConversationId,
-  listAllConversationsAsync,
+  listAllConversationsPoolAsync,
   readAppTranscript,
   saveSidePanelConversation,
 } from './shared/conversations.mjs';
@@ -677,6 +678,13 @@ export function createBridgeHubServer({
 
   /** @type {Map<string, string>} */
   const appTitleCache = new Map();
+  const CONVERSATION_POOL_CACHE_TTL_MS = 10_000;
+  /** @type {{ items: Array<Record<string, unknown>> | null, fetchedAt: number }} */
+  let conversationPoolCache = { items: null, fetchedAt: 0 };
+
+  function invalidateConversationPoolCache() {
+    conversationPoolCache = { items: null, fetchedAt: 0 };
+  }
 
   /** @type {Map<string, { resolve: (val: unknown) => void, reject: (err: unknown) => void, timer: ReturnType<typeof setTimeout>, tool: string }>} */
   const pendingRequests = new Map();
@@ -1043,6 +1051,7 @@ export function createBridgeHubServer({
           preview: finalText || turn.userContent,
           messages: updatedMessages,
         });
+        invalidateConversationPoolCache();
       } catch {
         // Non-fatal persistence error; still broadcast result.
       }
@@ -1138,21 +1147,32 @@ export function createBridgeHubServer({
     }
   }
 
-  async function loadAndCacheConversations() {
+  async function loadAndCacheConversationPool({ forceRefresh = false } = {}) {
+    const now = Date.now();
+    if (
+      !forceRefresh &&
+      conversationPoolCache.items !== null &&
+      now - conversationPoolCache.fetchedAt < CONVERSATION_POOL_CACHE_TTL_MS
+    ) {
+      return conversationPoolCache.items;
+    }
+
     try {
-      const conversations = await listAllConversationsAsync({
+      const pool = await listAllConversationsPoolAsync({
         stateDir,
         appBrainDir,
+        maxAppLimit: 500,
         lsAddress,
         csrfToken,
         fetchImpl,
       });
-      for (const conv of conversations) {
+      for (const conv of pool) {
         if (conv.source === 'app' && conv.title) {
           appTitleCache.set(conv.id, conv.title);
         }
       }
-      return conversations;
+      conversationPoolCache = { items: pool, fetchedAt: Date.now() };
+      return pool;
     } catch {
       return [];
     }
@@ -1546,8 +1566,35 @@ export function createBridgeHubServer({
 
         if (msg?.type === 'list_conversations') {
           void (async () => {
-            const conversations = await loadAndCacheConversations();
-            ws.sendJson({ type: 'conversations_list', conversations });
+            const hasExplicitQuery =
+              msg.source !== undefined ||
+              msg.query !== undefined ||
+              msg.offset !== undefined ||
+              msg.limit !== undefined ||
+              msg.append !== undefined;
+            const forceRefresh =
+              msg.refresh === true || (!hasExplicitQuery && msg.refresh !== false);
+            const pool = await loadAndCacheConversationPool({ forceRefresh });
+            const page = filterAndPaginateConversations(pool, {
+              source: msg.source,
+              query: msg.query,
+              offset: msg.offset,
+              limit: msg.limit ?? 25,
+            });
+            ws.sendJson({
+              type: 'conversations_list',
+              conversations: page.conversations,
+              total: page.total,
+              hasMore: page.hasMore,
+              offset: page.offset,
+              limit: page.limit,
+              source: page.source,
+              query: page.query,
+              append: Boolean(msg.append),
+              ...(typeof msg.requestId === 'string' && msg.requestId
+                ? { requestId: msg.requestId }
+                : {}),
+            });
           })();
           return;
         }
@@ -1707,8 +1754,26 @@ export function createBridgeHubServer({
           }
 
           void (async () => {
-            const conversations = await loadAndCacheConversations();
-            broadcastToSidepanels({ type: 'conversations_list', conversations });
+            invalidateConversationPoolCache();
+            const pool = await loadAndCacheConversationPool({ forceRefresh: true });
+            const page = filterAndPaginateConversations(pool, {
+              source: 'all',
+              query: '',
+              offset: 0,
+              limit: 25,
+            });
+            broadcastToSidepanels({
+              type: 'conversations_list',
+              conversations: page.conversations,
+              total: page.total,
+              hasMore: page.hasMore,
+              offset: page.offset,
+              limit: page.limit,
+              source: page.source,
+              query: page.query,
+              append: false,
+              broadcast: true,
+            });
           })();
           return;
         }
