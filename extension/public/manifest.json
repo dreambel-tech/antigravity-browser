@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Antigravity Browser (Community)",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Unofficial community Chromium extension for Google Antigravity: Tab Group isolation, live Side Panel chat, and instant Take over control.",
   "icons": {
     "16": "icons/icon-16.png",

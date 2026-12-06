@@ -12,11 +12,19 @@ import {
   executeBrowserTool,
   stopSessionControl,
 } from './cdp-controller';
-import { type SyncSessionSpec, syncManagedGroupsWithSessions } from './tab-group';
+import {
+  type SyncSessionSpec,
+  getManagedGroupsSnapshot,
+  syncManagedGroupsWithSessions,
+} from './tab-group';
 
 const HUB_HTTP_URL = 'http://127.0.0.1:18792';
 const HUB_WS_URL = 'ws://127.0.0.1:18792/ws/extension';
 const RECONNECT_DELAY_MS = 3000;
+const RESTART_GRACE_MS = 700;
+const RESTART_RETRY_WINDOW_MS = 3000;
+const RESTART_PROBE_INTERVAL_MS = 500;
+const HEALTH_PROBE_TIMEOUT_MS = 1500;
 export const WS_CLOSE_UNAUTHORIZED = 4001;
 export const WS_CLOSE_REPLACED = 4009;
 
@@ -30,6 +38,9 @@ let activeActionListener:
   | null = null;
 let connectInFlight: Promise<void> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingBridgeRestart = false;
+let restartGraceUntil = 0;
+let restartRetryUntil = 0;
 
 function computeActiveSessionActions(): ActiveSessionAction[] {
   const bySession = new Map<string, ActiveSessionAction>();
@@ -88,6 +99,42 @@ export function setActiveActionListener(
   activeActionListener = listener;
 }
 
+function getRemainingRestartGraceMs(now = Date.now()): number {
+  return restartGraceUntil > now ? restartGraceUntil - now : 0;
+}
+
+function clearRestartState(): void {
+  pendingBridgeRestart = false;
+  restartGraceUntil = 0;
+  restartRetryUntil = 0;
+}
+
+async function isBridgeHubReachable(
+  timeoutMs = HEALTH_PROBE_TIMEOUT_MS
+): Promise<boolean> {
+  const controller =
+    typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => {
+        controller.abort();
+      }, timeoutMs)
+    : null;
+  try {
+    const response = await fetch(`${HUB_HTTP_URL}/health`, {
+      method: 'GET',
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 function clearReconnectTimer(): void {
   if (reconnectTimer !== null) {
     clearTimeout(reconnectTimer);
@@ -95,14 +142,29 @@ function clearReconnectTimer(): void {
   }
 }
 
-function scheduleReconnect(): void {
-  if (!paired || connectionSuperseded || reconnectTimer !== null) {
+function scheduleReconnect(delayOverrideMs?: number): void {
+  if (!paired || connectionSuperseded) {
     return;
   }
+  const now = Date.now();
+  const remainingGraceMs = getRemainingRestartGraceMs(now);
+  const inRestartRetry = restartRetryUntil > now;
+  if (reconnectTimer !== null && remainingGraceMs <= 0 && delayOverrideMs === undefined) {
+    return;
+  }
+  const delayMs =
+    delayOverrideMs !== undefined
+      ? Math.max(delayOverrideMs, remainingGraceMs)
+      : remainingGraceMs > 0
+        ? remainingGraceMs
+        : inRestartRetry
+          ? RESTART_PROBE_INTERVAL_MS
+          : RECONNECT_DELAY_MS;
+  clearReconnectTimer();
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     void connectToBridge();
-  }, RECONNECT_DELAY_MS);
+  }, delayMs);
 }
 
 async function loadStoredToken(): Promise<string | null> {
@@ -159,11 +221,13 @@ export async function pairWithCode(code: string): Promise<void> {
     throw new Error(payload.message ?? 'Pairing failed');
   }
   await saveStoredToken(payload.token);
+  clearRestartState();
   await connectToBridge({ force: true });
 }
 
 export async function unpairBridge(): Promise<void> {
   clearReconnectTimer();
+  clearRestartState();
   await clearStoredToken();
   bridgeConnected = false;
   connectionSuperseded = false;
@@ -202,6 +266,16 @@ export function notifyTabsUnshared(tabIds: number[]): void {
   }
 }
 
+export async function notifyManagedGroupsSync(): Promise<void> {
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    return;
+  }
+  const groups = await getManagedGroupsSnapshot().catch(() => null);
+  if (groups !== null && socket && socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ type: 'managed_groups_sync', groups }));
+  }
+}
+
 export async function connectToBridge(
   options: { force?: boolean } = {}
 ): Promise<void> {
@@ -215,9 +289,26 @@ export async function connectToBridge(
 
   if (options.force) {
     connectionSuperseded = false;
+    const remainingGraceMs = getRemainingRestartGraceMs();
+    if (remainingGraceMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, remainingGraceMs));
+      const refreshedToken = await loadStoredToken();
+      paired = Boolean(refreshedToken);
+      if (!refreshedToken || connectionSuperseded) {
+        bridgeConnected = false;
+        return;
+      }
+    }
   } else if (connectionSuperseded) {
     bridgeConnected = false;
     return;
+  } else {
+    const remainingGraceMs = getRemainingRestartGraceMs();
+    if (remainingGraceMs > 0) {
+      bridgeConnected = false;
+      scheduleReconnect(remainingGraceMs);
+      return;
+    }
   }
 
   if (
@@ -241,29 +332,66 @@ export async function connectToBridge(
       }
     };
 
-    try {
-      const ws = new WebSocket(HUB_WS_URL);
-      socket = ws;
-
-      ws.addEventListener('open', () => {
-        ws.send(JSON.stringify({ type: 'auth', token }));
-      });
-
-      ws.addEventListener('message', (event) => {
-        let msg: Record<string, unknown>;
-        try {
-          msg = JSON.parse(String(event.data)) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-
-        if (msg.type === 'auth_ok') {
-          clearReconnectTimer();
-          connectionSuperseded = false;
-          bridgeConnected = true;
+    void (async () => {
+      try {
+        // Probe /health over fetch first so Chromium never logs uncancellable
+        // WebSocket ERR_CONNECTION_REFUSED console errors while the hub is restarting/offline.
+        const reachable = await isBridgeHubReachable();
+        if (!paired || connectionSuperseded) {
+          bridgeConnected = false;
           finish();
           return;
         }
+        if (
+          socket &&
+          (socket.readyState === WebSocket.OPEN ||
+            socket.readyState === WebSocket.CONNECTING)
+        ) {
+          finish();
+          return;
+        }
+        if (!reachable) {
+          bridgeConnected = false;
+          scheduleReconnect();
+          finish();
+          return;
+        }
+
+        const ws = new WebSocket(HUB_WS_URL);
+        socket = ws;
+
+        ws.addEventListener('open', () => {
+          ws.send(JSON.stringify({ type: 'auth', token }));
+        });
+
+        ws.addEventListener('message', (event) => {
+          let msg: Record<string, unknown>;
+          try {
+            msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+          } catch {
+            return;
+          }
+
+          if (msg.type === 'auth_ok') {
+            clearRestartState();
+            clearReconnectTimer();
+            connectionSuperseded = false;
+            bridgeConnected = true;
+            void notifyManagedGroupsSync();
+            finish();
+            return;
+          }
+
+          if (msg.type === 'bridge_restarting') {
+            const now = Date.now();
+            pendingBridgeRestart = true;
+            restartGraceUntil = now + RESTART_GRACE_MS;
+            restartRetryUntil = now + RESTART_RETRY_WINDOW_MS;
+            bridgeConnected = false;
+            clearActiveActionsForSession(null);
+            scheduleReconnect(RESTART_GRACE_MS);
+            return;
+          }
 
         if (msg.type === 'ping') {
           if (ws.readyState === WebSocket.OPEN) {
@@ -368,6 +496,13 @@ export async function connectToBridge(
                   })
                 );
               }
+              if (
+                tool === 'browser_open_tab' ||
+                tool === 'browser_request_access' ||
+                tool === 'browser_close_tab'
+              ) {
+                void notifyManagedGroupsSync();
+              }
             })
             .catch((err: unknown) => {
               const code =
@@ -394,13 +529,21 @@ export async function connectToBridge(
           bridgeConnected = false;
           clearActiveActionsForSession(null);
         }
+        if (pendingBridgeRestart) {
+          pendingBridgeRestart = false;
+          const now = Date.now();
+          restartGraceUntil = Math.max(restartGraceUntil, now + RESTART_GRACE_MS);
+          restartRetryUntil = Math.max(restartRetryUntil, now + RESTART_RETRY_WINDOW_MS);
+        }
         if (event.code === WS_CLOSE_UNAUTHORIZED) {
+          clearRestartState();
           connectionSuperseded = false;
           clearReconnectTimer();
           void clearStoredToken();
         } else if (event.code === WS_CLOSE_REPLACED) {
           // Another Chrome profile/instance authenticated with this token.
           // Pause passive reconnects until the user explicitly reconnects to avoid a ping-pong loop.
+          clearRestartState();
           connectionSuperseded = true;
           clearReconnectTimer();
         } else {
@@ -417,10 +560,11 @@ export async function connectToBridge(
         scheduleReconnect();
         finish();
       });
-    } catch {
-      bridgeConnected = false;
-      finish();
-    }
+      } catch {
+        bridgeConnected = false;
+        finish();
+      }
+    })();
   });
 
   return connectInFlight;

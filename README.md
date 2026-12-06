@@ -10,23 +10,23 @@ Connect [Google Antigravity](https://antigravity.google) safely to your everyday
 
 - **Multi-Agent Chrome Use & Isolated Colored Tab Groups**: Run multiple Antigravity conversations, subagents, or `/swarm` workers concurrently in Chromium. Solo sessions use the classic blue `Antigravity` Tab Group; parallel or named sessions (`session` parameter or automatic `PreToolUse` caller attribution) each receive their own color-coded Chrome Tab Group (8-color palette, customizable naming format in the Side Panel `...` menu) with matching in-page overlay accents and strict per-session ownership (`TAB_OWNED_BY_OTHER_SESSION`). Unshared tabs fail closed with `TAB_NOT_IN_GROUP`, and `browser_request_access` prompts you in Chromium with an explicit **Allow / Deny** flow before sharing an active tab.
 - **Multi-Window Confirmation (`confirm.html`)**: When multiple Chrome windows are open without an unambiguous `Antigravity` group, `browser_open_tab` and `browser_request_access` open lightweight confirmation tabs so you choose the exact target window—automatically opening the Side Panel there and closing remaining confirmation tabs.
-- **In-Page Visual Indicator, Smooth Scroll & Targeted Takeover**: Controlled tabs render a closed Shadow DOM overlay with a session-colored viewport border, live cursor/action feedback, smooth progressive `browser_scroll` with ease-in-out inertia (respecting `prefers-reduced-motion` and background tabs), and instant targeted **Stop `<agent>`** / **Stop all** takeover controls (in-page, Extension Popup, and live Side Panel capsule) that detach `chrome.debugger`, cancel in-flight MCP calls (`USER_TAKEOVER`), and abort any active Side Panel `agy` turn.
+- **In-Page Visual Indicator, Smooth Scroll & Targeted Takeover**: Controlled tabs render a closed Shadow DOM overlay with a session-colored viewport border, live cursor/action feedback, smooth progressive `browser_scroll` with ease-in-out inertia and `[eN]` `ref` container targeting (for modals, side panels, feeds, and tables without guessing `(x, y)`), and instant targeted **Stop `<agent>`** / **Stop all** takeover controls (in-page, Extension Popup, live Side Panel capsule, and per-group **Tab groups** popover rows) that detach `chrome.debugger`, cancel in-flight MCP calls (`USER_TAKEOVER`), and abort any active Side Panel `agy` turn.
 - **Live Streaming Side Panel Chat (`agy` stream-json)**:
-  - **Warm `agy` Pre-Warming**: Pre-warms `agy --input-format stream-json --output-format stream-json` for fast multi-turn responses and supports one-click **Restart bridge**.
-  - **Contextual Tabs & Group Color Switcher**: The composer `tabs` pill adapts to the active Chrome tab's group (or shows total shared tabs when browsing outside any group), paired with a compact **Group Color Pill** popover to inspect and switch between active agent groups without cross-group handoff bleed.
+  - **Warm `agy` Pre-Warming**: Pre-warms `agy --input-format stream-json --output-format stream-json` for fast multi-turn responses and supports one-click **Restart bridge** with clean `bridge_restarting` reconnect handoff.
+  - **Contextual Tabs & Group Color Switcher**: The composer `tabs` pill adapts to the active Chrome tab's group (or shows total shared tabs when browsing outside any group), paired with a compact **Group Color Pill** popover displaying background-active group indicators, individual **Stop** buttons, and direct **Switch to tab** focus controls without cross-group handoff bleed.
   - **Model & Effort Selector**: Pick available models (queried via bounded `agy models` with safe fallback to `Auto`) and reasoning effort directly from the composer.
   - **Live Text Selection & Visual Region Capture**: Highlight text on a page to attach live quote context, or drag-select any screen region to attach cropped visual context to your prompt.
   - **Unified Conversation History & Contextual App Handoff**: Search and filter Side Panel chats and read-only Antigravity App trajectories (with explicit fork-in-panel confirmation), continue seamlessly when Antigravity App triggers Chrome Use via an inline per-session handoff card (**New chat** / **View thread** / **Open in App**) with a detachable composer context chip, and click safe local file links directly from responses.
 
 ## Preview
 
-**Live Chrome Use overlay, Antigravity Tab Group isolation, and contextual App Handoff**
+**Multi-agent colored Tab Groups, session-tinted live overlay, floating active capsule, and contextual App Handoff**
 
-![In-page Antigravity Tab Group isolation, live AGY cursor overlay, and contextual App Handoff card](docs/media/tab-group-overlay.png)
+![Multi-agent colored Chrome Tab Groups, purple AGY cursor overlay, floating active capsule, and contextual App Handoff](docs/media/tab-group-overlay.png)
 
-**Streaming Side Panel chat with live text selection, step traces, clickable local file links, and model/effort selector**
+**Streaming Side Panel chat with live text selection, model/effort selector, and multi-agent Tab Groups switcher**
 
-![Side Panel streaming chat with live selection context and model selector](docs/media/side-panel.png)
+![Side Panel streaming chat with live selection context and open multi-agent Tab Groups switcher popover](docs/media/side-panel.png)
 
 **Multi-window target confirmation (`confirm.html`)**
 
@@ -55,12 +55,14 @@ agy plugin install https://github.com/dreambel-tech/antigravity-browser
 
 ### 2. Load the Chromium MV3 Extension
 
-Either download and unzip the pre-built `antigravity-browser-extension-v*.zip` from [GitHub Releases](https://github.com/dreambel-tech/antigravity-browser/releases), or build locally:
+Either download and unzip the pre-built `antigravity-browser-extension-v*.zip` from [GitHub Releases](https://github.com/dreambel-tech/antigravity-browser/releases), or build and package locally:
 
 ```bash
 cd extension
 npm ci
 npm run build
+# Optional: package extension/dist into release/antigravity-browser-extension-v*.zip
+npm run package
 ```
 
 Then in Chromium (`chrome://extensions`, `brave://extensions`, `edge://extensions`):
@@ -99,17 +101,18 @@ Never pass `--dangerously-skip-permissions`. To allow headless `agy` Side Panel 
 | Category | Tools (18) |
 | --- | --- |
 | **Connection & Tabs** | `browser_status`, `browser_list_tabs`, `browser_request_access`, `browser_open_tab`, `browser_close_tab`, `browser_navigate` |
-| **Inspection** | `browser_snapshot` (AXTree + `[eN]` refs), `browser_screenshot`, `browser_console_logs`, `browser_network_requests`, `browser_evaluate` |
-| **Interaction** | `browser_click` (`ref` or `x, y`), `browser_hover`, `browser_type`, `browser_press_key`, `browser_select`, `browser_scroll`, `browser_wait` |
+| **Inspection** | `browser_snapshot` (noise-filtered AXTree + `[eN]` refs + `(scrollable)` markers), `browser_screenshot`, `browser_console_logs`, `browser_network_requests`, `browser_evaluate` |
+| **Interaction** | `browser_click` (`ref` or `x, y`), `browser_hover`, `browser_type`, `browser_press_key`, `browser_select`, `browser_scroll` (viewport or `ref` container), `browser_wait` |
 
 ## Development & Testing
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for contributor & agent conventions and [DESIGN.md](./DESIGN.md) for the extension design system.
 
 ```bash
+node scripts/check-versions.mjs
 node --test tests/*.test.mjs
 npm --prefix extension run typecheck
-npm --prefix extension run build
+npm --prefix extension run package
 agy plugin validate .
 ```
 

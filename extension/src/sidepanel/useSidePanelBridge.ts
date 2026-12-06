@@ -17,10 +17,38 @@ import {
   type SharedTabSummary,
 } from '../shared/messages';
 
+const HUB_HEALTH_URL = 'http://127.0.0.1:18792/health';
 const SIDEPANEL_WS_URL = 'ws://127.0.0.1:18792/ws/sidepanel';
 const RECONNECT_DELAY_MS = 3000;
+const HEALTH_PROBE_TIMEOUT_MS = 1500;
 const CLIENT_HANDOFF_TTL_MS = 15 * 60 * 1000;
 export const HISTORY_PAGE_SIZE = 15;
+
+async function isBridgeHubReachable(
+  timeoutMs = HEALTH_PROBE_TIMEOUT_MS
+): Promise<boolean> {
+  const controller =
+    typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => {
+        controller.abort();
+      }, timeoutMs)
+    : null;
+  try {
+    const response = await fetch(HUB_HEALTH_URL, {
+      method: 'GET',
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
 
 export interface FetchConversationsOptions {
   source?: ConversationFilterSource;
@@ -648,9 +676,39 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
     let fastReconnect = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
+    const scheduleReconnect = (delayMs: number) => {
+      if (disposed) return;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+      }
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        void connect();
+      }, delayMs);
+    };
+
     const connect = async () => {
       const token = await readExtensionToken();
       if (disposed || !token) {
+        return;
+      }
+
+      const reachable = await isBridgeHubReachable();
+      if (disposed) {
+        return;
+      }
+      if (!reachable) {
+        setWsConnected(false);
+        scheduleReconnect(fastReconnect ? 500 : RECONNECT_DELAY_MS);
+        return;
+      }
+
+      const existing = socketRef.current;
+      if (
+        existing &&
+        (existing.readyState === WebSocket.OPEN ||
+          existing.readyState === WebSocket.CONNECTING)
+      ) {
         return;
       }
 
@@ -734,6 +792,7 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
 
         switch (msg.type) {
           case 'auth_ok': {
+            fastReconnect = false;
             setWsConnected(true);
             setHubExtensionConnected(Boolean(msg.extensionConnected));
             if (Array.isArray(msg.activeSessions)) {
@@ -1228,12 +1287,8 @@ export function useSidePanelBridge(paired: boolean): UseSidePanelBridgeResult {
         setIsLoadingMoreConversations(false);
         setActiveTool(null);
         if (!disposed && event.code !== 4001) {
-          const delayMs = fastReconnect ? 650 : RECONNECT_DELAY_MS;
-          fastReconnect = false;
-          reconnectTimer = setTimeout(() => {
-            reconnectTimer = null;
-            void connect();
-          }, delayMs);
+          const delayMs = fastReconnect ? 700 : RECONNECT_DELAY_MS;
+          scheduleReconnect(delayMs);
         }
       });
 

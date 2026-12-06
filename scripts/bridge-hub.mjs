@@ -29,6 +29,7 @@ import {
   getHubStatePath,
 } from './shared/constants.mjs';
 import {
+  AGENT_TAB_GROUP_COLORS,
   DEFAULT_SOLO_SESSION_KEY,
   allocateAgentColor,
   deriveLabelFromUrl,
@@ -85,6 +86,7 @@ const HANDOFF_IGNORED_TOOLS = new Set(['browser_status', 'browser_list_tabs']);
 const EXTERNAL_HANDOFF_GROUP_WINDOW_MS = 60_000;
 const EXTERNAL_HANDOFF_TTL_MS = 15 * 60 * 1000;
 const MAX_HANDOFF_ACTIONS = 6;
+const VALID_AGENT_COLORS = new Set(AGENT_TAB_GROUP_COLORS);
 
 /**
  * Constant-time string comparison safe against empty or mismatched-length inputs.
@@ -301,6 +303,7 @@ export function createBridgeHubServer({
   let activeRunner = null;
   let activeRunnerFresh = false;
   let idleRunnerTimer = null;
+  let pendingRunnerStop = Promise.resolve();
   const IDLE_RUNNER_TIMEOUT_MS = 2 * 60 * 1000;
   /** @type {string | null} */
   let activeConversationId = null;
@@ -350,6 +353,8 @@ export function createBridgeHubServer({
 
   /** @type {Map<string, AgentSessionState>} */
   const agentSessions = new Map();
+  /** @type {Array<{ groupId: number, sessionKey: string, color: string }>} */
+  let chromeManagedGroups = [];
   /**
    * Deterministic Level-2 tab ownership map: `tabId -> owner metadata`.
    * @type {Map<number, {
@@ -407,20 +412,23 @@ export function createBridgeHubServer({
   }
 
   function isMultiAgentModeActive() {
-    let activeCount = 0;
+    const liveSessionKeys = new Set();
     for (const session of agentSessions.values()) {
       const hasLiveState =
         session.tabIds.size > 0 ||
         session.activeRequests.size > 0 ||
         externalHandoffsBySession.has(session.sessionKey);
       if (hasLiveState) {
-        activeCount += 1;
+        liveSessionKeys.add(session.sessionKey);
         if (session.hasExplicitLabel) {
           return true;
         }
       }
     }
-    return activeCount >= 2;
+    for (const grp of chromeManagedGroups) {
+      liveSessionKeys.add(grp.sessionKey);
+    }
+    return liveSessionKeys.size >= 2;
   }
 
   function getEffectiveSessionLabel(session) {
@@ -679,14 +687,20 @@ export function createBridgeHubServer({
       return existing;
     }
 
-    const usedColors = [...agentSessions.values()]
-      .filter(
-        (s) =>
-          s.tabIds.size > 0 ||
-          s.activeRequests.size > 0 ||
-          externalHandoffsBySession.has(s.sessionKey)
-      )
-      .map((s) => s.color);
+    const usedColors = [
+      ...[...agentSessions.values()]
+        .filter(
+          (s) =>
+            s.sessionKey !== sessionKey &&
+            (s.tabIds.size > 0 ||
+              s.activeRequests.size > 0 ||
+              externalHandoffsBySession.has(s.sessionKey))
+        )
+        .map((s) => s.color),
+      ...chromeManagedGroups
+        .filter((grp) => grp.sessionKey !== sessionKey)
+        .map((grp) => grp.color),
+    ];
     const color = allocateAgentColor(usedColors);
 
     const derivedFromApp = detectedApp?.title
@@ -1878,6 +1892,7 @@ export function createBridgeHubServer({
           if (extensionSocket && extensionSocket !== ws) {
             const previousSocket = extensionSocket;
             extensionSocket = ws;
+            chromeManagedGroups = [];
             rejectAllPending(
               'EXTENSION_DISCONNECTED',
               'Chromium extension connection was replaced by a newer instance.'
@@ -1885,6 +1900,7 @@ export function createBridgeHubServer({
             previousSocket.close(4009, 'Replaced by newer extension connection');
           } else {
             extensionSocket = ws;
+            chromeManagedGroups = [];
           }
           lastSyncedMultiAgentSignature = '';
           process.stderr.write(`[antigravity-browser-hub] /ws/extension auth_ok (${pairing.extensionId})\n`);
@@ -1951,6 +1967,43 @@ export function createBridgeHubServer({
           }
           syncExtensionSessions();
           broadcastSessionsUpdated();
+          return;
+        }
+
+        if (msg?.type === 'managed_groups_sync' && Array.isArray(msg.groups)) {
+          const nextGroups = [];
+          let sessionColorUpdated = false;
+          for (const rawGroup of msg.groups) {
+            if (!rawGroup || typeof rawGroup !== 'object') {
+              continue;
+            }
+            const groupId = rawGroup.groupId;
+            const sessionKey =
+              typeof rawGroup.sessionKey === 'string' && rawGroup.sessionKey.trim()
+                ? rawGroup.sessionKey.trim()
+                : '';
+            const color =
+              typeof rawGroup.color === 'string' && VALID_AGENT_COLORS.has(rawGroup.color)
+                ? rawGroup.color
+                : '';
+            if (!Number.isInteger(groupId) || groupId <= 0 || !sessionKey || !color) {
+              continue;
+            }
+            nextGroups.push({ groupId, sessionKey, color });
+            const matchedSession = agentSessions.get(sessionKey);
+            if (matchedSession && matchedSession.color !== color) {
+              matchedSession.color = color;
+              sessionColorUpdated = true;
+              const handoff = externalHandoffsBySession.get(sessionKey);
+              if (handoff && handoff.agentColor !== color) {
+                handoff.agentColor = color;
+              }
+            }
+          }
+          chromeManagedGroups = nextGroups;
+          if (sessionColorUpdated) {
+            broadcastSessionsUpdated();
+          }
           return;
         }
 
@@ -2641,6 +2694,9 @@ export function createBridgeHubServer({
         }
 
         if (msg?.type === 'restart_bridge') {
+          if (extensionSocket) {
+            extensionSocket.sendJson({ type: 'bridge_restarting' });
+          }
           broadcastToSidepanels({ type: 'bridge_restarting' });
           if (typeof onRestartRequested === 'function') {
             setTimeout(() => {
@@ -2659,6 +2715,7 @@ export function createBridgeHubServer({
       if (extensionSocket === ws) {
         process.stderr.write(`[antigravity-browser-hub] /ws/extension closed (code=${code ?? 1006})\n`);
         extensionSocket = null;
+        chromeManagedGroups = [];
         rejectAllPending(
           'EXTENSION_DISCONNECTED',
           'Chromium extension disconnected while a tool request was in flight.'
@@ -2719,7 +2776,7 @@ export function createBridgeHubServer({
         });
       });
     },
-    async stop() {
+    async stop({ waitForRunner = true } = {}) {
       if (pingTimer) {
         clearInterval(pingTimer);
         pingTimer = null;
@@ -2734,14 +2791,10 @@ export function createBridgeHubServer({
       const runnerToStop = activeRunner;
       activeRunner = null;
       if (runnerToStop) {
-        try {
-          await runnerToStop.stop();
-        } catch {
-          // Ignore runner shutdown errors.
-        }
+        pendingRunnerStop = Promise.resolve(runnerToStop.stop()).catch(() => {});
       }
 
-      return new Promise((resolve, reject) => {
+      await new Promise((resolve, reject) => {
         rejectAllPending('HUB_STOPPED', 'Bridge Hub is shutting down.');
         extensionSocket?.close(1001, 'Hub shutting down');
         extensionSocket = null;
@@ -2773,6 +2826,13 @@ export function createBridgeHubServer({
           resolve();
         });
       });
+
+      if (waitForRunner) {
+        await pendingRunnerStop;
+      }
+    },
+    waitForRunnerStop() {
+      return pendingRunnerStop;
     },
   };
 }
@@ -2798,7 +2858,7 @@ if (isMain) {
       restarting = true;
       process.stderr.write('[antigravity-browser-hub] restarting on Side Panel request\n');
       try {
-        await hub.stop();
+        await hub.stop({ waitForRunner: false });
       } catch {
         // Proceed with respawn even if shutdown returned a transient error.
       }
@@ -2814,6 +2874,7 @@ if (isMain) {
         },
       });
       child.unref();
+      await hub.waitForRunnerStop();
       process.exit(0);
     },
   });

@@ -51,6 +51,7 @@ export interface PromptComposerProps {
   agentGroups?: AgentGroupOption[];
   selectedGroupKey?: string | null;
   onSelectGroup?: (group: AgentGroupOption) => void;
+  onStopGroup?: (sessionKey: string) => void;
   textSelection: TextSelectionContext | null;
   regionCaptures: RegionCaptureAttachment[];
   handoffContext?: ExternalAppHandoff | null;
@@ -97,6 +98,7 @@ export function PromptComposer({
   agentGroups = [],
   selectedGroupKey = null,
   onSelectGroup,
+  onStopGroup,
   textSelection,
   regionCaptures,
   handoffContext = null,
@@ -701,6 +703,11 @@ export function PromptComposer({
               const activeGroup =
                 agentGroups.find((g) => g.sessionKey === selectedGroupKey) ??
                 agentGroups[0];
+              const hasAnyRunningGroup = agentGroups.some((g) => g.isRunning);
+              const hasAnyFocusableGroup = agentGroups.some(
+                (g) => g.firstTabId !== null
+              );
+              const hasAnyTabCount = agentGroups.some((g) => g.tabCount > 0);
               return (
                 <div className="prompt-composer__menu-anchor" ref={groupsAnchorRef}>
                   <button
@@ -731,7 +738,7 @@ export function PromptComposer({
                   {openPopover === 'groups' ? (
                     <div
                       className="prompt-composer__popover prompt-composer__popover--left prompt-composer__popover--groups"
-                      role="menu"
+                      role="dialog"
                       aria-label={t('multiAgent.groupsPopoverTitle')}
                     >
                       <div className="prompt-composer__popover-label">
@@ -740,40 +747,135 @@ export function PromptComposer({
                           : t('multiAgent.singleGroupPopoverTitle')}
                       </div>
 
-                      <div className="prompt-composer__groups-list">
+                      <div
+                        className="prompt-composer__groups-list"
+                        role="list"
+                      >
                         {agentGroups.map((group) => {
                           const isSelected =
                             group.sessionKey === activeGroup.sessionKey;
+                          const canFocusTab = group.firstTabId !== null;
+                          const showStop =
+                            group.isRunning && Boolean(onStopGroup);
                           return (
-                            <button
+                            <div
                               key={group.sessionKey}
-                              type="button"
+                              role="listitem"
                               className={`prompt-composer__group-row${
                                 isSelected
                                   ? ' prompt-composer__group-row--selected'
                                   : ''
+                              }${
+                                group.isRunning
+                                  ? ' prompt-composer__group-row--running'
+                                  : ''
                               }`}
-                              role="menuitemradio"
-                              aria-checked={isSelected}
-                              title={group.label}
-                              onClick={() => {
-                                setOpenPopover(null);
-                                onSelectGroup?.(group);
-                              }}
                             >
-                              <span
-                                className={`prompt-composer__tab-swatch prompt-composer__tab-swatch--${group.color}`}
-                                aria-hidden="true"
-                              />
-                              <span className="prompt-composer__group-row-name">
-                                {group.label}
-                              </span>
-                              {group.tabCount > 0 ? (
-                                <span className="prompt-composer__group-row-count">
-                                  {group.tabCount}
+                              <button
+                                type="button"
+                                className="prompt-composer__group-row-trigger"
+                                aria-pressed={isSelected}
+                                title={group.label}
+                                onClick={() => {
+                                  setOpenPopover(null);
+                                  onSelectGroup?.(group);
+                                }}
+                              >
+                                <span
+                                  className={`prompt-composer__tab-swatch prompt-composer__tab-swatch--${group.color}${
+                                    group.isRunning
+                                      ? ' prompt-composer__tab-swatch--running'
+                                      : ''
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                                <span className="prompt-composer__group-row-main">
+                                  <span className="prompt-composer__group-row-name">
+                                    {group.label}
+                                  </span>
+                                  {group.isRunning ? (
+                                    <span
+                                      className={`prompt-composer__group-running prompt-composer__group-running--${group.color}`}
+                                      role="img"
+                                      aria-label={t(
+                                        'multiAgent.groupActiveAria',
+                                        { group: group.label }
+                                      )}
+                                      title={t('multiAgent.groupActiveAria', {
+                                        group: group.label,
+                                      })}
+                                    >
+                                      <Icon name="progress_activity" size={13} />
+                                    </span>
+                                  ) : null}
                                 </span>
+                                {hasAnyTabCount ? (
+                                  <span className="prompt-composer__group-row-count">
+                                    {group.tabCount > 0 ? group.tabCount : ''}
+                                  </span>
+                                ) : null}
+                              </button>
+
+                              {hasAnyFocusableGroup ||
+                              (hasAnyRunningGroup && onStopGroup) ? (
+                                <div className="prompt-composer__group-row-actions">
+                                  {hasAnyFocusableGroup ? (
+                                    canFocusTab ? (
+                                      <button
+                                        type="button"
+                                        className="prompt-composer__group-action-btn"
+                                        aria-label={t(
+                                          'multiAgent.focusGroupTabAria',
+                                          { group: group.label }
+                                        )}
+                                        title={t(
+                                          'multiAgent.focusGroupTabTitle'
+                                        )}
+                                        disabled={isBusy}
+                                        onClick={() => {
+                                          setOpenPopover(null);
+                                          onFocusTab(group.firstTabId!);
+                                        }}
+                                      >
+                                        <Icon name="open_in_new" size={14} />
+                                      </button>
+                                    ) : (
+                                      <span
+                                        className="prompt-composer__group-action-spacer"
+                                        aria-hidden="true"
+                                      />
+                                    )
+                                  ) : null}
+
+                                  {hasAnyRunningGroup && onStopGroup ? (
+                                    showStop ? (
+                                      <button
+                                        type="button"
+                                        className="prompt-composer__group-action-btn prompt-composer__group-action-btn--stop"
+                                        aria-label={t(
+                                          'multiAgent.stopSessionAria',
+                                          { agent: group.label }
+                                        )}
+                                        title={t('multiAgent.stopSession', {
+                                          agent: group.label,
+                                        })}
+                                        disabled={isBusy}
+                                        onClick={() =>
+                                          onStopGroup(group.sessionKey)
+                                        }
+                                      >
+                                        <Icon name="stop" size={14} filled />
+                                      </button>
+                                    ) : (
+                                      <span
+                                        className="prompt-composer__group-action-spacer"
+                                        aria-hidden="true"
+                                      />
+                                    )
+                                  ) : null}
+                                </div>
                               ) : null}
-                            </button>
+                            </div>
                           );
                         })}
                       </div>

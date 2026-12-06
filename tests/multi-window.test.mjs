@@ -444,3 +444,114 @@ test('multi-agent tab group formatting, session isolation, and syncManagedGroups
     globalThis.chrome = prevChrome;
   }
 });
+
+test('pickDistinctGroupColor and ensureAntigravityTabGroup avoid duplicate colors across manual and agent groups', async () => {
+  const prevChrome = globalThis.chrome;
+  const mockTabs = [
+    { id: 10, windowId: 1, groupId: -1, title: 'Docs', url: 'https://docs.example.com' },
+    { id: 20, windowId: 1, groupId: -1, title: 'App', url: 'https://app.example.com' },
+    { id: 30, windowId: 1, groupId: -1, title: 'Second Manual', url: 'https://example.org' },
+  ];
+  const mockGroups = [];
+  let nextGroupId = 500;
+
+  globalThis.chrome = {
+    storage: {
+      local: { async get() { return {}; }, async set() {} },
+      session: { async get() { return {}; }, async set() {} },
+    },
+    tabGroups: {
+      TAB_GROUP_ID_NONE: -1,
+      async query(info) {
+        return mockGroups.filter((g) => info.windowId === undefined || g.windowId === info.windowId);
+      },
+      async get(gid) {
+        const g = mockGroups.find((x) => x.id === gid);
+        if (!g) throw new Error('Missing group');
+        return g;
+      },
+      async update(gid, props) {
+        const g = mockGroups.find((x) => x.id === gid);
+        if (props.title !== undefined) g.title = props.title;
+        if (props.color !== undefined) g.color = props.color;
+        return g;
+      },
+    },
+    tabs: {
+      async get(tid) {
+        return mockTabs.find((x) => x.id === tid);
+      },
+      async group({ tabIds, groupId, createProperties }) {
+        let gid = groupId;
+        if (gid === undefined) {
+          gid = nextGroupId++;
+          mockGroups.push({
+            id: gid,
+            windowId: createProperties?.windowId ?? 1,
+            title: '',
+            color: 'grey',
+          });
+        }
+        for (const tid of tabIds) {
+          const t = mockTabs.find((x) => x.id === tid);
+          if (t) t.groupId = gid;
+        }
+        return gid;
+      },
+    },
+  };
+
+  try {
+    const tabGroup = await loadTabGroupModule();
+
+    // Helper checks: skips used preferred color, falls back to least-used once all 8 are taken.
+    assert.equal(tabGroup.pickDistinctGroupColor('blue', ['blue']), 'purple');
+    assert.equal(tabGroup.pickDistinctGroupColor('green', ['blue', 'purple']), 'green');
+    assert.equal(
+      tabGroup.pickDistinctGroupColor('blue', [
+        'blue',
+        'purple',
+        'cyan',
+        'green',
+        'orange',
+        'pink',
+        'yellow',
+        'red',
+        'blue',
+      ]),
+      'purple'
+    );
+
+    // 1. Named MCP agent arrives first and takes 'blue' `Antigravity • Docs`.
+    const docsGroupId = await tabGroup.ensureAntigravityTabGroup(
+      10,
+      {
+        sessionKey: 'session:docs',
+        label: 'Docs',
+        color: 'blue',
+        colorHex: '#6ea8fe',
+        isSoloDefault: false,
+      },
+      { assignOwner: true }
+    );
+    assert.equal(mockGroups.find((g) => g.id === docsGroupId).color, 'blue');
+
+    // 2. User manually shares a tab (no session) -> must pick 'purple' instead of colliding on 'blue'.
+    const manualGroupId = await tabGroup.ensureAntigravityTabGroup(20);
+    assert.notEqual(manualGroupId, docsGroupId);
+    assert.equal(mockGroups.find((g) => g.id === manualGroupId).color, 'purple');
+
+    // 3. Sharing another tab manually into that same group preserves its 'purple' color.
+    const manualGroupIdAgain = await tabGroup.ensureAntigravityTabGroup(30);
+    assert.equal(manualGroupIdAgain, manualGroupId);
+    assert.equal(mockGroups.find((g) => g.id === manualGroupId).color, 'purple');
+
+    const snapshot = await tabGroup.getManagedGroupsSnapshot();
+    assert.deepEqual(snapshot, [
+      { groupId: docsGroupId, sessionKey: 'session:docs', color: 'blue' },
+      { groupId: manualGroupId, sessionKey: 'default', color: 'purple' },
+    ]);
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
+});

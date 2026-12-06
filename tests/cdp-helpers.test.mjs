@@ -234,3 +234,192 @@ test('planSmoothScrollSteps generates exact-sum ease-in-out inertia steps and re
     { deltaX: 0, deltaY: 600, delayMs: 0 },
   ]);
 });
+
+test('formatAxSnapshot reduces dense feed/CRM noise and marks scrollable containers', async () => {
+  const { formatAxSnapshot } = await loadCdpHelpers();
+
+  const nodes = [
+    {
+      nodeId: '1',
+      role: { value: 'RootWebArea' },
+      name: { value: 'CRM   Pipeline' },
+      childIds: ['2', '3', '4', '5', '6', '7'],
+    },
+    {
+      nodeId: '2',
+      role: { value: 'link' },
+      name: { value: 'Jane Doe · Staff Engineer · 2h' },
+      backendDOMNodeId: 301,
+      properties: [{ name: 'focusable', value: { value: true } }],
+      childIds: ['2a', '2b', '2c', '2d'],
+    },
+    {
+      nodeId: '2a',
+      role: { value: 'StaticText' },
+      name: { value: 'Jane Doe' },
+      backendDOMNodeId: 302,
+    },
+    {
+      nodeId: '2b',
+      role: { value: 'StaticText' },
+      name: { value: '·' },
+      backendDOMNodeId: 303,
+    },
+    {
+      nodeId: '2c',
+      role: { value: 'StaticText' },
+      name: { value: '   ' },
+      backendDOMNodeId: 304,
+    },
+    {
+      nodeId: '2d',
+      role: { value: 'SvgRoot' },
+      name: { value: '' },
+      backendDOMNodeId: 305,
+    },
+    {
+      nodeId: '3',
+      role: { value: 'Section' },
+      name: { value: '' },
+      backendDOMNodeId: 306,
+      childIds: ['3a', '3b'],
+    },
+    {
+      nodeId: '3a',
+      role: { value: 'ListMarker' },
+      name: { value: '• ' },
+      backendDOMNodeId: 307,
+    },
+    {
+      nodeId: '3b',
+      role: { value: 'generic' },
+      name: { value: '' },
+      backendDOMNodeId: 308,
+      properties: [{ name: 'scrollable', value: { value: true } }],
+      childIds: ['3c'],
+    },
+    {
+      nodeId: '3c',
+      role: { value: 'button' },
+      name: { value: 'Load   more\nleads' },
+      backendDOMNodeId: 309,
+      properties: [{ name: 'focusable', value: { value: true } }],
+    },
+    {
+      nodeId: '4',
+      role: { value: 'image' },
+      name: { value: '' },
+      backendDOMNodeId: 310,
+    },
+    {
+      nodeId: '5',
+      role: { value: 'textbox' },
+      name: { value: 'Search leads' },
+      value: { value: 'Search leads' },
+      backendDOMNodeId: 311,
+      properties: [{ name: 'editable', value: { value: 'plaintext' } }],
+    },
+    {
+      nodeId: '6',
+      role: { value: 'ListMarker' },
+      name: { value: '1. ' },
+      backendDOMNodeId: 312,
+    },
+    {
+      nodeId: '7',
+      role: { value: 'dialog' },
+      name: { value: 'Comments' },
+      backendDOMNodeId: 313,
+      properties: [{ name: 'scrollable', value: { value: true } }],
+    },
+  ];
+
+  const full = formatAxSnapshot(nodes, { maxNodes: 100, interactiveOnly: false });
+  assert.ok(full.text.includes('link "Jane Doe · Staff Engineer · 2h"'));
+  assert.equal(full.text.includes('StaticText "Jane Doe"'), false);
+  assert.equal(full.text.includes('StaticText "·"'), false);
+  assert.equal(full.text.includes('SvgRoot'), false);
+  assert.equal(full.text.includes('Section'), false);
+  assert.equal(full.text.includes('ListMarker "•"'), false);
+  assert.equal(full.text.includes('image'), false);
+  assert.ok(full.text.includes('generic (scrollable)'));
+  assert.ok(full.text.includes('button "Load more leads"'));
+  assert.equal(full.text.includes('value="Search leads"'), false);
+  assert.ok(full.text.includes('ListMarker "1."'));
+  assert.ok(full.text.includes('dialog "Comments" (scrollable)'));
+
+  const interactive = formatAxSnapshot(nodes, { maxNodes: 100, interactiveOnly: true });
+  assert.ok(interactive.text.includes('generic (scrollable)'));
+  assert.ok(interactive.text.includes('dialog "Comments" (scrollable)'));
+  assert.equal(interactive.text.includes('ListMarker "1."'), false);
+});
+
+test('clampPointToViewportRect, canScrollContainerInDirection, and summarizeScrollState handle internal scroll containers', async () => {
+  const {
+    clampPointToViewportRect,
+    canScrollContainerInDirection,
+    summarizeScrollState,
+  } = await loadCdpHelpers();
+
+  assert.equal(
+    clampPointToViewportRect(
+      { left: 100, top: -400, right: 500, bottom: -10, width: 400, height: 390 },
+      { width: 1280, height: 720 }
+    ),
+    null
+  );
+
+  // Tall side panel overflowing bottom of viewport clamps cleanly inside visible slice and avoids scrollbar.
+  const panelPoint = clampPointToViewportRect(
+    { left: 900, top: 80, right: 1280, bottom: 1600, width: 380, height: 1520 },
+    { width: 1280, height: 720 }
+  );
+  assert.ok(panelPoint !== null);
+  assert.ok(panelPoint.x >= 900 && panelPoint.x <= 1262);
+  assert.equal(panelPoint.y, Math.round((80 + 720) / 2));
+
+  // Narrow container keeps exact center.
+  assert.deepEqual(
+    clampPointToViewportRect(
+      { left: 10, top: 20, right: 30, bottom: 120, width: 20, height: 100 },
+      { width: 800, height: 600 }
+    ),
+    { x: 20, y: 70 }
+  );
+
+  const midMetrics = {
+    scrollLeft: 40,
+    scrollTop: 200,
+    scrollWidth: 600,
+    scrollHeight: 1200,
+    clientWidth: 300,
+    clientHeight: 500,
+  };
+  assert.equal(canScrollContainerInDirection(midMetrics, 'down'), true);
+  assert.equal(canScrollContainerInDirection(midMetrics, 'up'), true);
+  assert.equal(canScrollContainerInDirection(midMetrics, 'right'), true);
+  assert.equal(canScrollContainerInDirection(midMetrics, 'left'), true);
+
+  const bottomMetrics = {
+    scrollLeft: 0,
+    scrollTop: 700,
+    scrollWidth: 300,
+    scrollHeight: 1200,
+    clientWidth: 300,
+    clientHeight: 500,
+  };
+  assert.equal(canScrollContainerInDirection(bottomMetrics, 'down'), false);
+  assert.equal(canScrollContainerInDirection(bottomMetrics, 'up'), true);
+  assert.deepEqual(summarizeScrollState(bottomMetrics), {
+    scrollLeft: 0,
+    scrollTop: 700,
+    scrollWidth: 300,
+    scrollHeight: 1200,
+    clientWidth: 300,
+    clientHeight: 500,
+    atTop: false,
+    atBottom: true,
+    atLeft: true,
+    atRight: true,
+  });
+});

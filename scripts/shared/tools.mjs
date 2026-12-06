@@ -376,7 +376,7 @@ export const MCP_TOOLS = [
   {
     name: 'browser_scroll',
     description:
-      'Scroll the viewport or a referenced container element (or coordinates) inside a shared tab.',
+      'Scroll the viewport or an internal scrollable container (modal, side panel, drawer, feed, or table) targeted by [eN] ref (or viewport coordinates) inside a shared tab.',
     inputSchema: {
       type: 'object',
       required: ['tabId', 'direction'],
@@ -398,7 +398,8 @@ export const MCP_TOOLS = [
         },
         ref: {
           type: 'string',
-          description: 'Optional [eN] element reference to scroll into view and wheel over.',
+          description:
+            'Optional [eN] element reference (from browser_snapshot) to target an internal scrollable container—such as a modal, side panel, feed, or table—or an element inside it without guessing (x, y) coordinates.',
         },
         x: {
           type: 'number',

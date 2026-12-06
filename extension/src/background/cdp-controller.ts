@@ -3,6 +3,12 @@ import type { AgentTabGroupColor, ToolSessionContext } from '../shared/messages'
 import { isUrlAllowed } from '../shared/url-guard';
 import {
   type CdpAxNode,
+  type RectLike,
+  type ScrollContainerMetrics,
+  type SmoothScrollStep,
+  type ViewportBounds,
+  canScrollContainerInDirection,
+  clampPointToViewportRect,
   formatAxSnapshot,
   isHashOnlyNavigation,
   pickBestQuadCenter,
@@ -11,6 +17,7 @@ import {
   quadToCenter,
   resolveKeySpec,
   splitTextForTyping,
+  summarizeScrollState,
   toModifierBitmask,
 } from './cdp-helpers';
 import {
@@ -793,6 +800,223 @@ async function getElementCenter(
     'ELEMENT_NOT_VISIBLE',
     'Element has no visible bounding box on screen.'
   );
+}
+
+interface ResolvedScrollContainer {
+  objectId: string;
+  x: number;
+  y: number;
+  metrics: ScrollContainerMetrics;
+  isScrollableContainer: boolean;
+}
+
+async function resolveScrollContainerTarget(
+  tabId: number,
+  backendNodeId: number,
+  direction: string
+): Promise<ResolvedScrollContainer | null> {
+  const resolved = await sendCdp<{ object?: { objectId?: string } }>(
+    tabId,
+    'DOM.resolveNode',
+    { backendNodeId }
+  ).catch(() => null);
+  const sourceObjectId = resolved?.object?.objectId;
+  if (!sourceObjectId) {
+    return null;
+  }
+
+  let containerObjectId: string | null = null;
+  try {
+    const findRes = await sendCdp<{ result?: { objectId?: string } }>(
+      tabId,
+      'Runtime.callFunctionOn',
+      {
+        objectId: sourceObjectId,
+        arguments: [{ value: direction }],
+        functionDeclaration: `function(dir) {
+          const start = this instanceof Element ? this : this?.parentElement;
+          if (!start) return null;
+          const isVertical = dir === 'up' || dir === 'down';
+          const isScrollable = (el) => {
+            if (!(el instanceof Element)) return false;
+            const style = window.getComputedStyle(el);
+            if (isVertical) {
+              const oy = style.overflowY;
+              return (
+                (oy === 'auto' || oy === 'scroll' || oy === 'overlay') &&
+                el.scrollHeight > el.clientHeight + 1
+              );
+            }
+            const ox = style.overflowX;
+            return (
+              (ox === 'auto' || ox === 'scroll' || ox === 'overlay') &&
+              el.scrollWidth > el.clientWidth + 1
+            );
+          };
+          let cur = start;
+          while (cur && cur !== document.documentElement && cur !== document.body) {
+            if (isScrollable(cur)) {
+              return cur;
+            }
+            cur = cur.parentElement;
+          }
+          return start;
+        }`,
+        returnByValue: false,
+      }
+    ).catch(() => null);
+
+    containerObjectId = findRes?.result?.objectId ?? null;
+    if (!containerObjectId) {
+      return null;
+    }
+
+    const inspectRes = await sendCdp<{
+      result?: {
+        value?: {
+          rect?: RectLike;
+          viewport?: ViewportBounds;
+          metrics?: ScrollContainerMetrics;
+          isScrollableContainer?: boolean;
+        };
+      };
+    }>(tabId, 'Runtime.callFunctionOn', {
+      objectId: containerObjectId,
+      arguments: [{ value: direction }],
+      functionDeclaration: `function(dir) {
+        const el = this instanceof Element ? this : null;
+        if (!el) return null;
+        const vw = Math.round(window.innerWidth || 0);
+        const vh = Math.round(window.innerHeight || 0);
+        let rect = el.getBoundingClientRect();
+        const offscreen =
+          rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw;
+        if (offscreen) {
+          try {
+            el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+            rect = el.getBoundingClientRect();
+          } catch {}
+        }
+        const style = window.getComputedStyle(el);
+        const isVertical = dir === 'up' || dir === 'down';
+        const overflowProp = isVertical ? style.overflowY : style.overflowX;
+        const hasScrollableOverflow = isVertical
+          ? el.scrollHeight > el.clientHeight + 1
+          : el.scrollWidth > el.clientWidth + 1;
+        const isScrollableContainer =
+          (overflowProp === 'auto' ||
+            overflowProp === 'scroll' ||
+            overflowProp === 'overlay' ||
+            el === document.documentElement ||
+            el === document.body) &&
+          hasScrollableOverflow;
+        return {
+          rect: {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+            width: rect.width,
+            height: rect.height,
+          },
+          viewport: { width: vw, height: vh },
+          metrics: {
+            scrollLeft: el.scrollLeft,
+            scrollTop: el.scrollTop,
+            scrollWidth: el.scrollWidth,
+            scrollHeight: el.scrollHeight,
+            clientWidth: el.clientWidth,
+            clientHeight: el.clientHeight,
+          },
+          isScrollableContainer,
+        };
+      }`,
+      returnByValue: true,
+    }).catch(() => null);
+
+    const payload = inspectRes?.result?.value;
+    if (!payload?.rect || !payload?.viewport || !payload?.metrics) {
+      await sendCdp(tabId, 'Runtime.releaseObject', {
+        objectId: containerObjectId,
+      }).catch(() => {});
+      return null;
+    }
+
+    const point = clampPointToViewportRect(payload.rect, payload.viewport);
+    if (!point) {
+      await sendCdp(tabId, 'Runtime.releaseObject', {
+        objectId: containerObjectId,
+      }).catch(() => {});
+      return null;
+    }
+
+    const ownedObjectId = containerObjectId;
+    containerObjectId = null;
+    return {
+      objectId: ownedObjectId,
+      x: point.x,
+      y: point.y,
+      metrics: payload.metrics,
+      isScrollableContainer: Boolean(payload.isScrollableContainer),
+    };
+  } finally {
+    if (containerObjectId) {
+      await sendCdp(tabId, 'Runtime.releaseObject', {
+        objectId: containerObjectId,
+      }).catch(() => {});
+    }
+    await sendCdp(tabId, 'Runtime.releaseObject', {
+      objectId: sourceObjectId,
+    }).catch(() => {});
+  }
+}
+
+async function readScrollContainerMetrics(
+  tabId: number,
+  objectId: string
+): Promise<ScrollContainerMetrics | null> {
+  const res = await sendCdp<{
+    result?: { value?: ScrollContainerMetrics | null };
+  }>(tabId, 'Runtime.callFunctionOn', {
+    objectId,
+    functionDeclaration: `function() {
+      if (!(this instanceof Element)) return null;
+      return {
+        scrollLeft: this.scrollLeft,
+        scrollTop: this.scrollTop,
+        scrollWidth: this.scrollWidth,
+        scrollHeight: this.scrollHeight,
+        clientWidth: this.clientWidth,
+        clientHeight: this.clientHeight,
+      };
+    }`,
+    returnByValue: true,
+  }).catch(() => null);
+  return res?.result?.value ?? null;
+}
+
+async function scrollContainerBySteps(
+  tabId: number,
+  objectId: string,
+  steps: SmoothScrollStep[],
+  signal: AbortSignal
+): Promise<void> {
+  for (const step of steps) {
+    throwIfAborted(signal);
+    await sendCdp(tabId, 'Runtime.callFunctionOn', {
+      objectId,
+      arguments: [{ value: step.deltaX }, { value: step.deltaY }],
+      functionDeclaration: `function(dx, dy) {
+        if (this instanceof Element && typeof this.scrollBy === 'function') {
+          this.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+        }
+      }`,
+      returnByValue: true,
+    });
+    if (step.delayMs > 0) {
+      await sleepAbortable(step.delayMs, signal);
+    }
+  }
 }
 
 async function resolveTargetPoint(
@@ -1710,13 +1934,46 @@ export async function executeBrowserTool(
         const amount =
           typeof args.amount === 'number' && args.amount > 0 ? args.amount : 480;
 
+        let deltaX = 0;
+        let deltaY = 0;
+        if (direction === 'down') deltaY = amount;
+        else if (direction === 'up') deltaY = -amount;
+        else if (direction === 'right') deltaX = amount;
+        else if (direction === 'left') deltaX = -amount;
+
         let wheelX = 400;
         let wheelY = 300;
+        let targetRef: string | null = null;
+        let containerTarget: ResolvedScrollContainer | null = null;
+
         if (typeof args.ref === 'string' && args.ref.trim().length > 0) {
-          const backendNodeId = resolveRefBackendNodeId(tabId, args.ref);
-          const center = await getElementCenter(tabId, backendNodeId);
-          wheelX = center.x;
-          wheelY = center.y;
+          targetRef = args.ref.trim();
+          const backendNodeId = resolveRefBackendNodeId(tabId, targetRef);
+          containerTarget = await resolveScrollContainerTarget(
+            tabId,
+            backendNodeId,
+            direction
+          );
+          if (containerTarget) {
+            wheelX = containerTarget.x;
+            wheelY = containerTarget.y;
+          } else {
+            const center = await getElementCenter(tabId, backendNodeId);
+            const metrics = await readViewportMetrics(tabId);
+            const clamped = clampPointToViewportRect(
+              {
+                left: center.x - 1,
+                top: center.y - 1,
+                right: center.x + 1,
+                bottom: center.y + 1,
+                width: 2,
+                height: 2,
+              },
+              { width: metrics.width || 1280, height: metrics.height || 800 }
+            );
+            wheelX = clamped?.x ?? center.x;
+            wheelY = clamped?.y ?? center.y;
+          }
         } else {
           const coords = parseOptionalCoordinates(args);
           if (coords) {
@@ -1731,49 +1988,91 @@ export async function executeBrowserTool(
           }
         }
 
-        let deltaX = 0;
-        let deltaY = 0;
-        if (direction === 'down') deltaY = amount;
-        else if (direction === 'up') deltaY = -amount;
-        else if (direction === 'right') deltaX = amount;
-        else if (direction === 'left') deltaX = -amount;
-
-        const tabInfo = await chrome.tabs.get(tabId).catch(() => null);
-        const isTabVisible = Boolean(tabInfo?.active);
-        let reducedMotion = !isTabVisible;
-        if (isTabVisible) {
-          const motionEval = await sendCdp<{ result?: { value?: boolean } }>(
-            tabId,
-            'Runtime.evaluate',
-            {
-              expression:
-                "Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)",
-              returnByValue: true,
+        try {
+          const tabInfo = await chrome.tabs.get(tabId).catch(() => null);
+          const isTabVisible = Boolean(tabInfo?.active);
+          let reducedMotion = !isTabVisible;
+          if (isTabVisible) {
+            const motionEval = await sendCdp<{ result?: { value?: boolean } }>(
+              tabId,
+              'Runtime.evaluate',
+              {
+                expression:
+                  "Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)",
+                returnByValue: true,
+              }
+            ).catch(() => null);
+            if (motionEval?.result?.value === true) {
+              reducedMotion = true;
             }
-          ).catch(() => null);
-          if (motionEval?.result?.value === true) {
-            reducedMotion = true;
           }
-        }
 
-        const scrollSteps = planSmoothScrollSteps(deltaX, deltaY, { reducedMotion });
-        for (const step of scrollSteps) {
-          throwIfAborted(controller.signal);
-          await sendCdp(tabId, 'Input.dispatchMouseEvent', {
-            type: 'mouseWheel',
-            x: wheelX,
-            y: wheelY,
-            deltaX: step.deltaX,
-            deltaY: step.deltaY,
-          });
-          if (step.delayMs > 0) {
-            await sleepAbortable(step.delayMs, controller.signal);
+          const scrollSteps = planSmoothScrollSteps(deltaX, deltaY, { reducedMotion });
+          for (const step of scrollSteps) {
+            throwIfAborted(controller.signal);
+            await sendCdp(tabId, 'Input.dispatchMouseEvent', {
+              type: 'mouseWheel',
+              x: wheelX,
+              y: wheelY,
+              deltaX: step.deltaX,
+              deltaY: step.deltaY,
+            });
+            if (step.delayMs > 0) {
+              await sleepAbortable(step.delayMs, controller.signal);
+            }
+          }
+
+          let containerSummary: ReturnType<typeof summarizeScrollState> | null = null;
+          if (containerTarget) {
+            let afterMetrics = await readScrollContainerMetrics(
+              tabId,
+              containerTarget.objectId
+            );
+            const moved =
+              afterMetrics !== null &&
+              (Math.abs(afterMetrics.scrollTop - containerTarget.metrics.scrollTop) > 0 ||
+                Math.abs(afterMetrics.scrollLeft - containerTarget.metrics.scrollLeft) > 0);
+            if (
+              !moved &&
+              containerTarget.isScrollableContainer &&
+              canScrollContainerInDirection(containerTarget.metrics, direction)
+            ) {
+              await scrollContainerBySteps(
+                tabId,
+                containerTarget.objectId,
+                scrollSteps,
+                controller.signal
+              );
+              afterMetrics = await readScrollContainerMetrics(
+                tabId,
+                containerTarget.objectId
+              );
+            }
+            if (afterMetrics) {
+              containerSummary = summarizeScrollState(afterMetrics);
+            }
+          }
+
+          return {
+            data: {
+              tabId,
+              ...(targetRef ? { ref: targetRef } : {}),
+              direction,
+              deltaX,
+              deltaY,
+              x: wheelX,
+              y: wheelY,
+              ...(containerSummary ? { container: containerSummary } : {}),
+            },
+            origin,
+          };
+        } finally {
+          if (containerTarget) {
+            await sendCdp(tabId, 'Runtime.releaseObject', {
+              objectId: containerTarget.objectId,
+            }).catch(() => {});
           }
         }
-        return {
-          data: { tabId, direction, deltaX, deltaY, x: wheelX, y: wheelY },
-          origin,
-        };
       }
 
       case 'browser_wait': {

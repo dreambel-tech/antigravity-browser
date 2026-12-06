@@ -24,6 +24,8 @@ import {
   normalizeAgentLabel,
   slugifySessionLabel,
 } from '../scripts/shared/sessions.mjs';
+import { verifyVersionAlignment } from '../scripts/check-versions.mjs';
+import { computeCrc32, createZipBuffer } from '../scripts/package-extension.mjs';
 import { MCP_TOOLS } from '../scripts/shared/tools.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -110,6 +112,10 @@ test('MCP_TOOLS exposes all 18 expected tool schemas and timeout scaling', () =>
   const waitTool = MCP_TOOLS.find((t) => t.name === 'browser_wait');
   assert.ok(waitTool.inputSchema.properties.textGone);
   assert.ok(waitTool.inputSchema.properties.urlIncludes);
+
+  const scrollTool = MCP_TOOLS.find((t) => t.name === 'browser_scroll');
+  assert.equal(scrollTool.inputSchema.properties.ref?.type, 'string');
+  assert.ok(scrollTool.inputSchema.properties.ref?.description?.includes('modal'));
 
   assert.equal(computeToolBridgeTimeoutMs('browser_click', {}), 30_000);
   assert.equal(computeToolBridgeTimeoutMs('browser_request_access', {}), 125_000);
@@ -329,4 +335,42 @@ test('entry tools expose optional session schema and shared sessions helpers nor
     shimInstanceId: 'shim-1',
     callerSource: 'sidepanel',
   });
+});
+
+test('verifyVersionAlignment validates aligned versions and rejects mismatches', async () => {
+  const aligned = await verifyVersionAlignment({ rootDir: ROOT_DIR });
+  assert.match(aligned.version, /^\d+\.\d+\.\d+/);
+  assert.equal(Object.keys(aligned.sources).length, 6);
+
+  await verifyVersionAlignment({
+    rootDir: ROOT_DIR,
+    expectedTag: `v${aligned.version}`,
+  });
+
+  await assert.rejects(
+    () =>
+      verifyVersionAlignment({
+        rootDir: ROOT_DIR,
+        expectedTag: 'v99.99.99',
+      }),
+    /does not match aligned version/
+  );
+});
+
+test('createZipBuffer emits valid PKZIP entries with forward slashes and CRC-32', () => {
+  const payloadA = Buffer.from('{"manifest_version":3,"version":"0.3.1"}\n', 'utf8');
+  const payloadB = Buffer.from('hello world '.repeat(20), 'utf8');
+  const zip = createZipBuffer([
+    { name: 'manifest.json', data: payloadA },
+    { name: 'assets\\sub.txt', data: payloadB },
+  ]);
+
+  assert.equal(zip.readUInt32LE(0), 0x04034b50);
+  const eocdOffset = zip.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  assert.ok(eocdOffset > 0);
+  assert.equal(zip.readUInt16LE(eocdOffset + 8), 2);
+  assert.equal(zip.readUInt16LE(eocdOffset + 10), 2);
+  assert.ok(zip.includes(Buffer.from('assets/sub.txt', 'utf8')));
+  assert.equal(zip.includes(Buffer.from('assets\\sub.txt', 'utf8')), false);
+  assert.equal(computeCrc32(Buffer.from('123456789', 'utf8')), 0xcbf43926);
 });

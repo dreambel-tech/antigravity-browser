@@ -1,12 +1,13 @@
 {
   "name": "antigravity-browser-extension",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "build": "vite build && vite build --config vite.config.content.ts"
+    "build": "vite build && vite build --config vite.config.content.ts",
+    "package": "npm run build && node ../scripts/package-extension.mjs"
   },
   "dependencies": {
     "@fontsource-variable/figtree": "^5.2.5",

@@ -15,6 +15,7 @@ import {
   clearActiveActionsForSession,
   connectToBridge,
   getBridgeConnectionState,
+  notifyManagedGroupsSync,
   notifyTabClosed,
   notifyTabsUnshared,
   notifyUserTakeover,
@@ -44,9 +45,11 @@ import {
   getSessionTabIds,
   getTabGroupFormat,
   getTabOwner,
+  isManagedTabGroupTitle,
   isTabInAntigravityGroup,
   normalizeTabGroupFormat,
   setTabGroupFormat,
+  syncManagedGroupColor,
   unshareAllTabs,
   unshareTab,
 } from './tab-group';
@@ -1210,6 +1213,7 @@ async function handleShareActiveTab(): Promise<ExtensionStatus> {
     }
     await ensureAntigravityTabGroup(activeTab.id);
     void syncSelectionTrackingForActiveTab();
+    void notifyManagedGroupsSync();
   }
   return getExtensionStatus();
 }
@@ -1224,6 +1228,7 @@ async function handleUnshareTab(tabId?: number): Promise<ExtensionStatus> {
     await releaseTabControl(targetTabId);
     await unshareTab(targetTabId);
     notifyTabsUnshared([targetTabId]);
+    void notifyManagedGroupsSync();
   }
   return getExtensionStatus();
 }
@@ -1232,6 +1237,7 @@ async function handleUnshareAllTabs(): Promise<ExtensionStatus> {
   const ungroupedIds = await unshareAllTabs();
   await Promise.all(ungroupedIds.map((id) => releaseTabControl(id)));
   notifyTabsUnshared(ungroupedIds);
+  void notifyManagedGroupsSync();
   return getExtensionStatus();
 }
 
@@ -1286,6 +1292,7 @@ async function handleStartRegionCapture(): Promise<ExtensionActionResponse> {
 
   try {
     await ensureAntigravityTabGroup(activeTab.id);
+    void notifyManagedGroupsSync();
     await chrome.scripting.executeScript({
       target: { tabId: activeTab.id },
       files: ['content-overlay.js'],
@@ -1354,6 +1361,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.tabGroups?.onRemoved?.addListener((group) => {
   const meta = getManagedGroupMeta(group.id);
   clearManagedGroup(group.id);
+  void notifyManagedGroupsSync();
   if (!meta) {
     return;
   }
@@ -1377,8 +1385,16 @@ chrome.tabGroups?.onRemoved?.addListener((group) => {
     }
     if (unshared.length > 0) {
       notifyTabsUnshared(unshared);
+      void notifyManagedGroupsSync();
     }
   })();
+});
+
+chrome.tabGroups?.onUpdated?.addListener((group) => {
+  if (getManagedGroupMeta(group.id) || isManagedTabGroupTitle(group.title)) {
+    syncManagedGroupColor(group.id, group.color);
+    void notifyManagedGroupsSync();
+  }
 });
 
 chrome.windows?.onFocusChanged?.addListener((windowId) => {

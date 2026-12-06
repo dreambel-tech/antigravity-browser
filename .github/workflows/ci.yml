@@ -13,14 +13,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: extension/package-lock.json
+
+      - name: Verify version alignment
+        run: node scripts/check-versions.mjs
 
       - name: Install extension dependencies
         working-directory: extension
@@ -33,6 +36,5 @@ jobs:
         working-directory: extension
         run: npm run typecheck
 
-      - name: Build extension
-        working-directory: extension
-        run: npm run build
+      - name: Build and package extension
+        run: npm --prefix extension run package

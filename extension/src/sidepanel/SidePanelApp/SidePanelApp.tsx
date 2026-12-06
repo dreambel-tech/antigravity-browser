@@ -1611,6 +1611,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             agentGroups={agentGroups}
             selectedGroupKey={effectiveSelectedGroupKey}
             onSelectGroup={handleSelectGroup}
+            onStopGroup={(sessionKey) => void handleEmergencyStop(sessionKey)}
             textSelection={liveSelection}
             regionCaptures={regionCaptures}
             handoffContext={activeComposerHandoff}

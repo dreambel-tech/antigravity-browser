@@ -216,6 +216,9 @@ export const en = {
   'multiAgent.singleGroupPopoverTitle': 'Active group',
   'multiAgent.groupTabCount': '{count} tab(s)',
   'multiAgent.sharedTabsForGroup': '{group} tabs',
+  'multiAgent.groupActiveAria': '{group} is active in background',
+  'multiAgent.focusGroupTabAria': 'Switch Chrome to {group} tab',
+  'multiAgent.focusGroupTabTitle': 'Switch to tab',
   'popup.quickActions': 'Quick Controls',
 } as const;
 

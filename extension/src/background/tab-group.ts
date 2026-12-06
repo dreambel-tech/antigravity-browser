@@ -29,7 +29,13 @@ export interface SyncSessionSpec {
   tabIds?: number[];
 }
 
-const VALID_COLORS = new Set<AgentTabGroupColor>([
+export interface ManagedGroupSnapshotItem {
+  groupId: number;
+  sessionKey: string;
+  color: AgentTabGroupColor;
+}
+
+const AGENT_COLOR_PALETTE: readonly AgentTabGroupColor[] = [
   'blue',
   'purple',
   'cyan',
@@ -38,7 +44,47 @@ const VALID_COLORS = new Set<AgentTabGroupColor>([
   'pink',
   'yellow',
   'red',
-]);
+];
+
+const VALID_COLORS = new Set<AgentTabGroupColor>(AGENT_COLOR_PALETTE);
+
+/**
+ * Selects a distinct Chrome Tab Group color, preserving `preferred` when
+ * unused and otherwise picking the first free or least-used palette color.
+ */
+export function pickDistinctGroupColor(
+  preferred: AgentTabGroupColor,
+  usedColors: Iterable<string>
+): AgentTabGroupColor {
+  const counts = new Map<AgentTabGroupColor, number>();
+  for (const c of AGENT_COLOR_PALETTE) {
+    counts.set(c, 0);
+  }
+  for (const raw of usedColors) {
+    if (VALID_COLORS.has(raw as AgentTabGroupColor)) {
+      const c = raw as AgentTabGroupColor;
+      counts.set(c, (counts.get(c) ?? 0) + 1);
+    }
+  }
+  if ((counts.get(preferred) ?? 0) === 0) {
+    return preferred;
+  }
+  for (const c of AGENT_COLOR_PALETTE) {
+    if ((counts.get(c) ?? 0) === 0) {
+      return c;
+    }
+  }
+  let best = AGENT_COLOR_PALETTE[0];
+  let bestCount = counts.get(best) ?? 0;
+  for (const c of AGENT_COLOR_PALETTE) {
+    const count = counts.get(c) ?? 0;
+    if (count < bestCount) {
+      best = c;
+      bestCount = count;
+    }
+  }
+  return best;
+}
 
 let currentFormat: TabGroupNameFormat = 'antigravity_dot';
 let stateHydrated = false;
@@ -305,6 +351,41 @@ export function clearManagedGroup(groupId: number): void {
   }
 }
 
+export function syncManagedGroupColor(groupId: number, rawColor: unknown): boolean {
+  if (!VALID_COLORS.has(rawColor as AgentTabGroupColor)) {
+    return false;
+  }
+  const meta = managedGroups.get(groupId);
+  if (!meta) {
+    return false;
+  }
+  const nextColor = rawColor as AgentTabGroupColor;
+  if (meta.color !== nextColor) {
+    managedGroups.set(groupId, { ...meta, color: nextColor });
+    persistSessionMaps();
+  }
+  return true;
+}
+
+export async function getManagedGroupsSnapshot(): Promise<ManagedGroupSnapshotItem[]> {
+  const groups = await findAntigravityGroups();
+  return groups.map((group) => {
+    const meta = managedGroups.get(group.id);
+    const sessionKey =
+      meta?.sessionKey ??
+      (group.title === TAB_GROUP_TITLE ? 'default' : `chrome-group:${group.id}`);
+    const rawColor = meta?.color ?? group.color;
+    const color: AgentTabGroupColor = VALID_COLORS.has(rawColor as AgentTabGroupColor)
+      ? (rawColor as AgentTabGroupColor)
+      : 'blue';
+    return {
+      groupId: group.id,
+      sessionKey,
+      color,
+    };
+  });
+}
+
 export function getSessionTabIds(sessionKey: string): number[] {
   const ids: number[] = [];
   for (const [tabId, meta] of tabOwners.entries()) {
@@ -330,7 +411,7 @@ export async function ensureAntigravityTabGroup(
   const isSolo = !session || session.isSoloDefault;
   const sessionKey = isSolo ? 'default' : session.sessionKey;
   const label = isSolo ? null : sanitizeLabel(session.label);
-  const color: AgentTabGroupColor = isSolo
+  const desiredColor: AgentTabGroupColor = isSolo
     ? 'blue'
     : VALID_COLORS.has(session.color)
       ? session.color
@@ -341,8 +422,13 @@ export async function ensureAntigravityTabGroup(
 
   const existing = await findAntigravityGroup(tab.windowId, sessionKey);
   let groupId: number;
+  let color: AgentTabGroupColor;
 
   if (existing) {
+    color =
+      isSolo && VALID_COLORS.has(existing.color as AgentTabGroupColor)
+        ? (existing.color as AgentTabGroupColor)
+        : desiredColor;
     await chrome.tabs.group({ tabIds: [tabId], groupId: existing.id });
     groupId = existing.id;
     if (existing.title !== targetTitle || existing.color !== color) {
@@ -351,6 +437,22 @@ export async function ensureAntigravityTabGroup(
         .catch(() => {});
     }
   } else {
+    const allManaged = await findAntigravityGroups();
+    const otherColors: AgentTabGroupColor[] = [];
+    for (const g of allManaged) {
+      const meta = managedGroups.get(g.id);
+      const isSameSession = meta
+        ? meta.sessionKey === sessionKey
+        : sessionKey === 'default' && g.title === TAB_GROUP_TITLE;
+      if (isSameSession) {
+        continue;
+      }
+      const c = meta?.color ?? g.color;
+      if (VALID_COLORS.has(c as AgentTabGroupColor)) {
+        otherColors.push(c as AgentTabGroupColor);
+      }
+    }
+    color = pickDistinctGroupColor(desiredColor, otherColors);
     groupId = await chrome.tabs.group({
       tabIds: [tabId],
       createProperties: { windowId: tab.windowId },

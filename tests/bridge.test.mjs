@@ -3,10 +3,12 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
   createBridgeHubServer,
@@ -1698,16 +1700,27 @@ test('Side Panel WS restart_bridge broadcasts bridge_restarting and invokes onRe
     spWs.sendJson({ type: 'auth', token: pairData.token });
     await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
 
+    const extWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/extension',
+      origin: VALID_EXT_ORIGIN,
+    });
+    extWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(extWs, (m) => m.type === 'auth_ok');
+
     spWs.sendJson({ type: 'restart_bridge' });
-    const restartingMsg = await nextJsonFrame(
-      spWs,
-      (m) => m.type === 'bridge_restarting'
-    );
-    assert.equal(restartingMsg.type, 'bridge_restarting');
+    const [spRestartingMsg, extRestartingMsg] = await Promise.all([
+      nextJsonFrame(spWs, (m) => m.type === 'bridge_restarting'),
+      nextJsonFrame(extWs, (m) => m.type === 'bridge_restarting'),
+    ]);
+    assert.equal(spRestartingMsg.type, 'bridge_restarting');
+    assert.equal(extRestartingMsg.type, 'bridge_restarting');
 
     await restartCalled;
     assert.deepEqual(restartCtx, { port, stateDir });
     spWs.close();
+    extWs.close();
   } finally {
     await hub.stop();
     fs.rmSync(stateDir, { recursive: true, force: true });
@@ -3295,6 +3308,345 @@ test('multi-agent targeted emergency_stop and per-tab user_takeover isolate abor
     const alphaClickRes = await alphaClick;
     assert.equal(alphaClickRes.status, 200);
     assert.equal(runners[0].abortedCount, 0);
+
+    spWs.close();
+    extWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('extension bridge-client honors ~700ms grace period and /health probe after bridge_restarting to avoid ERR_CONNECTION_REFUSED', async () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(__dirname, '..');
+  const require = createRequire(import.meta.url);
+  const ts = require(path.join(repoRoot, 'extension', 'node_modules', 'typescript'));
+
+  const transpile = (source) => {
+    const { outputText } = ts.transpileModule(source, {
+      compilerOptions: {
+        module: ts.ModuleKind.ESNext,
+        target: ts.ScriptTarget.ES2022,
+      },
+    });
+    return `data:text/javascript;base64,${Buffer.from(outputText, 'utf8').toString('base64')}`;
+  };
+
+  const messagesSrc = await fs.promises.readFile(
+    path.join(repoRoot, 'extension', 'src', 'shared', 'messages.ts'),
+    'utf8'
+  );
+  const messagesUrl = transpile(messagesSrc);
+  const noopCdpUrl = transpile(`
+    export class BrowserControlError extends Error { constructor(code, message) { super(message); this.code = code; } }
+    export function cancelBrowserToolRequest() {}
+    export async function detachAllDebuggers() {}
+    export async function emergencyStopAll() {}
+    export async function executeBrowserTool() { return { data: null, origin: null }; }
+    export async function stopSessionControl() {}
+  `);
+  const noopTabGroupUrl = transpile(`
+    export async function syncManagedGroupsWithSessions() {}
+    export async function getManagedGroupsSnapshot() { return []; }
+  `);
+
+  const bridgeClientSrc = await fs.promises.readFile(
+    path.join(repoRoot, 'extension', 'src', 'background', 'bridge-client.ts'),
+    'utf8'
+  );
+  const rewritten = bridgeClientSrc
+    .replace(/['"]\.\.\/shared\/messages['"]/g, JSON.stringify(messagesUrl))
+    .replace(/['"]\.\/cdp-controller['"]/g, JSON.stringify(noopCdpUrl))
+    .replace(/['"]\.\/tab-group['"]/g, JSON.stringify(noopTabGroupUrl));
+
+  const prevChrome = globalThis.chrome;
+  const prevWebSocket = globalThis.WebSocket;
+  const prevFetch = globalThis.fetch;
+  const wsAttempts = [];
+  const sockets = [];
+  const healthProbeTimes = [];
+  let hubReachable = true;
+
+  class MockWebSocket extends EventTarget {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = MockWebSocket.CONNECTING;
+      this.sent = [];
+      wsAttempts.push(Date.now());
+      sockets.push(this);
+      queueMicrotask(() => {
+        this.readyState = MockWebSocket.OPEN;
+        this.dispatchEvent(new Event('open'));
+      });
+    }
+    send(data) {
+      this.sent.push(JSON.parse(String(data)));
+    }
+    close(code = 1000, reason = '') {
+      this.readyState = MockWebSocket.CLOSED;
+      const evt = new Event('close');
+      evt.code = code;
+      evt.reason = reason;
+      this.dispatchEvent(evt);
+    }
+    emitMessage(obj) {
+      const evt = new Event('message');
+      evt.data = JSON.stringify(obj);
+      this.dispatchEvent(evt);
+    }
+  }
+
+  globalThis.chrome = {
+    storage: {
+      local: {
+        async get() {
+          return { antigravityExtensionToken: 'tok-grace-test' };
+        },
+        async set() {},
+        async remove() {},
+      },
+    },
+  };
+  globalThis.WebSocket = MockWebSocket;
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith('/health')) {
+      healthProbeTimes.push(Date.now());
+      if (!hubReachable) {
+        const err = new Error('connect ECONNREFUSED 127.0.0.1:18792');
+        err.code = 'ECONNREFUSED';
+        throw err;
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  };
+
+  try {
+    const bridgeClient = await import(transpile(rewritten));
+    const connectPromise = bridgeClient.connectToBridge();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sockets.length, 1);
+    assert.equal(healthProbeTimes.length, 1);
+
+    sockets[0].emitMessage({ type: 'auth_ok', extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' });
+    await connectPromise;
+    assert.equal(bridgeClient.getBridgeConnectionState().bridgeConnected, true);
+
+    // Hub signals bridge_restarting before shutting down, and port stays briefly offline even past 700ms.
+    const restartAt = Date.now();
+    hubReachable = false;
+    sockets[0].emitMessage({ type: 'bridge_restarting' });
+    assert.equal(bridgeClient.getBridgeConnectionState().bridgeConnected, false);
+
+    // Hub closes socket 20ms later; passive GET_STATUS calls connectToBridge() during grace period.
+    await new Promise((r) => setTimeout(r, 20));
+    const closedAt = Date.now();
+    sockets[0].close(1001, 'Hub shutting down');
+    await bridgeClient.connectToBridge();
+    await new Promise((r) => setTimeout(r, 200));
+    await bridgeClient.connectToBridge();
+
+    // Still inside 700ms grace period -> ZERO fetch probes and ZERO WebSocket attempts!
+    assert.equal(healthProbeTimes.length, 1);
+    assert.equal(sockets.length, 1);
+
+    // Wait past the 700ms close-anchored grace window while hub is STILL unreachable:
+    // /health is probed, fails safely, and ZERO failed WebSocket constructions happen!
+    await new Promise((r) => setTimeout(r, 620));
+    assert.ok(healthProbeTimes.length >= 2);
+    assert.ok(
+      healthProbeTimes[1] - closedAt >= 650,
+      `Expected >=650ms grace from close, got ${healthProbeTimes[1] - closedAt}ms`
+    );
+    assert.equal(sockets.length, 1, 'Must not construct WebSocket while /health is unreachable');
+
+    // Hub finishes starting -> next 500ms restart retry sees /health 200 and connects cleanly!
+    hubReachable = true;
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(sockets.length, 2);
+    assert.ok(wsAttempts[1] - restartAt >= 1100);
+
+    sockets[1].emitMessage({ type: 'auth_ok', extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(bridgeClient.getBridgeConnectionState().bridgeConnected, true);
+    await bridgeClient.unpairBridge();
+  } finally {
+    globalThis.chrome = prevChrome;
+    globalThis.WebSocket = prevWebSocket;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('Bridge Hub stop({ waitForRunner: false }) releases listening port immediately before slow runner exits', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-browser-faststop-'));
+  let runnerStopResolved = false;
+
+  class SlowStopRunner extends MockChatRunner {
+    async stop() {
+      await new Promise((r) => setTimeout(r, 400));
+      runnerStopResolved = true;
+      await super.stop();
+    }
+  }
+
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    pingIntervalMs: 0,
+    runnerFactory: ({ conversationId }) => new SlowStopRunner({ conversationId }),
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+
+    // Warm up runner so activeRunner is non-null during stop().
+    spWs.sendJson({ type: 'warm_session', model: 'auto' });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const stopStart = Date.now();
+    await hub.stop({ waitForRunner: false });
+    const stopElapsedMs = Date.now() - stopStart;
+
+    assert.equal(runnerStopResolved, false, 'Port release should not block on 400ms runner stop');
+    assert.ok(stopElapsedMs < 250, `Expected immediate port release (<250ms), took ${stopElapsedMs}ms`);
+    assert.equal(fs.existsSync(path.join(stateDir, 'hub.json')), false);
+
+    // Port is immediately free for a replacement server on the exact same port.
+    const probeServer = net.createServer();
+    await new Promise((resolve, reject) => {
+      probeServer.once('error', reject);
+      probeServer.listen(port, host, resolve);
+    });
+    await new Promise((resolve) => probeServer.close(resolve));
+
+    await hub.waitForRunnerStop();
+    assert.equal(runnerStopResolved, true);
+    spWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('Bridge Hub avoids color collision with pre-existing Chrome Tab Groups reported via managed_groups_sync', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-browser-colorsync-'));
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    pingIntervalMs: 0,
+    runnerFactory: ({ conversationId }) => new MockChatRunner({ conversationId }),
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const extWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/extension',
+      origin: VALID_EXT_ORIGIN,
+    });
+    extWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(extWs, (m) => m.type === 'auth_ok');
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+
+    // Extension reports a manually shared blue `Antigravity` Tab Group already open in Chrome.
+    extWs.sendJson({
+      type: 'managed_groups_sync',
+      groups: [{ groupId: 77, sessionKey: 'default', color: 'blue' }],
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    const sent = [];
+    const rpcPromise = handleRpcMessage(
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'browser_open_tab',
+          arguments: {
+            url: 'https://github.com/dreambel-tech/antigravity-browser',
+            session: 'Docs',
+          },
+        },
+      },
+      {
+        send: (msg) => sent.push(msg),
+        hubHost: host,
+        hubPort: port,
+        stateDir,
+        autoSpawn: false,
+      }
+    );
+
+    const req = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    assert.equal(req.session.sessionKey, 'session:docs');
+    assert.equal(req.session.label, 'Docs');
+    assert.equal(
+      req.session.color,
+      'purple',
+      'New MCP session should skip blue already held by manual Tab Group'
+    );
+
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: req.requestId,
+      ok: true,
+      origin: 'https://github.com',
+      data: { tabId: 88, url: 'https://github.com/dreambel-tech/antigravity-browser', title: 'Repo' },
+    });
+    await rpcPromise;
+
+    const handoff = await nextJsonFrame(spWs, (m) => m.type === 'external_handoff');
+    assert.equal(handoff.sessions[0].sessionKey, 'session:docs');
+    assert.equal(handoff.sessions[0].color, 'purple');
+    assert.equal(handoff.handoff.agentColor, 'purple');
 
     spWs.close();
     extWs.close();

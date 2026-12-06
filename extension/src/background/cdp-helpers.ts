@@ -36,6 +36,29 @@ export interface KeyDispatchSpec {
   useKeyDown: boolean;
 }
 
+export interface RectLike {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export interface ViewportBounds {
+  width: number;
+  height: number;
+}
+
+export interface ScrollContainerMetrics {
+  scrollLeft: number;
+  scrollTop: number;
+  scrollWidth: number;
+  scrollHeight: number;
+  clientWidth: number;
+  clientHeight: number;
+}
+
 const SKIPPED_ROLES = new Set([
   'none',
   'presentation',
@@ -44,7 +67,85 @@ const SKIPPED_ROLES = new Set([
   'LayoutTable',
   'LayoutTableRow',
   'LayoutTableCell',
+  'IframePresentational',
+  'RubyAnnotation',
 ]);
+
+const NAMELESS_NOISE_ROLES = new Set([
+  'generic',
+  'group',
+  'Section',
+  'section',
+  'paragraph',
+  'LabelText',
+  'Legend',
+  'Caption',
+  'DescriptionList',
+  'DescriptionListTerm',
+  'DescriptionListDetail',
+  'Abbr',
+  'Time',
+  'Mark',
+  'Strong',
+  'Emphasis',
+  'Code',
+  'Superscript',
+  'Subscript',
+  'Blockquote',
+  'Figure',
+  'Figcaption',
+  'blockquote',
+  'time',
+  'code',
+  'strong',
+  'emphasis',
+  'mark',
+  'Header',
+  'Footer',
+  'header',
+  'footer',
+]);
+
+const DECORATIVE_GRAPHIC_ROLES = new Set([
+  'image',
+  'img',
+  'SvgRoot',
+  'SVGRoot',
+  'GraphicsDocument',
+  'GraphicsObject',
+  'GraphicsSymbol',
+  'SVGSymbol',
+  'Canvas',
+  'canvas',
+]);
+
+const COMPACT_TEXT_HOLDER_ROLES = new Set([
+  'button',
+  'link',
+  'heading',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'tab',
+  'option',
+  'checkbox',
+  'radio',
+  'switch',
+  'treeitem',
+  'paragraph',
+  'LabelText',
+  'tooltip',
+  'status',
+  'alert',
+  'cell',
+  'gridcell',
+  'columnheader',
+  'rowheader',
+  'caption',
+]);
+
+const TRIVIAL_STATIC_TEXT_RE = /^[\s·•|\/—–\-,:;()[\]]+$/;
+const BULLET_MARKER_RE = /^[\s•·◦▪\-*]*$/;
 
 const INTERACTIVE_OR_ANCHOR_ROLES = new Set([
   'button',
@@ -94,6 +195,7 @@ function formatNodeFlags(node: CdpAxNode): string {
   const checked = getPropValue(node, 'checked');
   const expanded = getPropValue(node, 'expanded');
   const pressed = getPropValue(node, 'pressed');
+  const scrollable = getPropValue(node, 'scrollable');
 
   if (isTruthyProp(disabled)) flags.push('disabled');
   if (isTruthyProp(focused)) flags.push('focused');
@@ -113,8 +215,13 @@ function formatNodeFlags(node: CdpAxNode): string {
   if (expanded === true || expanded === 'true') flags.push('expanded=true');
   else if (expanded === false || expanded === 'false') flags.push('expanded=false');
   if (pressed === true || pressed === 'true') flags.push('pressed');
+  if (isTruthyProp(scrollable)) flags.push('scrollable');
 
   return flags.length > 0 ? ` (${flags.join(', ')})` : '';
+}
+
+function normalizeAxText(raw: unknown): string {
+  return typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim() : '';
 }
 
 /**
@@ -148,7 +255,12 @@ export function formatAxSnapshot(
   const MAX_AX_DEPTH = 64;
   let refCounter = 0;
 
-  const visit = (nodeId: string, depth: number, parentPrintedName: string) => {
+  const visit = (
+    nodeId: string,
+    depth: number,
+    parentPrintedName: string,
+    parentPrintedRole: string
+  ) => {
     if (lines.length >= maxNodes || depth > MAX_AX_DEPTH || visited.has(nodeId)) {
       return;
     }
@@ -159,15 +271,14 @@ export function formatAxSnapshot(
     }
 
     const role = node.role?.value ?? '';
-    const name = typeof node.name?.value === 'string' ? node.name.value.trim() : '';
-    const description =
-      typeof node.description?.value === 'string'
-        ? node.description.value.trim()
-        : '';
+    const name = normalizeAxText(node.name?.value);
+    const description = normalizeAxText(node.description?.value);
     const rawVal = node.value?.value;
+    const valText =
+      rawVal !== undefined && rawVal !== null ? normalizeAxText(String(rawVal)) : '';
     const valStr =
-      rawVal !== undefined && rawVal !== null && String(rawVal).trim().length > 0
-        ? ` value=${JSON.stringify(String(rawVal).slice(0, 120))}`
+      valText.length > 0 && valText !== name
+        ? ` value=${JSON.stringify(valText.slice(0, 120))}`
         : '';
     const descStr =
       description.length > 0 && description !== name
@@ -178,31 +289,53 @@ export function formatAxSnapshot(
     const isEditable =
       editable === true || editable === 'plaintext' || editable === 'richtext';
     const isFocusable = isTruthyProp(getPropValue(node, 'focusable'));
+    const isScrollable = isTruthyProp(getPropValue(node, 'scrollable'));
     const hasBackendId = typeof node.backendDOMNodeId === 'number';
 
-    const isGenericNoise =
-      role === 'generic' && !(isEditable || (isFocusable && hasBackendId));
-    const isDuplicateStaticText =
+    const isNamelessNoise =
+      NAMELESS_NOISE_ROLES.has(role) &&
+      name.length === 0 &&
+      !valStr &&
+      !descStr &&
+      !(isEditable || (isFocusable && hasBackendId) || (isScrollable && hasBackendId));
+    const isDecorativeGraphic =
+      DECORATIVE_GRAPHIC_ROLES.has(role) &&
+      name.length === 0 &&
+      !descStr &&
+      !isFocusable &&
+      !isEditable &&
+      !isScrollable;
+    const isNoisyStaticText =
       role === 'StaticText' &&
-      name.length > 0 &&
-      parentPrintedName.length > 0 &&
-      name === parentPrintedName;
+      (name.length === 0 ||
+        TRIVIAL_STATIC_TEXT_RE.test(name) ||
+        (parentPrintedName.length > 0 &&
+          (name === parentPrintedName ||
+            (COMPACT_TEXT_HOLDER_ROLES.has(parentPrintedRole) &&
+              parentPrintedName.includes(name)))));
+    const isBulletMarker = role === 'ListMarker' && BULLET_MARKER_RE.test(name);
 
     let shouldPrint =
       !node.ignored &&
       role.length > 0 &&
       !SKIPPED_ROLES.has(role) &&
-      !isGenericNoise &&
-      !isDuplicateStaticText &&
-      (name.length > 0 || hasBackendId);
+      !isNamelessNoise &&
+      !isDecorativeGraphic &&
+      !isNoisyStaticText &&
+      !isBulletMarker &&
+      (name.length > 0 || Boolean(valStr) || Boolean(descStr) || hasBackendId);
 
     if (shouldPrint && interactiveOnly) {
       shouldPrint =
-        INTERACTIVE_OR_ANCHOR_ROLES.has(role) || isEditable || isFocusable;
+        INTERACTIVE_OR_ANCHOR_ROLES.has(role) ||
+        isEditable ||
+        isFocusable ||
+        (isScrollable && hasBackendId);
     }
 
     let nextDepth = depth;
     let nextParentName = parentPrintedName;
+    let nextParentRole = parentPrintedRole;
     if (shouldPrint) {
       let refBadge = '';
       if (hasBackendId) {
@@ -217,16 +350,17 @@ export function formatAxSnapshot(
       lines.push(`${indent}${refBadge}${role}${labelPart}${valStr}${descStr}${flagsStr}`);
       nextDepth = depth + 1;
       nextParentName = name || parentPrintedName;
+      nextParentRole = role;
     }
 
     for (const childId of node.childIds ?? []) {
       if (lines.length >= maxNodes) break;
-      visit(childId, nextDepth, nextParentName);
+      visit(childId, nextDepth, nextParentName, nextParentRole);
     }
   };
 
   if (nodes[0]?.nodeId) {
-    visit(nodes[0].nodeId, 0, '');
+    visit(nodes[0].nodeId, 0, '', '');
   }
 
   return { text: lines.join('\n'), refMap };
@@ -518,6 +652,100 @@ export function planOrganicTypingSteps(line: string): OrganicTypingStep[] {
     steps.push({ text: piece, delayMs: Math.max(10, delayMs) });
   }
   return steps;
+}
+
+/**
+ * Computes a safe CSS viewport wheel coordinate inside the visible intersection of
+ * a container's bounding box and the viewport, avoiding right-edge scrollbar tracks.
+ */
+export function clampPointToViewportRect(
+  rect: RectLike,
+  viewport: ViewportBounds
+): { x: number; y: number } | null {
+  if (
+    !rect ||
+    !viewport ||
+    !(viewport.width > 0) ||
+    !(viewport.height > 0) ||
+    !(rect.width > 0) ||
+    !(rect.height > 0)
+  ) {
+    return null;
+  }
+  const visLeft = Math.max(0, rect.left);
+  const visRight = Math.min(viewport.width, rect.right);
+  const visTop = Math.max(0, rect.top);
+  const visBottom = Math.min(viewport.height, rect.bottom);
+  const visW = visRight - visLeft;
+  const visH = visBottom - visTop;
+  if (visW <= 1 || visH <= 1) {
+    return null;
+  }
+  const safeRight = visW > 32 ? visRight - 18 : visRight;
+  const x = Math.round((visLeft + safeRight) / 2);
+  const y = Math.round((visTop + visBottom) / 2);
+  return {
+    x: Math.max(0, Math.min(Math.round(viewport.width) - 1, x)),
+    y: Math.max(0, Math.min(Math.round(viewport.height) - 1, y)),
+  };
+}
+
+/**
+ * Checks whether a scroll container still has scrollable room in the given direction.
+ */
+export function canScrollContainerInDirection(
+  metrics: ScrollContainerMetrics,
+  direction: string
+): boolean {
+  const tol = 1;
+  if (direction === 'down') {
+    return metrics.scrollTop + metrics.clientHeight < metrics.scrollHeight - tol;
+  }
+  if (direction === 'up') {
+    return metrics.scrollTop > tol;
+  }
+  if (direction === 'right') {
+    return metrics.scrollLeft + metrics.clientWidth < metrics.scrollWidth - tol;
+  }
+  if (direction === 'left') {
+    return metrics.scrollLeft > tol;
+  }
+  return false;
+}
+
+/**
+ * Normalizes scroll container metrics with boundary flags (atTop/atBottom/atLeft/atRight).
+ */
+export function summarizeScrollState(metrics: ScrollContainerMetrics): {
+  scrollLeft: number;
+  scrollTop: number;
+  scrollWidth: number;
+  scrollHeight: number;
+  clientWidth: number;
+  clientHeight: number;
+  atTop: boolean;
+  atBottom: boolean;
+  atLeft: boolean;
+  atRight: boolean;
+} {
+  const scrollLeft = Math.round(metrics.scrollLeft);
+  const scrollTop = Math.round(metrics.scrollTop);
+  const scrollWidth = Math.round(metrics.scrollWidth);
+  const scrollHeight = Math.round(metrics.scrollHeight);
+  const clientWidth = Math.round(metrics.clientWidth);
+  const clientHeight = Math.round(metrics.clientHeight);
+  return {
+    scrollLeft,
+    scrollTop,
+    scrollWidth,
+    scrollHeight,
+    clientWidth,
+    clientHeight,
+    atTop: scrollTop <= 1,
+    atBottom: scrollTop + clientHeight >= scrollHeight - 1,
+    atLeft: scrollLeft <= 1,
+    atRight: scrollLeft + clientWidth >= scrollWidth - 1,
+  };
 }
 
 /**
