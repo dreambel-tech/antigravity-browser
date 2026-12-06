@@ -1,6 +1,7 @@
 import { STORAGE_TOKEN_KEY } from '../shared/messages';
 import {
   BrowserControlError,
+  cancelBrowserToolRequest,
   detachAllDebuggers,
   emergencyStopAll,
   executeBrowserTool,
@@ -9,13 +10,31 @@ import {
 const HUB_HTTP_URL = 'http://127.0.0.1:18792';
 const HUB_WS_URL = 'ws://127.0.0.1:18792/ws/extension';
 const RECONNECT_DELAY_MS = 3000;
+export const WS_CLOSE_UNAUTHORIZED = 4001;
+export const WS_CLOSE_REPLACED = 4009;
 
 let socket: WebSocket | null = null;
 let bridgeConnected = false;
 let paired = false;
+let connectionSuperseded = false;
 let activeAction: string | null = null;
+let activeActionListener: ((label: string | null) => void) | null = null;
 let connectInFlight: Promise<void> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+function setActiveAction(next: string | null): void {
+  if (activeAction === next) {
+    return;
+  }
+  activeAction = next;
+  activeActionListener?.(next);
+}
+
+export function setActiveActionListener(
+  listener: ((label: string | null) => void) | null
+): void {
+  activeActionListener = listener;
+}
 
 function clearReconnectTimer(): void {
   if (reconnectTimer !== null) {
@@ -25,7 +44,7 @@ function clearReconnectTimer(): void {
 }
 
 function scheduleReconnect(): void {
-  if (!paired || reconnectTimer !== null) {
+  if (!paired || connectionSuperseded || reconnectTimer !== null) {
     return;
   }
   reconnectTimer = setTimeout(() => {
@@ -53,9 +72,10 @@ async function clearStoredToken(): Promise<void> {
 export function getBridgeConnectionState(): {
   bridgeConnected: boolean;
   paired: boolean;
+  connectionSuperseded: boolean;
   activeAction: string | null;
 } {
-  return { bridgeConnected, paired, activeAction };
+  return { bridgeConnected, paired, connectionSuperseded, activeAction };
 }
 
 export async function refreshPairingState(): Promise<void> {
@@ -79,14 +99,15 @@ export async function pairWithCode(code: string): Promise<void> {
     throw new Error(payload.message ?? 'Pairing failed');
   }
   await saveStoredToken(payload.token);
-  await connectToBridge();
+  await connectToBridge({ force: true });
 }
 
 export async function unpairBridge(): Promise<void> {
   clearReconnectTimer();
   await clearStoredToken();
   bridgeConnected = false;
-  activeAction = null;
+  connectionSuperseded = false;
+  setActiveAction(null);
   if (socket) {
     socket.close(1000, 'User unpaired');
     socket = null;
@@ -94,16 +115,26 @@ export async function unpairBridge(): Promise<void> {
 }
 
 export function notifyUserTakeover(): void {
-  activeAction = null;
+  setActiveAction(null);
   if (socket && socket.readyState === WebSocket.OPEN) {
     socket.send(JSON.stringify({ type: 'user_takeover' }));
   }
 }
 
-export async function connectToBridge(): Promise<void> {
+export async function connectToBridge(
+  options: { force?: boolean } = {}
+): Promise<void> {
   const token = await loadStoredToken();
   paired = Boolean(token);
   if (!token) {
+    bridgeConnected = false;
+    connectionSuperseded = false;
+    return;
+  }
+
+  if (options.force) {
+    connectionSuperseded = false;
+  } else if (connectionSuperseded) {
     bridgeConnected = false;
     return;
   }
@@ -147,6 +178,7 @@ export async function connectToBridge(): Promise<void> {
 
         if (msg.type === 'auth_ok') {
           clearReconnectTimer();
+          connectionSuperseded = false;
           bridgeConnected = true;
           finish();
           return;
@@ -160,14 +192,24 @@ export async function connectToBridge(): Promise<void> {
         }
 
         if (msg.type === 'emergency_stop') {
-          activeAction = null;
+          setActiveAction(null);
           void emergencyStopAll();
           return;
         }
 
         if (msg.type === 'turn_finished') {
-          activeAction = null;
+          setActiveAction(null);
           void detachAllDebuggers();
+          return;
+        }
+
+        if (msg.type === 'tool_cancel' && typeof msg.requestId === 'string') {
+          const reason =
+            typeof msg.reason === 'string' && msg.reason.length > 0
+              ? msg.reason
+              : 'TIMEOUT';
+          cancelBrowserToolRequest(msg.requestId, reason);
+          setActiveAction(null);
           return;
         }
 
@@ -183,9 +225,14 @@ export async function connectToBridge(): Promise<void> {
               ? (msg.args as Record<string, unknown>)
               : {};
 
-          void executeBrowserTool(tool, args, (label) => {
-            activeAction = label;
-          })
+          void executeBrowserTool(
+            tool,
+            args,
+            (label) => {
+              setActiveAction(label);
+            },
+            requestId
+          )
             .then(({ data, origin }) => {
               if (ws.readyState === WebSocket.OPEN) {
                 ws.send(
@@ -222,11 +269,17 @@ export async function connectToBridge(): Promise<void> {
         if (socket === ws) {
           socket = null;
           bridgeConnected = false;
-          activeAction = null;
+          setActiveAction(null);
         }
-        if (event.code === 4001) {
+        if (event.code === WS_CLOSE_UNAUTHORIZED) {
+          connectionSuperseded = false;
           clearReconnectTimer();
           void clearStoredToken();
+        } else if (event.code === WS_CLOSE_REPLACED) {
+          // Another Chrome profile/instance authenticated with this token.
+          // Pause passive reconnects until the user explicitly reconnects to avoid a ping-pong loop.
+          connectionSuperseded = true;
+          clearReconnectTimer();
         } else {
           scheduleReconnect();
         }
@@ -236,7 +289,7 @@ export async function connectToBridge(): Promise<void> {
       ws.addEventListener('error', () => {
         if (socket === ws) {
           bridgeConnected = false;
-          activeAction = null;
+          setActiveAction(null);
         }
         scheduleReconnect();
         finish();

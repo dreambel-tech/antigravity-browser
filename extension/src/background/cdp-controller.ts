@@ -14,7 +14,7 @@ import {
 import {
   TAB_GROUP_TITLE,
   ensureAntigravityTabGroup,
-  findAntigravityGroup,
+  getAntigravitySharedTabs,
   isTabInAntigravityGroup,
 } from './tab-group';
 
@@ -63,18 +63,37 @@ export type AccessRequestHandler = (
   signal: AbortSignal
 ) => Promise<{ data: unknown; origin: string | null }>;
 
+export type TargetWindowResolution =
+  | { approved: true; windowId?: number }
+  | { approved: false; reason: string; message: string };
+
+export type TargetWindowResolver = (
+  options: {
+    url: string;
+    origin: string;
+    requestedWindowId?: number;
+  },
+  signal: AbortSignal
+) => Promise<TargetWindowResolution>;
+
 const attachedTabs = new Set<number>();
 const tabRefs = new Map<number, Map<string, number>>();
 const consoleLogs = new Map<number, ConsoleLogEntry[]>();
 const networkLogs = new Map<number, NetworkRequestEntry[]>();
 const activeAborts = new Set<AbortController>();
+const requestAborts = new Map<string, AbortController>();
 const idleDetachTimers = new Map<number, ReturnType<typeof setTimeout>>();
 
 let listenersRegistered = false;
 let accessRequestHandler: AccessRequestHandler | null = null;
+let targetWindowResolver: TargetWindowResolver | null = null;
 
 export function setAccessRequestHandler(handler: AccessRequestHandler | null): void {
   accessRequestHandler = handler;
+}
+
+export function setTargetWindowResolver(resolver: TargetWindowResolver | null): void {
+  targetWindowResolver = resolver;
 }
 
 function clearIdleDetachTimer(tabId: number): void {
@@ -338,39 +357,54 @@ async function sendOverlayAction(
 }
 
 function getActionLabel(tool: string): string {
-  switch (tool) {
-    case 'browser_screenshot':
-      return t('overlay.takingScreenshot');
-    case 'browser_wait':
-      return t('overlay.waiting');
-    case 'browser_request_access':
-      return t('overlay.requestingAccess');
-    case 'browser_click':
-    case 'browser_hover':
-    case 'browser_type':
-    case 'browser_press_key':
-    case 'browser_select':
-    case 'browser_scroll':
-    case 'browser_navigate':
-      return t('overlay.actingOnPage');
-    default:
-      return t('overlay.readingPage');
+  if (tool === 'browser_request_access') {
+    return t('overlay.requestingAccess');
   }
+  return t('overlay.agentActiveInTab');
 }
 
-function createAbortableSignal(): { controller: AbortController; cleanup: () => void } {
+function createAbortableSignal(requestId?: string): {
+  controller: AbortController;
+  cleanup: () => void;
+} {
   const controller = new AbortController();
   activeAborts.add(controller);
+  if (requestId) {
+    requestAborts.set(requestId, controller);
+  }
   return {
     controller,
     cleanup: () => {
       activeAborts.delete(controller);
+      if (requestId && requestAborts.get(requestId) === controller) {
+        requestAborts.delete(requestId);
+      }
     },
   };
 }
 
+export function cancelBrowserToolRequest(
+  requestId: string,
+  reason = 'TIMEOUT'
+): boolean {
+  const controller = requestAborts.get(requestId);
+  if (!controller) {
+    return false;
+  }
+  requestAborts.delete(requestId);
+  activeAborts.delete(controller);
+  controller.abort(reason);
+  return true;
+}
+
 function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) {
+    if (signal.reason === 'TIMEOUT') {
+      throw new BrowserControlError(
+        'TIMEOUT',
+        'Browser tool request timed out.'
+      );
+    }
     throw new BrowserControlError(
       'USER_TAKEOVER',
       'User stopped automation and took over control.'
@@ -916,6 +950,7 @@ export function registerCdpListeners(): void {
 }
 
 export async function emergencyStopAll(): Promise<void> {
+  requestAborts.clear();
   for (const controller of [...activeAborts]) {
     controller.abort();
     activeAborts.delete(controller);
@@ -923,37 +958,41 @@ export async function emergencyStopAll(): Promise<void> {
 
   await Promise.all([...attachedTabs].map((tabId) => detachDebugger(tabId)));
 
-  const group = await findAntigravityGroup();
-  if (group) {
-    const groupTabs = await chrome.tabs.query({ groupId: group.id });
-    await Promise.all(
-      groupTabs.map((tab) => (tab.id !== undefined ? hideOverlay(tab.id) : Promise.resolve()))
-    );
-  }
+  const { tabs: groupTabs } = await getAntigravitySharedTabs();
+  await Promise.all(
+    groupTabs.map((tab) =>
+      tab.id !== undefined ? hideOverlay(tab.id) : Promise.resolve()
+    )
+  );
 }
 
 export async function executeBrowserTool(
   tool: string,
   args: Record<string, unknown>,
-  onActivity?: (label: string | null) => void
+  onActivity?: (label: string | null) => void,
+  requestId?: string
 ): Promise<{ data: unknown; origin: string | null }> {
-  const { controller, cleanup } = createAbortableSignal();
+  const { controller, cleanup } = createAbortableSignal(requestId);
   const label = getActionLabel(tool);
   let targetTabForOverlay: number | null = null;
-  onActivity?.(label);
+  if (tool !== 'browser_list_tabs') {
+    onActivity?.(label);
+  }
 
   try {
     if (tool === 'browser_list_tabs') {
-      const group = await findAntigravityGroup();
-      if (!group) {
-        return { data: { tabs: [], groupId: null }, origin: null };
+      const { groups, tabs } = await getAntigravitySharedTabs();
+      if (groups.length === 0) {
+        return { data: { tabs: [], groupId: null, groupIds: [] }, origin: null };
       }
-      const tabs = await chrome.tabs.query({ groupId: group.id });
       return {
         data: {
-          groupId: group.id,
+          groupId: groups[0].id,
+          groupIds: groups.map((group) => group.id),
           tabs: tabs.map((tab) => ({
             tabId: tab.id,
+            windowId: tab.windowId,
+            groupId: tab.groupId,
             title: tab.title ?? '',
             url: tab.url ?? '',
             active: tab.active,
@@ -985,8 +1024,44 @@ export async function executeBrowserTool(
         typeof args.timeoutMs === 'number' && args.timeoutMs >= 500
           ? Math.min(args.timeoutMs, 30_000)
           : 12_000;
+      const requestedWindowId =
+        typeof args.windowId === 'number' &&
+        Number.isInteger(args.windowId) &&
+        args.windowId > 0
+          ? args.windowId
+          : undefined;
 
-      const created = await chrome.tabs.create({ url, active });
+      let targetWindowId = requestedWindowId;
+      if (targetWindowResolver) {
+        const resolution = await targetWindowResolver(
+          { url, origin: check.origin, requestedWindowId },
+          controller.signal
+        );
+        if (!resolution.approved) {
+          if (resolution.reason === 'USER_TAKEOVER') {
+            throw new BrowserControlError(
+              'USER_TAKEOVER',
+              'User stopped automation and took over control.'
+            );
+          }
+          return {
+            data: {
+              opened: false,
+              approved: false,
+              reason: resolution.reason,
+              message: resolution.message,
+            },
+            origin: null,
+          };
+        }
+        targetWindowId = resolution.windowId;
+      }
+
+      const createProps: chrome.tabs.CreateProperties = { url, active };
+      if (targetWindowId !== undefined) {
+        createProps.windowId = targetWindowId;
+      }
+      const created = await chrome.tabs.create(createProps);
       if (created.id === undefined) {
         throw new BrowserControlError('TAB_CREATE_FAILED', 'Chromium did not return a tab ID.');
       }
@@ -1018,6 +1093,7 @@ export async function executeBrowserTool(
       return {
         data: {
           tabId: created.id,
+          windowId: finalTab.windowId,
           url: finalUrl,
           title: finalTab.title ?? '',
           origin: finalOrigin,

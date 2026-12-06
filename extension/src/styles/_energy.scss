@@ -11,25 +11,19 @@
 
 .en-lit {
   position: relative;
-  --lit-conic: conic-gradient(
-    from var(--en-angle),
-    transparent 0deg 200deg,
+  --lit-stops: transparent 0deg 200deg,
     oklch(0.58 0.24 278) 255deg,
     oklch(0.74 0.17 240) 310deg,
     oklch(0.92 0.08 215) 342deg,
-    transparent 360deg
-  );
+    transparent 360deg;
 }
 
 .en-lit--blue {
-  --lit-conic: conic-gradient(
-    from var(--en-angle),
-    transparent 0deg 215deg,
+  --lit-stops: transparent 0deg 215deg,
     oklch(0.62 0.19 262) 270deg,
     oklch(0.78 0.14 235) 320deg,
     oklch(0.92 0.07 215) 346deg,
-    transparent 360deg
-  );
+    transparent 360deg;
 }
 
 .en-lit__glow {
@@ -42,7 +36,7 @@
     position: absolute;
     inset: 0;
     border-radius: inherit;
-    background: var(--lit-conic);
+    background: conic-gradient(from var(--en-angle), var(--lit-stops));
     filter: blur(8px);
     opacity: 0.34;
     mix-blend-mode: var(--blend-light);
@@ -59,7 +53,7 @@
     inset: 0;
     border-radius: inherit;
     padding: 1.5px;
-    background: var(--lit-conic);
+    background: conic-gradient(from var(--en-angle), var(--lit-stops));
     pointer-events: none;
     animation: en-orbit 2.6s linear infinite;
     -webkit-mask:
@@ -129,13 +123,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .en-lit,
-  .en-lit--blue {
-    --en-angle: 225deg;
-  }
-
   .en-lit__glow i,
   .en-rim::before {
+    --en-angle: 225deg;
     animation: none;
   }
 }

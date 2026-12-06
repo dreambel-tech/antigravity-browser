@@ -17,7 +17,7 @@ export const MCP_TOOLS = [
   {
     name: 'browser_list_tabs',
     description:
-      'List all tabs currently shared inside the Antigravity Chrome Tab Group (id, title, url, active state).',
+      'List all tabs currently shared inside the Antigravity Chrome Tab Group across all open windows (tabId, windowId, groupId, title, url, active state).',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -27,7 +27,7 @@ export const MCP_TOOLS = [
   {
     name: 'browser_request_access',
     description:
-      'Ask the user in Chromium for explicit permission to share their currently active HTTP(S) tab into the Antigravity Tab Group. Never exposes unshared tab details unless the user approves.',
+      'Ask the user in Chromium for explicit permission to share their active HTTP(S) tab into the Antigravity Tab Group. When multiple Chromium windows are open, prompts in candidate windows so the user can confirm which window to share. Never exposes unshared tab details unless the user approves.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -37,12 +37,18 @@ export const MCP_TOOLS = [
           description:
             'Optional short explanation shown in the Allow/Deny prompt inside Chromium.',
         },
+        windowId: {
+          type: 'integer',
+          minimum: 1,
+          description:
+            'Optional Chromium window ID when targeting a specific already-known window.',
+        },
         timeoutMs: {
           type: 'integer',
           minimum: 5000,
           maximum: 120000,
           description:
-            'Maximum time in milliseconds to wait for the user decision (default 60000).',
+            'Maximum time in milliseconds to wait for the user decision (default 120000).',
         },
       },
       additionalProperties: false,
@@ -51,7 +57,7 @@ export const MCP_TOOLS = [
   {
     name: 'browser_open_tab',
     description:
-      'Open a new http/https URL in a background tab automatically placed inside the isolated Antigravity Tab Group without stealing focus by default, and wait for initial load.',
+      'Open a new http/https URL in a background tab automatically placed inside the isolated Antigravity Tab Group without stealing focus by default, and wait for initial load. When multiple Chromium windows are open without an unambiguous target group, asks the user in Chromium to confirm the target window first.',
     inputSchema: {
       type: 'object',
       required: ['url'],
@@ -64,6 +70,12 @@ export const MCP_TOOLS = [
           type: 'boolean',
           description:
             'Focus the newly created tab immediately when true (default false so the user is not interrupted).',
+        },
+        windowId: {
+          type: 'integer',
+          minimum: 1,
+          description:
+            'Optional Chromium window ID in which to open the tab (e.g. from browser_list_tabs).',
         },
         waitForLoad: {
           type: 'boolean',

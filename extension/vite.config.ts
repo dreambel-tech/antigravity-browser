@@ -12,6 +12,7 @@ export default defineConfig({
       input: {
         sidepanel: fileURLToPath(new URL('./sidepanel.html', import.meta.url)),
         popup: fileURLToPath(new URL('./popup.html', import.meta.url)),
+        confirm: fileURLToPath(new URL('./confirm.html', import.meta.url)),
         background: fileURLToPath(
           new URL('./src/background/service-worker.ts', import.meta.url)
         ),

@@ -33,7 +33,9 @@ export type MaterialSymbolName =
   | 'check_box_outline_blank'
   | 'indeterminate_check_box'
   | 'forum'
-  | 'call_split';
+  | 'call_split'
+  | 'open_in_new'
+  | 'warning';
 
 export interface IconProps {
   name: MaterialSymbolName;

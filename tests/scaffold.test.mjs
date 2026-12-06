@@ -82,6 +82,12 @@ test('MCP_TOOLS exposes all 18 expected tool schemas and timeout scaling', () =>
 
   const openTabTool = MCP_TOOLS.find((t) => t.name === 'browser_open_tab');
   assert.ok(openTabTool.inputSchema.properties.active);
+  assert.ok(openTabTool.inputSchema.properties.windowId);
+
+  const requestAccessTool = MCP_TOOLS.find(
+    (t) => t.name === 'browser_request_access'
+  );
+  assert.ok(requestAccessTool.inputSchema.properties.windowId);
 
   const clickTool = MCP_TOOLS.find((t) => t.name === 'browser_click');
   assert.deepEqual(clickTool.inputSchema.required, ['tabId']);
@@ -97,10 +103,15 @@ test('MCP_TOOLS exposes all 18 expected tool schemas and timeout scaling', () =>
   assert.ok(waitTool.inputSchema.properties.urlIncludes);
 
   assert.equal(computeToolBridgeTimeoutMs('browser_click', {}), 30_000);
-  assert.equal(computeToolBridgeTimeoutMs('browser_request_access', {}), 65_000);
+  assert.equal(computeToolBridgeTimeoutMs('browser_request_access', {}), 125_000);
   assert.equal(
     computeToolBridgeTimeoutMs('browser_request_access', { timeoutMs: 90_000 }),
     95_000
+  );
+  assert.equal(computeToolBridgeTimeoutMs('browser_open_tab', {}), 137_000);
+  assert.equal(
+    computeToolBridgeTimeoutMs('browser_open_tab', { timeoutMs: 30_000 }),
+    155_000
   );
   assert.equal(
     computeToolBridgeTimeoutMs('browser_wait', { timeoutMs: 30_000 }),

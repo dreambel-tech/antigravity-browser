@@ -80,6 +80,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [isBusy, setIsBusy] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [pendingNewConversation, setPendingNewConversation] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
   const [historyFilter, setHistoryFilter] =
     useState<ConversationFilterSource>('all');
@@ -233,6 +234,20 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
               ...prev,
               pendingAccessRequest: msg.request,
             }));
+          } else if (msg.type === 'ACTIVE_ACTION_UPDATED') {
+            setStatus((prev) => ({
+              ...prev,
+              activeAction: msg.activeAction,
+            }));
+            if (msg.activeAction === null) {
+              void refreshStatus();
+            }
+          } else if (msg.type === 'START_NEW_CONVERSATION') {
+            setIsHistoryOpen(false);
+            setConfirmDeleteActive(false);
+            setIsForkUnlocked(false);
+            setPendingNewConversation(true);
+            void refreshStatus();
           }
         });
         nextPort.onDisconnect.addListener(() => {
@@ -320,15 +335,27 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   }, [chat.activeConversationId, chat.isReadOnly]);
 
   useEffect(() => {
+    if (!pendingNewConversation || !chat.wsConnected) {
+      return;
+    }
+    setPendingNewConversation(false);
+    chat.startNewConversation();
+    void refreshStatus();
+  }, [chat.startNewConversation, chat.wsConnected, pendingNewConversation, refreshStatus]);
+
+  useEffect(() => {
     if (chat.hubExtensionConnected === null) return;
-    setStatus((prev) =>
-      prev.bridgeConnected === chat.hubExtensionConnected
+    setStatus((prev) => {
+      if (prev.connectionSuperseded) {
+        return prev;
+      }
+      return prev.bridgeConnected === chat.hubExtensionConnected
         ? prev
         : {
             ...prev,
             bridgeConnected: chat.hubExtensionConnected ?? prev.bridgeConnected,
-          }
-    );
+          };
+    });
   }, [chat.hubExtensionConnected]);
 
   const handleToggleActiveTabShare = async () => {

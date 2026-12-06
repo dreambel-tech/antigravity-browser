@@ -6,6 +6,7 @@ import type {
   PendingAccessRequest,
   RegionCaptureRect,
   SidePanelPortMessage,
+  WindowConfirmationPayload,
 } from '../shared/messages';
 import { isUrlAllowed } from '../shared/url-guard';
 import {
@@ -14,32 +15,44 @@ import {
   notifyUserTakeover,
   pairWithCode,
   refreshPairingState,
+  setActiveActionListener,
   unpairBridge,
 } from './bridge-client';
 import {
   BrowserControlError,
+  type TargetWindowResolution,
   emergencyStopAll,
   registerCdpListeners,
   releaseTabControl,
   setAccessRequestHandler,
+  setTargetWindowResolver,
 } from './cdp-controller';
 import {
   ensureAntigravityTabGroup,
-  findAntigravityGroup,
+  findAntigravityGroups,
+  getAntigravitySharedTabs,
   isTabInAntigravityGroup,
   unshareAllTabs,
   unshareTab,
 } from './tab-group';
+import {
+  type WindowCandidateSummary,
+  buildWindowCandidateSummaries,
+  decideAccessRequestWindowStrategy,
+  decideOpenTabWindowStrategy,
+} from './window-selection';
 
 const WATCHDOG_ALARM_NAME = 'antigravity-bridge-watchdog';
 const SIDE_PANEL_PORT_NAME = 'antigravity-sidepanel';
 const SIDE_PANEL_CLOSE_DEBOUNCE_MS = 120;
+const WINDOW_CONFIRM_TIMEOUT_MS = 120_000;
 const MAX_SELECTION_CHARS = 8000;
 const MAX_CAPTURE_EDGE = 1600;
 
 const activeSidePanelPorts = new Set<chrome.runtime.Port>();
 const trackedSelectionTabIds = new Set<number>();
 let sidePanelCloseTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingSidePanelNewConversationUntil = 0;
 
 interface PendingAccessState {
   requestId: string;
@@ -51,7 +64,26 @@ interface PendingAccessState {
   resolve: (decision: { approved: boolean; reason?: string }) => void;
 }
 
+interface PendingWindowConfirmationEntry {
+  candidate: WindowCandidateSummary;
+  payload: WindowConfirmationPayload;
+  confirmTabId: number | null;
+}
+
+interface PendingWindowConfirmationState {
+  requestId: string;
+  mode: 'open_tab' | 'request_access';
+  entriesByWindowId: Map<number, PendingWindowConfirmationEntry>;
+  confirmTabIds: Set<number>;
+  resolve: (decision: {
+    approved: boolean;
+    windowId?: number;
+    reason?: string;
+  }) => void;
+}
+
 let pendingAccessState: PendingAccessState | null = null;
+let pendingWindowConfirmation: PendingWindowConfirmationState | null = null;
 
 function toPendingAccessRequest(
   state: PendingAccessState | null
@@ -77,6 +109,10 @@ function setAccessBadge(active: boolean): void {
   }
 }
 
+function syncAccessBadge(): void {
+  setAccessBadge(Boolean(pendingAccessState || pendingWindowConfirmation));
+}
+
 function resolvePendingAccess(
   requestId: string,
   approved: boolean,
@@ -88,6 +124,285 @@ function resolvePendingAccess(
   const target = pendingAccessState;
   target.resolve({ approved, reason: reasonCode });
   return true;
+}
+
+function resolvePendingWindowConfirmation(
+  requestId: string,
+  windowId: number,
+  approved: boolean,
+  reasonCode?: string
+): boolean {
+  if (
+    !pendingWindowConfirmation ||
+    pendingWindowConfirmation.requestId !== requestId
+  ) {
+    return false;
+  }
+  const entry = pendingWindowConfirmation.entriesByWindowId.get(windowId);
+  if (!entry) {
+    return false;
+  }
+  if (
+    approved &&
+    entry.payload.mode === 'request_access' &&
+    !entry.payload.targetTabShareable
+  ) {
+    return false;
+  }
+  const target = pendingWindowConfirmation;
+  if (approved) {
+    pendingSidePanelNewConversationUntil = Date.now() + 8_000;
+    if (activeSidePanelPorts.size > 0) {
+      broadcastToSidePanelPorts({ type: 'START_NEW_CONVERSATION' });
+    }
+  }
+  target.resolve({
+    approved,
+    windowId: approved ? windowId : undefined,
+    reason: reasonCode,
+  });
+  return true;
+}
+
+async function collectNormalWindowCandidates(): Promise<WindowCandidateSummary[]> {
+  const [windows, groups] = await Promise.all([
+    chrome.windows.getAll({ windowTypes: ['normal'], populate: true }),
+    findAntigravityGroups(),
+  ]);
+  return buildWindowCandidateSummaries(windows, groups, isUrlAllowed);
+}
+
+async function promptForWindowConfirmation(
+  options: {
+    mode: 'open_tab' | 'request_access';
+    candidates: WindowCandidateSummary[];
+    targetUrl: string | null;
+    targetOrigin: string | null;
+    reason: string | null;
+    timeoutMs: number;
+  },
+  signal: AbortSignal
+): Promise<{ approved: boolean; windowId?: number; reason?: string }> {
+  if (pendingWindowConfirmation) {
+    pendingWindowConfirmation.resolve({ approved: false, reason: 'SUPERSEDED' });
+    pendingWindowConfirmation = null;
+  }
+
+  const requestId = crypto.randomUUID();
+  const requestedAt = new Date().toISOString();
+  const entriesByWindowId = new Map<number, PendingWindowConfirmationEntry>();
+  const confirmTabIds = new Set<number>();
+
+  options.candidates.forEach((candidate, index) => {
+    const payload: WindowConfirmationPayload = {
+      requestId,
+      mode: options.mode,
+      windowId: candidate.windowId,
+      windowIndex: index + 1,
+      windowCount: options.candidates.length,
+      targetUrl: options.mode === 'open_tab' ? options.targetUrl : null,
+      targetOrigin:
+        options.mode === 'open_tab'
+          ? options.targetOrigin
+          : candidate.activeTabOrigin,
+      targetTabTitle:
+        options.mode === 'request_access' ? candidate.activeTabTitle : null,
+      targetTabShareable:
+        options.mode === 'open_tab' ? true : candidate.activeTabShareable,
+      targetTabAlreadyShared:
+        options.mode === 'request_access'
+          ? candidate.activeTabAlreadyShared
+          : false,
+      reason: options.reason,
+      hasAntigravityGroup: candidate.hasAntigravityGroup,
+      sharedTabCount: candidate.sharedTabCount,
+      requestedAt,
+    };
+    entriesByWindowId.set(candidate.windowId, {
+      candidate,
+      payload,
+      confirmTabId: null,
+    });
+  });
+
+  return new Promise<{ approved: boolean; windowId?: number; reason?: string }>(
+    (resolve) => {
+      let settled = false;
+      let tabsCreationFinished = false;
+
+      const finish = (result: {
+        approved: boolean;
+        windowId?: number;
+        reason?: string;
+      }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        chrome.tabs.onRemoved.removeListener(onTabRemoved);
+        chrome.windows.onRemoved.removeListener(onWindowRemoved);
+        signal.removeEventListener('abort', onAbort);
+        if (pendingWindowConfirmation?.requestId === requestId) {
+          pendingWindowConfirmation = null;
+        }
+        syncAccessBadge();
+
+        const tabsToClose = [...confirmTabIds];
+        confirmTabIds.clear();
+        void Promise.all(
+          tabsToClose.map((tabId) => chrome.tabs.remove(tabId).catch(() => {}))
+        ).finally(() => {
+          resolve(result);
+        });
+      };
+
+      const onTabRemoved = (removedTabId: number) => {
+        if (!confirmTabIds.has(removedTabId)) {
+          return;
+        }
+        confirmTabIds.delete(removedTabId);
+        for (const entry of entriesByWindowId.values()) {
+          if (entry.confirmTabId === removedTabId) {
+            entry.confirmTabId = null;
+          }
+        }
+        if (tabsCreationFinished && confirmTabIds.size === 0) {
+          finish({ approved: false, reason: 'USER_DENIED' });
+        }
+      };
+
+      const onWindowRemoved = (removedWindowId: number) => {
+        const entry = entriesByWindowId.get(removedWindowId);
+        if (!entry) {
+          return;
+        }
+        if (entry.confirmTabId !== null) {
+          confirmTabIds.delete(entry.confirmTabId);
+          entry.confirmTabId = null;
+        }
+        entriesByWindowId.delete(removedWindowId);
+        if (tabsCreationFinished && confirmTabIds.size === 0) {
+          finish({ approved: false, reason: 'USER_DENIED' });
+        }
+      };
+
+      const onAbort = () => {
+        const abortReason =
+          typeof signal.reason === 'string' && signal.reason.length > 0
+            ? signal.reason
+            : 'USER_TAKEOVER';
+        finish({ approved: false, reason: abortReason });
+      };
+
+      const timer = setTimeout(() => {
+        finish({ approved: false, reason: 'TIMEOUT' });
+      }, options.timeoutMs);
+
+      pendingWindowConfirmation = {
+        requestId,
+        mode: options.mode,
+        entriesByWindowId,
+        confirmTabIds,
+        resolve: finish,
+      };
+
+      chrome.tabs.onRemoved.addListener(onTabRemoved);
+      chrome.windows.onRemoved.addListener(onWindowRemoved);
+      signal.addEventListener('abort', onAbort, { once: true });
+      syncAccessBadge();
+
+      if (signal.aborted) {
+        const abortReason =
+          typeof signal.reason === 'string' && signal.reason.length > 0
+            ? signal.reason
+            : 'USER_TAKEOVER';
+        finish({ approved: false, reason: abortReason });
+        return;
+      }
+
+      void Promise.all(
+        options.candidates.map(async (candidate) => {
+          const confirmUrl = chrome.runtime.getURL(
+            `confirm.html?requestId=${encodeURIComponent(requestId)}&windowId=${candidate.windowId}`
+          );
+          try {
+            const created = await chrome.tabs.create({
+              windowId: candidate.windowId,
+              url: confirmUrl,
+              active: true,
+            });
+            if (created.id === undefined) {
+              return;
+            }
+            if (settled) {
+              void chrome.tabs.remove(created.id).catch(() => {});
+              return;
+            }
+            confirmTabIds.add(created.id);
+            const entry = entriesByWindowId.get(candidate.windowId);
+            if (entry) {
+              entry.confirmTabId = created.id;
+            }
+            void chrome.windows
+              .update(candidate.windowId, { drawAttention: true })
+              .catch(() => {});
+          } catch {
+            // Ignore windows that closed or refused tab creation.
+          }
+        })
+      ).then(() => {
+        tabsCreationFinished = true;
+        if (!settled && confirmTabIds.size === 0) {
+          finish({ approved: false, reason: 'CONFIRM_TAB_FAILED' });
+        }
+      });
+    }
+  );
+}
+
+async function handleResolveTargetWindow(
+  options: {
+    url: string;
+    origin: string;
+    requestedWindowId?: number;
+  },
+  signal: AbortSignal
+): Promise<TargetWindowResolution> {
+  const candidates = await collectNormalWindowCandidates();
+  const strategy = decideOpenTabWindowStrategy(
+    candidates,
+    options.requestedWindowId
+  );
+  if (strategy.kind === 'use') {
+    return { approved: true, windowId: strategy.windowId };
+  }
+
+  const decision = await promptForWindowConfirmation(
+    {
+      mode: 'open_tab',
+      candidates: strategy.candidates,
+      targetUrl: options.url,
+      targetOrigin: options.origin,
+      reason: null,
+      timeoutMs: WINDOW_CONFIRM_TIMEOUT_MS,
+    },
+    signal
+  );
+
+  if (!decision.approved || decision.windowId === undefined) {
+    const reasonCode = decision.reason ?? 'USER_DENIED';
+    return {
+      approved: false,
+      reason: reasonCode,
+      message:
+        reasonCode === 'TIMEOUT'
+          ? 'Timed out waiting for the user to confirm which Chromium window should open the tab.'
+          : reasonCode === 'USER_TAKEOVER'
+            ? 'User stopped automation and took over control.'
+            : 'User canceled opening the tab in Chromium.',
+    };
+  }
+
+  return { approved: true, windowId: decision.windowId };
 }
 
 async function handleBrowserAccessRequest(
@@ -102,9 +417,146 @@ async function handleBrowserAccessRequest(
   const timeoutMs =
     typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs)
       ? Math.min(120_000, Math.max(5_000, Math.round(args.timeoutMs)))
-      : 60_000;
+      : 120_000;
+  const requestedWindowId =
+    typeof args.windowId === 'number' &&
+    Number.isInteger(args.windowId) &&
+    args.windowId > 0
+      ? args.windowId
+      : undefined;
 
-  const activeTab = await queryActiveTab();
+  const candidates = await collectNormalWindowCandidates();
+  const strategy = decideAccessRequestWindowStrategy(
+    candidates,
+    requestedWindowId
+  );
+
+  if (strategy.kind === 'none') {
+    return {
+      data: {
+        approved: false,
+        reason: 'NO_ACTIVE_TAB',
+        message:
+          'No active Chromium tab is open. Use browser_open_tab to open a URL in the Antigravity group.',
+      },
+      origin: null,
+    };
+  }
+
+  if (strategy.kind === 'none_shareable') {
+    return {
+      data: {
+        approved: false,
+        reason: 'ACTIVE_TAB_NOT_SHAREABLE',
+        message:
+          'Active Chromium tabs are browser internal pages or protected domains and cannot be shared. Ask the user to switch to an HTTP(S) tab or use browser_open_tab.',
+      },
+      origin: null,
+    };
+  }
+
+  if (strategy.kind === 'confirm') {
+    const decision = await promptForWindowConfirmation(
+      {
+        mode: 'request_access',
+        candidates: strategy.candidates,
+        targetUrl: null,
+        targetOrigin: null,
+        reason,
+        timeoutMs,
+      },
+      signal
+    );
+
+    if (!decision.approved || decision.windowId === undefined) {
+      if (decision.reason === 'USER_TAKEOVER') {
+        throw new BrowserControlError(
+          'USER_TAKEOVER',
+          'User stopped automation and took over control.'
+        );
+      }
+      const reasonCode = decision.reason ?? 'USER_DENIED';
+      return {
+        data: {
+          approved: false,
+          reason: reasonCode,
+          message:
+            reasonCode === 'TIMEOUT'
+              ? 'Timed out waiting for the user to confirm tab access in Chromium.'
+              : 'User declined sharing an active tab.',
+        },
+        origin: null,
+      };
+    }
+
+    const chosen = strategy.candidates.find(
+      (candidate) => candidate.windowId === decision.windowId
+    );
+    const targetTabId = chosen?.activeTabId ?? null;
+    if (targetTabId === null) {
+      return {
+        data: {
+          approved: false,
+          reason: 'TAB_CLOSED',
+          message: 'The requested tab was closed before approval.',
+        },
+        origin: null,
+      };
+    }
+
+    let latestTab: chrome.tabs.Tab;
+    try {
+      latestTab = await chrome.tabs.get(targetTabId);
+    } catch {
+      return {
+        data: {
+          approved: false,
+          reason: 'TAB_CLOSED',
+          message: 'The requested tab was closed before approval.',
+        },
+        origin: null,
+      };
+    }
+
+    const latestUrl = latestTab.url ?? '';
+    const latestCheck = isUrlAllowed(latestUrl);
+    if (!latestCheck.allowed) {
+      throw new BrowserControlError('URL_BLOCKED', latestCheck.reason);
+    }
+
+    const alreadyShared = await isTabInAntigravityGroup(targetTabId);
+    const groupId = alreadyShared
+      ? latestTab.groupId
+      : await ensureAntigravityTabGroup(targetTabId);
+    await chrome.tabs.update(targetTabId, { active: true }).catch(() => {});
+    void syncSelectionTrackingForActiveTab();
+
+    return {
+      data: {
+        approved: true,
+        alreadyShared,
+        tabId: targetTabId,
+        windowId: latestTab.windowId,
+        title: latestTab.title ?? '',
+        url: latestUrl,
+        origin: latestCheck.origin,
+        groupId,
+      },
+      origin: latestCheck.origin,
+    };
+  }
+
+  let activeTab: chrome.tabs.Tab | null = null;
+  if (strategy.candidate.activeTabId !== null) {
+    try {
+      activeTab = await chrome.tabs.get(strategy.candidate.activeTabId);
+    } catch {
+      activeTab = null;
+    }
+  }
+  if (!activeTab) {
+    activeTab = await queryActiveTab();
+  }
   if (!activeTab?.id) {
     return {
       data: {
@@ -130,6 +582,7 @@ async function handleBrowserAccessRequest(
         approved: true,
         alreadyShared: true,
         tabId,
+        windowId: activeTab.windowId,
         title: activeTab.title ?? '',
         url: tabUrl,
         origin: urlCheck.origin,
@@ -171,7 +624,7 @@ async function handleBrowserAccessRequest(
         if (pendingAccessState?.requestId === requestId) {
           pendingAccessState = null;
         }
-        setAccessBadge(false);
+        syncAccessBadge();
         broadcastToSidePanelPorts({ type: 'ACCESS_REQUEST_UPDATED', request: null });
         void chrome.tabs
           .sendMessage(tabId, {
@@ -189,7 +642,11 @@ async function handleBrowserAccessRequest(
       };
 
       const onAbort = () => {
-        finish({ approved: false, reason: 'USER_TAKEOVER' });
+        const abortReason =
+          typeof signal.reason === 'string' && signal.reason.length > 0
+            ? signal.reason
+            : 'USER_TAKEOVER';
+        finish({ approved: false, reason: abortReason });
       };
 
       const timer = setTimeout(() => {
@@ -209,7 +666,7 @@ async function handleBrowserAccessRequest(
       chrome.tabs.onRemoved.addListener(onRemoved);
       signal.addEventListener('abort', onAbort, { once: true });
 
-      setAccessBadge(true);
+      syncAccessBadge();
       broadcastToSidePanelPorts({
         type: 'ACCESS_REQUEST_UPDATED',
         request: toPendingAccessRequest(pendingAccessState),
@@ -277,6 +734,7 @@ async function handleBrowserAccessRequest(
       approved: true,
       alreadyShared: false,
       tabId,
+      windowId: latestTab.windowId,
       title: latestTab.title ?? '',
       url: latestUrl,
       origin: latestCheck.origin,
@@ -462,7 +920,11 @@ function ensureWatchdogAlarm(): void {
 
 enableSidePanelOnActionClick();
 registerCdpListeners();
+setActiveActionListener((activeAction) => {
+  broadcastToSidePanelPorts({ type: 'ACTIVE_ACTION_UPDATED', activeAction });
+});
 setAccessRequestHandler(handleBrowserAccessRequest);
+setTargetWindowResolver(handleResolveTargetWindow);
 ensureWatchdogAlarm();
 void refreshPairingState().then(() => connectToBridge());
 
@@ -497,6 +959,17 @@ function isRuntimeMessage(value: unknown): value is ExtensionRuntimeMessage {
         typeof (candidate as { requestId?: unknown }).requestId === 'string' &&
         typeof (candidate as { approved?: unknown }).approved === 'boolean'
       );
+    case 'GET_WINDOW_CONFIRMATION':
+      return (
+        typeof (candidate as { requestId?: unknown }).requestId === 'string' &&
+        typeof (candidate as { windowId?: unknown }).windowId === 'number'
+      );
+    case 'RESOLVE_WINDOW_CONFIRMATION':
+      return (
+        typeof (candidate as { requestId?: unknown }).requestId === 'string' &&
+        typeof (candidate as { windowId?: unknown }).windowId === 'number' &&
+        typeof (candidate as { approved?: unknown }).approved === 'boolean'
+      );
     case 'PAGE_SELECTION_CHANGED':
       return typeof (candidate as { text?: unknown }).text === 'string';
     case 'REGION_CAPTURE_SELECTED': {
@@ -522,37 +995,37 @@ function isRuntimeMessage(value: unknown): value is ExtensionRuntimeMessage {
 export async function getExtensionStatus(): Promise<ExtensionStatus> {
   await refreshPairingState();
   let bridge = getBridgeConnectionState();
-  if (bridge.paired && !bridge.bridgeConnected) {
+  if (bridge.paired && !bridge.bridgeConnected && !bridge.connectionSuperseded) {
     await connectToBridge();
     bridge = getBridgeConnectionState();
   }
-  const [group, activeTabs] = await Promise.all([
-    findAntigravityGroup(),
-    chrome.tabs.query({ active: true, currentWindow: true }),
+  const [{ groups, tabs: sharedTabsRaw }, activeTab] = await Promise.all([
+    getAntigravitySharedTabs(),
+    queryActiveTab(),
   ]);
 
-  const sharedTabsRaw = group
-    ? await chrome.tabs.query({ groupId: group.id })
-    : [];
   const sharedTabs = sharedTabsRaw
     .filter((tab): tab is chrome.tabs.Tab & { id: number } => typeof tab.id === 'number')
     .map((tab) => ({
       id: tab.id,
       title: tab.title?.trim() || 'Untitled tab',
       url: tab.url ?? '',
+      windowId: tab.windowId,
     }));
-  const activeTab = activeTabs[0];
+  const groupIds = groups.map((group) => group.id);
   const activeTabShared = Boolean(
-    activeTab && group && activeTab.groupId === group.id
+    activeTab && groups.some((group) => group.id === activeTab.groupId)
   );
 
   return {
     bridgeConnected: bridge.bridgeConnected,
     paired: bridge.paired,
+    connectionSuperseded: bridge.connectionSuperseded,
     sharedTabCount: sharedTabs.length,
     activeTabShared,
     sharedTabs,
-    groupId: group ? group.id : null,
+    groupId: groupIds[0] ?? null,
+    groupIds,
     activeAction: bridge.activeAction,
     pendingAccessRequest: toPendingAccessRequest(pendingAccessState),
   };
@@ -573,10 +1046,7 @@ async function handleShareActiveTab(): Promise<ExtensionStatus> {
 async function handleUnshareTab(tabId?: number): Promise<ExtensionStatus> {
   let targetTabId = tabId;
   if (targetTabId === undefined) {
-    const [activeTab] = await chrome.tabs.query({
-      active: true,
-      currentWindow: true,
-    });
+    const activeTab = await queryActiveTab();
     targetTabId = activeTab?.id;
   }
   if (targetTabId !== undefined) {
@@ -721,6 +1191,16 @@ chrome.runtime.onConnect.addListener((port) => {
       // Ignore transient disconnect.
     }
   }
+  if (Date.now() < pendingSidePanelNewConversationUntil) {
+    pendingSidePanelNewConversationUntil = 0;
+    try {
+      port.postMessage({
+        type: 'START_NEW_CONVERSATION',
+      } satisfies SidePanelPortMessage);
+    } catch {
+      // Ignore transient disconnect.
+    }
+  }
   if (sidePanelCloseTimer !== null) {
     clearTimeout(sidePanelCloseTimer);
     sidePanelCloseTimer = null;
@@ -775,7 +1255,7 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
         await unpairBridge();
         return { ok: true, status: await getExtensionStatus() };
       case 'RECONNECT_BRIDGE':
-        await connectToBridge();
+        await connectToBridge({ force: true });
         return { ok: true, status: await getExtensionStatus() };
       case 'START_REGION_CAPTURE':
         return handleStartRegionCapture();
@@ -794,6 +1274,39 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
         }
         resolvePendingAccess(rawMessage.requestId, rawMessage.approved);
         return { ok: true };
+      }
+      case 'GET_WINDOW_CONFIRMATION': {
+        if (
+          sender.id !== chrome.runtime.id ||
+          !sender.tab?.id ||
+          !pendingWindowConfirmation ||
+          pendingWindowConfirmation.requestId !== rawMessage.requestId ||
+          !pendingWindowConfirmation.confirmTabIds.has(sender.tab.id)
+        ) {
+          return { ok: true, confirmation: null };
+        }
+        const entry = pendingWindowConfirmation.entriesByWindowId.get(
+          rawMessage.windowId
+        );
+        return { ok: true, confirmation: entry?.payload ?? null };
+      }
+      case 'RESOLVE_WINDOW_CONFIRMATION': {
+        if (
+          sender.id !== chrome.runtime.id ||
+          !sender.tab?.id ||
+          !pendingWindowConfirmation ||
+          pendingWindowConfirmation.requestId !== rawMessage.requestId ||
+          !pendingWindowConfirmation.confirmTabIds.has(sender.tab.id) ||
+          sender.tab.windowId !== rawMessage.windowId
+        ) {
+          return { ok: false, error: 'No matching pending window confirmation.' };
+        }
+        const resolved = resolvePendingWindowConfirmation(
+          rawMessage.requestId,
+          rawMessage.windowId,
+          rawMessage.approved
+        );
+        return { ok: resolved };
       }
       case 'PAGE_SELECTION_CHANGED': {
         const senderTab = sender.tab;

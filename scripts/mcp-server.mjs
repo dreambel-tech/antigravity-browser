@@ -507,15 +507,19 @@ export function computeToolBridgeTimeoutMs(toolName, toolArgs) {
     const requested =
       typeof toolArgs.timeoutMs === 'number' && Number.isFinite(toolArgs.timeoutMs)
         ? Math.min(120_000, Math.max(5_000, Math.round(toolArgs.timeoutMs)))
-        : 60_000;
+        : 120_000;
     return requested + 5_000;
   }
 
-  if (
-    toolName === 'browser_wait' ||
-    toolName === 'browser_navigate' ||
-    toolName === 'browser_open_tab'
-  ) {
+  if (toolName === 'browser_open_tab') {
+    const requested =
+      typeof toolArgs.timeoutMs === 'number' && Number.isFinite(toolArgs.timeoutMs)
+        ? Math.min(30_000, Math.max(500, Math.round(toolArgs.timeoutMs)))
+        : 12_000;
+    return Math.min(175_000, 120_000 + requested + 5_000);
+  }
+
+  if (toolName === 'browser_wait' || toolName === 'browser_navigate') {
     const requested =
       typeof toolArgs.timeoutMs === 'number' && Number.isFinite(toolArgs.timeoutMs)
         ? Math.min(30_000, Math.max(500, Math.round(toolArgs.timeoutMs)))

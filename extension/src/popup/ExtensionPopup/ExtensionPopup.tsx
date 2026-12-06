@@ -82,7 +82,9 @@ export function ExtensionPopup({ initialStatus }: ExtensionPopupProps) {
       });
   };
 
-  const handleAction = async (type: 'SHARE_ACTIVE_TAB' | 'EMERGENCY_STOP') => {
+  const handleAction = async (
+    type: 'SHARE_ACTIVE_TAB' | 'EMERGENCY_STOP' | 'RECONNECT_BRIDGE'
+  ) => {
     setActionError(null);
     setIsBusy(true);
     try {
@@ -146,7 +148,9 @@ export function ExtensionPopup({ initialStatus }: ExtensionPopupProps) {
           label={
             status.bridgeConnected
               ? t('status.bridgeConnected')
-              : t('status.bridgeDisconnected')
+              : status.connectionSuperseded
+                ? t('status.connectionSuperseded')
+                : t('status.bridgeDisconnected')
           }
         />
       </header>
@@ -181,6 +185,17 @@ export function ExtensionPopup({ initialStatus }: ExtensionPopupProps) {
             </button>
           </form>
         </section>
+      ) : null}
+
+      {status.paired && status.connectionSuperseded && !status.bridgeConnected ? (
+        <button
+          type="button"
+          className="extension-popup__button extension-popup__button--tonal"
+          onClick={() => void handleAction('RECONNECT_BRIDGE')}
+          disabled={isBusy}
+        >
+          {t('actions.reconnect')}
+        </button>
       ) : null}
 
       {status.pendingAccessRequest ? (

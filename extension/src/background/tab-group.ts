@@ -1,17 +1,53 @@
 export const TAB_GROUP_TITLE = 'Antigravity';
 
 /**
- * Finds the dedicated Antigravity Chrome Tab Group if it exists.
+ * Finds all dedicated Antigravity Chrome Tab Groups (optionally scoped to one window).
  */
-export async function findAntigravityGroup(
+export async function findAntigravityGroups(
   windowId?: number
-): Promise<chrome.tabGroups.TabGroup | null> {
+): Promise<chrome.tabGroups.TabGroup[]> {
   const query: chrome.tabGroups.QueryInfo =
     windowId === undefined
       ? { title: TAB_GROUP_TITLE }
       : { title: TAB_GROUP_TITLE, windowId };
-  const groups = await chrome.tabGroups.query(query);
+  return chrome.tabGroups.query(query);
+}
+
+/**
+ * Finds the first matching Antigravity Chrome Tab Group if it exists.
+ */
+export async function findAntigravityGroup(
+  windowId?: number
+): Promise<chrome.tabGroups.TabGroup | null> {
+  const groups = await findAntigravityGroups(windowId);
   return groups[0] ?? null;
+}
+
+/**
+ * Returns all Antigravity Tab Groups and their deduplicated member tabs across windows.
+ */
+export async function getAntigravitySharedTabs(
+  windowId?: number
+): Promise<{ groups: chrome.tabGroups.TabGroup[]; tabs: chrome.tabs.Tab[] }> {
+  const groups = await findAntigravityGroups(windowId);
+  if (groups.length === 0) {
+    return { groups: [], tabs: [] };
+  }
+  const tabLists = await Promise.all(
+    groups.map((group) => chrome.tabs.query({ groupId: group.id }))
+  );
+  const seenIds = new Set<number>();
+  const tabs: chrome.tabs.Tab[] = [];
+  for (const tab of tabLists.flat()) {
+    if (typeof tab.id === 'number') {
+      if (seenIds.has(tab.id)) {
+        continue;
+      }
+      seenIds.add(tab.id);
+    }
+    tabs.push(tab);
+  }
+  return { groups, tabs };
 }
 
 /**
@@ -65,24 +101,13 @@ export async function unshareTab(tabId: number): Promise<void> {
 }
 
 /**
- * Removes all tabs from the Antigravity Tab Group and returns their IDs.
+ * Removes all tabs from the Antigravity Tab Group across all windows and returns their IDs.
  */
 export async function unshareAllTabs(): Promise<number[]> {
-  const groups = await chrome.tabGroups.query({ title: TAB_GROUP_TITLE });
-  if (groups.length === 0) {
-    return [];
-  }
-  const tabLists = await Promise.all(
-    groups.map((group) => chrome.tabs.query({ groupId: group.id }))
-  );
-  const tabIds = Array.from(
-    new Set(
-      tabLists
-        .flat()
-        .map((tab) => tab.id)
-        .filter((id): id is number => typeof id === 'number')
-    )
-  );
+  const { tabs } = await getAntigravitySharedTabs();
+  const tabIds = tabs
+    .map((tab) => tab.id)
+    .filter((id): id is number => typeof id === 'number');
   if (tabIds.length === 0) {
     return [];
   }

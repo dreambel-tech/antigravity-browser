@@ -11,6 +11,7 @@ export interface SharedTabSummary {
   id: number;
   title: string;
   url: string;
+  windowId?: number;
 }
 
 export interface PendingAccessRequest {
@@ -21,13 +22,32 @@ export interface PendingAccessRequest {
   requestedAt: string;
 }
 
+export interface WindowConfirmationPayload {
+  requestId: string;
+  mode: 'open_tab' | 'request_access';
+  windowId: number;
+  windowIndex: number;
+  windowCount: number;
+  targetUrl: string | null;
+  targetOrigin: string | null;
+  targetTabTitle: string | null;
+  targetTabShareable: boolean;
+  targetTabAlreadyShared: boolean;
+  reason: string | null;
+  hasAntigravityGroup: boolean;
+  sharedTabCount: number;
+  requestedAt: string;
+}
+
 export interface ExtensionStatus {
   bridgeConnected: boolean;
   paired: boolean;
+  connectionSuperseded?: boolean;
   sharedTabCount: number;
   activeTabShared: boolean;
   sharedTabs: SharedTabSummary[];
   groupId: number | null;
+  groupIds?: number[];
   activeAction: string | null;
   pendingAccessRequest: PendingAccessRequest | null;
 }
@@ -102,7 +122,9 @@ export type SidePanelPortMessage =
   | { type: 'TEXT_SELECTION_UPDATED'; selection: TextSelectionContext | null }
   | { type: 'REGION_CAPTURE_READY'; capture: RegionCaptureAttachment }
   | { type: 'REGION_CAPTURE_STATE'; active: boolean; error?: string }
-  | { type: 'ACCESS_REQUEST_UPDATED'; request: PendingAccessRequest | null };
+  | { type: 'ACCESS_REQUEST_UPDATED'; request: PendingAccessRequest | null }
+  | { type: 'ACTIVE_ACTION_UPDATED'; activeAction: string | null }
+  | { type: 'START_NEW_CONVERSATION' };
 
 export type ExtensionRuntimeMessage =
   | { type: 'GET_STATUS' }
@@ -117,6 +139,13 @@ export type ExtensionRuntimeMessage =
   | { type: 'START_REGION_CAPTURE' }
   | { type: 'CANCEL_REGION_CAPTURE' }
   | { type: 'RESOLVE_ACCESS_REQUEST'; requestId: string; approved: boolean }
+  | { type: 'GET_WINDOW_CONFIRMATION'; requestId: string; windowId: number }
+  | {
+      type: 'RESOLVE_WINDOW_CONFIRMATION';
+      requestId: string;
+      windowId: number;
+      approved: boolean;
+    }
   | { type: 'OVERLAY_SHOW'; label?: string }
   | { type: 'OVERLAY_HIDE' }
   | {
@@ -147,5 +176,6 @@ export type ExtensionRuntimeMessage =
 export interface ExtensionActionResponse {
   ok: boolean;
   status?: ExtensionStatus;
+  confirmation?: WindowConfirmationPayload | null;
   error?: string;
 }

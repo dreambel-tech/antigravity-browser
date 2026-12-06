@@ -1331,7 +1331,7 @@ export function createBridgeHubServer({
             : {};
         const timeoutMs =
           typeof body.timeoutMs === 'number' && body.timeoutMs > 0
-            ? Math.min(body.timeoutMs, 130_000)
+            ? Math.min(body.timeoutMs, 180_000)
             : DEFAULT_TOOL_TIMEOUT_MS;
 
         if (!tool) {
@@ -1350,6 +1350,13 @@ export function createBridgeHubServer({
           const result = await new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
               pendingRequests.delete(requestId);
+              if (extensionSocket) {
+                extensionSocket.sendJson({
+                  type: 'tool_cancel',
+                  requestId,
+                  reason: 'TIMEOUT',
+                });
+              }
               reject({
                 error: 'TIMEOUT',
                 message: `Extension did not respond to "${tool}" within ${timeoutMs}ms.`,
@@ -1465,9 +1472,16 @@ export function createBridgeHubServer({
 
         if (route === '/ws/extension') {
           if (extensionSocket && extensionSocket !== ws) {
-            extensionSocket.close(1000, 'Replaced by newer extension connection');
+            const previousSocket = extensionSocket;
+            extensionSocket = ws;
+            rejectAllPending(
+              'EXTENSION_DISCONNECTED',
+              'Chromium extension connection was replaced by a newer instance.'
+            );
+            previousSocket.close(4009, 'Replaced by newer extension connection');
+          } else {
+            extensionSocket = ws;
           }
-          extensionSocket = ws;
           process.stderr.write(`[antigravity-browser-hub] /ws/extension auth_ok (${pairing.extensionId})\n`);
           ws.sendJson({ type: 'auth_ok', extensionId: pairing.extensionId });
           broadcastToSidepanels({ type: 'extension_status', connected: true });

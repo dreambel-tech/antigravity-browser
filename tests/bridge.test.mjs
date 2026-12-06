@@ -2142,3 +2142,174 @@ test('Side Panel list_conversations supports unified search, source filter, pagi
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('Bridge Hub closes displaced /ws/extension socket with code 4009 and rejects in-flight requests cleanly', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-bridge-replace-'));
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    pingIntervalMs: 0,
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const firstWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/extension',
+      origin: VALID_EXT_ORIGIN,
+    });
+    firstWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(firstWs, (m) => m.type === 'auth_ok');
+
+    // Start an in-flight tool request on firstWs so replacement must reject it immediately.
+    const sent = [];
+    const inFlightRpc = handleRpcMessage(
+      {
+        jsonrpc: '2.0',
+        id: 201,
+        method: 'tools/call',
+        params: { name: 'browser_list_tabs', arguments: {} },
+      },
+      {
+        send: (msg) => sent.push(msg),
+        hubHost: host,
+        hubPort: port,
+        stateDir,
+        autoSpawn: false,
+      }
+    );
+    await nextJsonFrame(firstWs, (m) => m.type === 'tool_request');
+
+    // Connect a second authenticated extension instance with the same token.
+    const secondWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/extension',
+      origin: VALID_EXT_ORIGIN,
+    });
+    secondWs.sendJson({ type: 'auth', token: pairData.token });
+    const authOk = await nextJsonFrame(secondWs, (m) => m.type === 'auth_ok');
+    assert.equal(authOk.type, 'auth_ok');
+
+    // First socket must receive dedicated close code 4009 (anti-reconnect-loop guard).
+    const closeFrame = await firstWs.nextFrame();
+    assert.equal(closeFrame.opcode, 0x8);
+    assert.equal(closeFrame.payload.readUInt16BE(0), 4009);
+
+    // In-flight request on displaced socket must settle cleanly with EXTENSION_DISCONNECTED.
+    await inFlightRpc;
+    const rpcResult = sent.at(-1)?.result;
+    assert.equal(rpcResult?.isError, true);
+    const errPayload = JSON.parse(rpcResult.content[0].text);
+    assert.equal(errPayload.error, 'EXTENSION_DISCONNECTED');
+
+    // Subsequent MCP calls route to secondWs without issue.
+    const secondRpc = handleRpcMessage(
+      {
+        jsonrpc: '2.0',
+        id: 202,
+        method: 'tools/call',
+        params: { name: 'browser_list_tabs', arguments: {} },
+      },
+      {
+        send: (msg) => sent.push(msg),
+        hubHost: host,
+        hubPort: port,
+        stateDir,
+        autoSpawn: false,
+      }
+    );
+    const req2 = await nextJsonFrame(secondWs, (m) => m.type === 'tool_request');
+    secondWs.sendJson({
+      type: 'tool_response',
+      requestId: req2.requestId,
+      ok: true,
+      origin: null,
+      data: { groupId: 10, groupIds: [10], tabs: [] },
+    });
+    await secondRpc;
+    const okPayload = JSON.parse(sent.at(-1).result.content[0].text);
+    assert.deepEqual(okPayload, { groupId: 10, groupIds: [10], tabs: [] });
+
+    firstWs.close();
+    secondWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('Bridge Hub sends tool_cancel to /ws/extension when an /ipc/tool request times out', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-bridge-timeout-'));
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    pingIntervalMs: 0,
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const extWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/extension',
+      origin: VALID_EXT_ORIGIN,
+    });
+    extWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(extWs, (m) => m.type === 'auth_ok');
+
+    const ipcPromise = fetch(`${baseUrl}/ipc/tool`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Antigravity-Hub-Secret': hub.getHubSecret(),
+      },
+      body: JSON.stringify({
+        tool: 'browser_open_tab',
+        args: { url: 'https://example.com' },
+        timeoutMs: 80,
+      }),
+    });
+
+    const toolReq = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    const cancelMsg = await nextJsonFrame(extWs, (m) => m.type === 'tool_cancel');
+    assert.equal(cancelMsg.requestId, toolReq.requestId);
+    assert.equal(cancelMsg.reason, 'TIMEOUT');
+
+    const ipcRes = await ipcPromise;
+    assert.equal(ipcRes.status, 408);
+    const ipcBody = await ipcRes.json();
+    assert.equal(ipcBody.ok, false);
+    assert.equal(ipcBody.error, 'TIMEOUT');
+
+    extWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
