@@ -35,7 +35,8 @@ export type MaterialSymbolName =
   | 'forum'
   | 'call_split'
   | 'open_in_new'
-  | 'warning';
+  | 'warning'
+  | 'check_circle';
 
 export interface IconProps {
   name: MaterialSymbolName;

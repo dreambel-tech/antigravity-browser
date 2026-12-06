@@ -1088,3 +1088,297 @@ export function buildAppContinuationPreamble(
     '[End of previous context]',
   ].join('\n');
 }
+
+/**
+ * Extracts a concise single-line snippet of the most recent user prompt from a
+ * normalized transcript message list.
+ *
+ * @param {Array<{ role?: string, content?: unknown }>} messages
+ * @param {number} [maxLen]
+ * @returns {string}
+ */
+export function extractLatestUserPrompt(messages, maxLen = 140) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return '';
+  }
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const entry = messages[i];
+    if (entry?.role !== 'user') continue;
+    const text = summarizeText(entry.content, maxLen);
+    if (text) {
+      return text;
+    }
+  }
+  return '';
+}
+
+/**
+ * Builds a bounded preamble describing a Chrome Use action that was just
+ * completed from the Antigravity desktop App so a follow-up Side Panel turn
+ * starts with immediate situational awareness.
+ *
+ * @param {{
+ *   actionSummary?: unknown,
+ *   tabUrl?: unknown,
+ *   tabTitle?: unknown,
+ *   appConversationTitle?: unknown,
+ * } | null | undefined} handoffContext
+ * @returns {string}
+ */
+export function buildExternalHandoffPreamble(handoffContext) {
+  if (!handoffContext || typeof handoffContext !== 'object') {
+    return '';
+  }
+  const lines = [];
+  const title = summarizeText(handoffContext.appConversationTitle ?? '', 100);
+  const action = summarizeText(handoffContext.actionSummary ?? '', 140);
+  const tabTitle = summarizeText(handoffContext.tabTitle ?? '', 100);
+  const tabUrl = summarizeText(handoffContext.tabUrl ?? '', 300);
+
+  if (title) {
+    lines.push(`Originating App conversation: ${title}`);
+  }
+  if (action) {
+    lines.push(`Completed browser action: ${action}`);
+  }
+  if (tabTitle || tabUrl) {
+    const tabDesc =
+      tabTitle && tabUrl ? `${tabTitle} (${tabUrl})` : tabTitle || tabUrl;
+    lines.push(`Target tab: ${tabDesc}`);
+  }
+  if (lines.length === 0) {
+    return '';
+  }
+  return [
+    '[Recent Chrome Use action triggered from the Antigravity desktop App:]',
+    ...lines,
+    '[End of recent Chrome Use action]',
+  ].join('\n');
+}
+
+/**
+ * Detects the originating Antigravity App conversation for an external Chrome Use
+ * MCP tool invocation. Prefers an explicit `callerConversationId`, then a
+ * `RUN_STATE_RUNNING` conversation from `ConversationService`, then the most
+ * recently updated App conversation within `recentWindowMs`.
+ *
+ * @param {{
+ *   lsAddress?: string | null,
+ *   csrfToken?: string | null,
+ *   appBrainDir?: string,
+ *   stateDir?: string | null,
+ *   callerConversationId?: string | null,
+ *   excludeIds?: Iterable<string> | null,
+ *   recentWindowMs?: number,
+ *   fetchImpl?: typeof fetch,
+ * }} [options]
+ * @returns {Promise<{
+ *   id: string,
+ *   title: string | null,
+ *   summary: string | null,
+ *   latestUserPrompt: string | null,
+ *   updatedAt: string,
+ *   runState: string | null,
+ * } | null>}
+ */
+export async function detectActiveAppConversation({
+  lsAddress = null,
+  csrfToken = null,
+  appBrainDir = getDefaultAppBrainDir(),
+  stateDir = null,
+  callerConversationId = null,
+  excludeIds = null,
+  recentWindowMs = 120_000,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const excluded = new Set();
+  if (excludeIds) {
+    for (const id of excludeIds) {
+      if (typeof id === 'string' && id.trim()) {
+        excluded.add(id.trim());
+      }
+    }
+  }
+
+  const hasLs =
+    typeof lsAddress === 'string' &&
+    lsAddress.trim().length > 0 &&
+    typeof csrfToken === 'string' &&
+    csrfToken.trim().length > 0 &&
+    typeof fetchImpl === 'function';
+
+  const buildDetected = (
+    id,
+    { rawTitle = '', rawSummary = '', updatedAt = '', runState = null } = {}
+  ) => {
+    const transcriptPath = resolveAppTranscriptPath(id, appBrainDir);
+    const messages = transcriptPath
+      ? readAppTranscript(id, { appBrainDir, limit: 12 })
+      : null;
+    const latestUserPrompt = messages ? extractLatestUserPrompt(messages, 140) : '';
+    const fallbackTitle =
+      !rawTitle && !rawSummary && transcriptPath
+        ? readFirstUserTitle(transcriptPath) || ''
+        : '';
+    const title = summarizeText(rawTitle || rawSummary || fallbackTitle || '', 60);
+    const summary = rawSummary ? summarizeText(rawSummary, 140) : '';
+
+    let resolvedUpdatedAt = typeof updatedAt === 'string' ? updatedAt.trim() : '';
+    if (!resolvedUpdatedAt && transcriptPath) {
+      try {
+        resolvedUpdatedAt = new Date(fs.statSync(transcriptPath).mtimeMs).toISOString();
+      } catch {
+        resolvedUpdatedAt = '';
+      }
+    }
+
+    return {
+      id,
+      title: title || null,
+      summary: summary || null,
+      latestUserPrompt: latestUserPrompt || null,
+      updatedAt: resolvedUpdatedAt || new Date().toISOString(),
+      runState: typeof runState === 'string' && runState ? runState : null,
+    };
+  };
+
+  if (isValidConversationId(callerConversationId)) {
+    const targetId = callerConversationId.trim();
+    if (hasLs) {
+      try {
+        const response = await fetchImpl(
+          `http://${lsAddress.trim()}/product.v1.ConversationService/GetConversation`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Connect-Protocol-Version': '1',
+              'x-antigravity-csrf-token': csrfToken.trim(),
+            },
+            body: JSON.stringify({ conversationId: targetId }),
+            signal: AbortSignal.timeout(2500),
+          }
+        );
+        if (response?.ok) {
+          const conv = await response.json();
+          if (conv && typeof conv === 'object') {
+            return buildDetected(targetId, {
+              rawTitle: String(conv?.annotations?.title ?? '').trim(),
+              rawSummary: String(conv?.state?.summary ?? '').trim(),
+              updatedAt: String(conv?.state?.updateTime ?? '').trim(),
+              runState: typeof conv?.state?.runState === 'string' ? conv.state.runState : null,
+            });
+          }
+        }
+      } catch {
+        // Fall back to local cache/transcript below.
+      }
+    }
+    const cached = stateDir ? loadAppTitlesCache(stateDir)[targetId] : null;
+    return buildDetected(targetId, {
+      rawTitle: String(cached?.title ?? '').trim(),
+      rawSummary: String(cached?.summary ?? '').trim(),
+      updatedAt: String(cached?.updateTime ?? '').trim(),
+    });
+  }
+
+  const now = Date.now();
+  const safeWindowMs = Math.max(1000, Number(recentWindowMs) || 120_000);
+
+  if (hasLs) {
+    try {
+      const response = await fetchImpl(
+        `http://${lsAddress.trim()}/product.v1.ConversationService/ListConversations`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-antigravity-csrf-token': csrfToken.trim(),
+          },
+          body: JSON.stringify({ pageSize: 20, includeArchived: false }),
+          signal: AbortSignal.timeout(2500),
+        }
+      );
+      if (response?.ok) {
+        const data = await response.json();
+        if (data && Array.isArray(data.conversations)) {
+          const candidates = [];
+          for (const conv of data.conversations) {
+            const id = typeof conv?.id === 'string' ? conv.id.trim() : '';
+            if (
+              !id ||
+              !VALID_CONVERSATION_ID_RE.test(id) ||
+              excluded.has(id) ||
+              conv?.annotations?.archived === true
+            ) {
+              continue;
+            }
+            const transcriptPath = resolveAppTranscriptPath(id, appBrainDir);
+            let transcriptMtimeMs = 0;
+            if (transcriptPath) {
+              try {
+                transcriptMtimeMs = fs.statSync(transcriptPath).mtimeMs;
+              } catch {
+                transcriptMtimeMs = 0;
+              }
+            }
+            const updateTimeStr =
+              typeof conv?.state?.updateTime === 'string'
+                ? conv.state.updateTime.trim()
+                : '';
+            const updateMs = updateTimeStr ? Date.parse(updateTimeStr) : NaN;
+            const sortMs = Math.max(
+              Number.isFinite(updateMs) ? updateMs : 0,
+              transcriptMtimeMs
+            );
+            candidates.push({
+              id,
+              rawTitle: String(conv?.annotations?.title ?? '').trim(),
+              rawSummary: String(conv?.state?.summary ?? '').trim(),
+              updatedAt: updateTimeStr,
+              runState:
+                typeof conv?.state?.runState === 'string'
+                  ? conv.state.runState
+                  : null,
+              sortMs,
+            });
+          }
+
+          const running = candidates
+            .filter((entry) => entry.runState === 'RUN_STATE_RUNNING')
+            .sort((a, b) => b.sortMs - a.sortMs);
+          if (running.length > 0) {
+            return buildDetected(running[0].id, running[0]);
+          }
+
+          const recent = candidates
+            .filter((entry) => entry.sortMs > 0 && now - entry.sortMs <= safeWindowMs)
+            .sort((a, b) => b.sortMs - a.sortMs);
+          if (recent.length > 0) {
+            return buildDetected(recent[0].id, recent[0]);
+          }
+        }
+      }
+    } catch {
+      // Fall back to local disk transcripts below.
+    }
+  }
+
+  const localApps = listAppConversations({ appBrainDir, stateDir, limit: 8 });
+  for (const entry of localApps) {
+    if (excluded.has(entry.id)) {
+      continue;
+    }
+    const updatedMs = Date.parse(entry.updatedAt);
+    if (Number.isFinite(updatedMs) && now - updatedMs <= safeWindowMs) {
+      return buildDetected(entry.id, {
+        rawTitle: entry.title,
+        rawSummary: entry.preview,
+        updatedAt: entry.updatedAt,
+      });
+    }
+  }
+
+  return null;
+}

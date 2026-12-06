@@ -374,9 +374,22 @@ export async function handleRpcMessage(message, context) {
       }
 
       const bridgeTimeoutMs = computeToolBridgeTimeoutMs(toolName, toolArgs);
+      const callerConversationId =
+        typeof context.callerConversationId === 'string' &&
+        context.callerConversationId.trim().length > 0
+          ? context.callerConversationId.trim()
+          : typeof process.env.ANTIGRAVITY_CONVERSATION_ID === 'string' &&
+              process.env.ANTIGRAVITY_CONVERSATION_ID.trim().length > 0
+            ? process.env.ANTIGRAVITY_CONVERSATION_ID.trim()
+            : undefined;
       const ipc = await callHubIpc(hub.hubUrl, hub.hubSecret, '/ipc/tool', {
         method: 'POST',
-        body: { tool: toolName, args: toolArgs, timeoutMs: bridgeTimeoutMs },
+        body: {
+          tool: toolName,
+          args: toolArgs,
+          timeoutMs: bridgeTimeoutMs,
+          ...(callerConversationId ? { callerConversationId } : {}),
+        },
         timeoutMs: bridgeTimeoutMs + 5_000,
       });
 

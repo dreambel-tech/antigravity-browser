@@ -118,6 +118,19 @@ export interface ConversationSummary {
   preview: string;
 }
 
+export interface ExternalAppHandoff {
+  id: string;
+  appConversationId: string | null;
+  appConversationTitle: string | null;
+  appRequestPreview: string | null;
+  actionSummary: string;
+  actions: string[];
+  tabUrl: string | null;
+  tabTitle: string | null;
+  completedAt: string;
+  updatedAt: string;
+}
+
 export type SidePanelPortMessage =
   | { type: 'TEXT_SELECTION_UPDATED'; selection: TextSelectionContext | null }
   | { type: 'REGION_CAPTURE_READY'; capture: RegionCaptureAttachment }

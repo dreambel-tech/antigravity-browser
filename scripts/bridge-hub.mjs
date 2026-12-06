@@ -31,11 +31,14 @@ import {
 } from './shared/constants.mjs';
 import {
   buildAppContinuationPreamble,
+  buildExternalHandoffPreamble,
   deleteSidePanelConversations,
+  detectActiveAppConversation,
   filterAndPaginateConversations,
   getSidePanelConversation,
   isValidConversationId,
   listAllConversationsPoolAsync,
+  loadSidePanelConversations,
   readAppTranscript,
   saveSidePanelConversation,
 } from './shared/conversations.mjs';
@@ -228,6 +231,156 @@ export function openLocalFileSafe(
       error: 'OPEN_FAILED',
       message: err instanceof Error ? err.message : String(err),
     };
+  }
+}
+
+const HANDOFF_IGNORED_TOOLS = new Set(['browser_status', 'browser_list_tabs']);
+const EXTERNAL_HANDOFF_GROUP_WINDOW_MS = 60_000;
+const EXTERNAL_HANDOFF_TTL_MS = 5 * 60 * 1000;
+const MAX_HANDOFF_ACTIONS = 6;
+
+/**
+ * Safely brings the Antigravity desktop App into focus using the OS-registered
+ * `antigravity://` protocol handler (`shell: false`, zero untrusted args).
+ *
+ * @param {{
+ *   conversationId?: unknown,
+ *   platform?: string,
+ *   spawnFn?: typeof spawn,
+ * }} [options]
+ * @returns {{ ok: boolean, target?: string, conversationId?: string, error?: string, message?: string }}
+ */
+export function openAntigravityAppSafe({
+  conversationId = null,
+  platform = process.platform,
+  spawnFn = spawn,
+} = {}) {
+  let normalizedId = null;
+  if (conversationId !== null && conversationId !== undefined && conversationId !== '') {
+    if (!isValidConversationId(conversationId)) {
+      return {
+        ok: false,
+        error: 'INVALID_CONVERSATION',
+        message: 'Invalid Antigravity conversation ID.',
+      };
+    }
+    normalizedId = conversationId;
+  }
+
+  const targetUri = 'antigravity://';
+  try {
+    const spawnOpts = {
+      shell: false,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    };
+    let child;
+    if (platform === 'win32') {
+      child = spawnFn(
+        'rundll32.exe',
+        ['url.dll,FileProtocolHandler', targetUri],
+        spawnOpts
+      );
+    } else if (platform === 'darwin') {
+      child = spawnFn('open', [targetUri], spawnOpts);
+    } else {
+      child = spawnFn('xdg-open', [targetUri], spawnOpts);
+    }
+    child?.on?.('error', () => {});
+    child?.unref?.();
+    return {
+      ok: true,
+      target: targetUri,
+      ...(normalizedId ? { conversationId: normalizedId } : {}),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'OPEN_FAILED',
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Formats a concise past-tense confirmation string for a completed Chrome Use tool.
+ *
+ * @param {string} tool
+ * @param {Record<string, unknown>} [argsObj]
+ * @param {unknown} [resultData]
+ * @returns {string}
+ */
+export function formatCompletedBrowserAction(tool, argsObj = {}, resultData = null) {
+  const args = argsObj && typeof argsObj === 'object' ? argsObj : {};
+  const data =
+    resultData && typeof resultData === 'object' && !Array.isArray(resultData)
+      ? /** @type {Record<string, unknown>} */ (resultData)
+      : {};
+  const tryHost = (rawUrl) => {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+    try {
+      return new URL(rawUrl.trim()).hostname.replace(/^www\./i, '');
+    } catch {
+      return '';
+    }
+  };
+  const clip = (raw, maxLen = 48) => {
+    const clean = String(raw ?? '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!clean) return '';
+    return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+  };
+
+  const resolvedUrl =
+    typeof data.url === 'string' && data.url.trim()
+      ? data.url.trim()
+      : typeof args.url === 'string' && args.url.trim()
+        ? args.url.trim()
+        : '';
+  const host = tryHost(resolvedUrl);
+  const title = clip(data.title ?? '', 44);
+
+  switch (tool) {
+    case 'browser_open_tab':
+      return host ? `Opened ${host}` : title ? `Opened ${title}` : 'Opened tab';
+    case 'browser_navigate':
+      return host ? `Navigated to ${host}` : 'Navigated to page';
+    case 'browser_request_access':
+      return title
+        ? `Shared "${title}"`
+        : host
+          ? `Shared tab on ${host}`
+          : 'Shared browser tab';
+    case 'browser_close_tab':
+      return 'Closed tab';
+    case 'browser_snapshot':
+      return host ? `Read ${host}` : 'Read page structure';
+    case 'browser_screenshot':
+      return host ? `Captured ${host}` : 'Captured screenshot';
+    case 'browser_click':
+      return 'Clicked element';
+    case 'browser_type':
+      return 'Entered text';
+    case 'browser_press_key': {
+      const key = clip(args.key ?? '', 20);
+      return key ? `Pressed ${key}` : 'Pressed key';
+    }
+    case 'browser_select':
+      return 'Selected option';
+    case 'browser_scroll':
+      return 'Scrolled page';
+    case 'browser_wait':
+      return 'Finished waiting for page';
+    case 'browser_console_logs':
+      return 'Read console logs';
+    case 'browser_network_requests':
+      return 'Inspected network requests';
+    case 'browser_evaluate':
+      return 'Ran page check';
+    default:
+      return 'Completed browser action';
   }
 }
 
@@ -616,6 +769,7 @@ function mapToolErrorStatus(errorCode) {
  *   csrfToken?: string | null,
  *   fetchImpl?: typeof fetch,
  *   openLocalFileFn?: typeof openLocalFileSafe,
+ *   openAntigravityAppFn?: typeof openAntigravityAppSafe,
  *   onRestartRequested?: ((ctx: { port: number, stateDir: string }) => void | Promise<void>) | null,
  * }} [options]
  */
@@ -634,6 +788,7 @@ export function createBridgeHubServer({
   csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || null,
   fetchImpl = globalThis.fetch,
   openLocalFileFn = openLocalFileSafe,
+  openAntigravityAppFn = openAntigravityAppSafe,
   onRestartRequested = null,
 } = {}) {
   const hubFilePath = path.join(stateDir, 'hub.json');
@@ -681,6 +836,105 @@ export function createBridgeHubServer({
   const CONVERSATION_POOL_CACHE_TTL_MS = 10_000;
   /** @type {{ items: Array<Record<string, unknown>> | null, fetchedAt: number }} */
   let conversationPoolCache = { items: null, fetchedAt: 0 };
+  /**
+   * @type {{
+   *   id: string,
+   *   appConversationId: string | null,
+   *   appConversationTitle: string | null,
+   *   appRequestPreview: string | null,
+   *   actionSummary: string,
+   *   actions: string[],
+   *   tabUrl: string | null,
+   *   tabTitle: string | null,
+   *   completedAt: string,
+   *   updatedAt: string,
+   * } | null}
+   */
+  let latestExternalHandoff = null;
+
+  function getFreshExternalHandoff() {
+    if (!latestExternalHandoff) {
+      return null;
+    }
+    const updatedMs = Date.parse(latestExternalHandoff.updatedAt);
+    if (!Number.isFinite(updatedMs) || Date.now() - updatedMs > EXTERNAL_HANDOFF_TTL_MS) {
+      latestExternalHandoff = null;
+      return null;
+    }
+    return latestExternalHandoff;
+  }
+
+  function recordExternalHandoff({ tool, args, resultData, detectedApp }) {
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const actionSummary = formatCompletedBrowserAction(tool, args, resultData);
+    const dataObj =
+      resultData && typeof resultData === 'object' && !Array.isArray(resultData)
+        ? /** @type {Record<string, unknown>} */ (resultData)
+        : {};
+    const rawUrl =
+      typeof dataObj.url === 'string' && dataObj.url.trim()
+        ? dataObj.url.trim().slice(0, 512)
+        : typeof args?.url === 'string' && args.url.trim()
+          ? args.url.trim().slice(0, 512)
+          : null;
+    const rawTitle =
+      typeof dataObj.title === 'string' && dataObj.title.trim()
+        ? dataObj.title.replace(/\s+/g, ' ').trim().slice(0, 120)
+        : null;
+
+    if (detectedApp?.id && detectedApp?.title) {
+      appTitleCache.set(detectedApp.id, detectedApp.title);
+    }
+
+    const existing = getFreshExternalHandoff();
+    const existingUpdatedMs = existing ? Date.parse(existing.updatedAt) : NaN;
+    const sameAppOrUpgrade =
+      existing !== null &&
+      Number.isFinite(existingUpdatedMs) &&
+      nowMs - existingUpdatedMs <= EXTERNAL_HANDOFF_GROUP_WINDOW_MS &&
+      (existing.appConversationId === (detectedApp?.id ?? null) ||
+        existing.appConversationId === null ||
+        detectedApp?.id === null ||
+        detectedApp === null);
+
+    if (sameAppOrUpgrade && existing) {
+      const nextActions =
+        existing.actions[existing.actions.length - 1] === actionSummary
+          ? existing.actions
+          : [...existing.actions, actionSummary].slice(-MAX_HANDOFF_ACTIONS);
+      latestExternalHandoff = {
+        ...existing,
+        appConversationId: detectedApp?.id ?? existing.appConversationId,
+        appConversationTitle: detectedApp?.title ?? existing.appConversationTitle,
+        appRequestPreview:
+          detectedApp?.latestUserPrompt ?? existing.appRequestPreview,
+        actionSummary,
+        actions: nextActions,
+        tabUrl: rawUrl ?? existing.tabUrl,
+        tabTitle: rawTitle ?? existing.tabTitle,
+        updatedAt: nowIso,
+      };
+    } else {
+      latestExternalHandoff = {
+        id: crypto.randomUUID(),
+        appConversationId: detectedApp?.id ?? null,
+        appConversationTitle: detectedApp?.title ?? null,
+        appRequestPreview: detectedApp?.latestUserPrompt ?? null,
+        actionSummary,
+        actions: [actionSummary],
+        tabUrl: rawUrl,
+        tabTitle: rawTitle,
+        completedAt: nowIso,
+        updatedAt: nowIso,
+      };
+    }
+
+    broadcastToSidepanels({
+      type: 'external_handoff',
+      handoff: latestExternalHandoff,
+    });
+  }
 
   function invalidateConversationPoolCache() {
     conversationPoolCache = { items: null, fetchedAt: 0 };
@@ -1344,6 +1598,32 @@ export function createBridgeHubServer({
         }
 
         const requestId = crypto.randomUUID();
+        const isExternalHandoffCandidate =
+          activeTurn === null && !HANDOFF_IGNORED_TOOLS.has(tool);
+        const callerConversationId =
+          typeof body.callerConversationId === 'string' &&
+          body.callerConversationId.trim().length > 0
+            ? body.callerConversationId.trim()
+            : null;
+        let detectAppPromise = null;
+        if (isExternalHandoffCandidate) {
+          const excludeIds = new Set(
+            loadSidePanelConversations(stateDir).map((entry) => entry.id)
+          );
+          if (activeConversationId) {
+            excludeIds.add(activeConversationId);
+          }
+          detectAppPromise = detectActiveAppConversation({
+            lsAddress,
+            csrfToken,
+            appBrainDir,
+            stateDir,
+            callerConversationId,
+            excludeIds,
+            fetchImpl,
+          }).catch(() => null);
+        }
+
         broadcastToSidepanels({ type: 'tool_activity', active: true, tool });
 
         try {
@@ -1373,6 +1653,15 @@ export function createBridgeHubServer({
           });
 
           broadcastToSidepanels({ type: 'tool_activity', active: false, tool });
+          if (isExternalHandoffCandidate && activeTurn === null) {
+            const detectedApp = detectAppPromise ? await detectAppPromise : null;
+            recordExternalHandoff({
+              tool,
+              args,
+              resultData: result?.data ?? result,
+              detectedApp,
+            });
+          }
           sendJson(res, 200, {
             ok: true,
             data: result?.data ?? result,
@@ -1488,12 +1777,14 @@ export function createBridgeHubServer({
         } else {
           clearIdleRunnerTimer();
           sidepanelSockets.add(ws);
+          const freshHandoff = getFreshExternalHandoff();
           ws.sendJson({
             type: 'auth_ok',
             extensionConnected: Boolean(extensionSocket),
             activeConversationId,
             activeModel: activeModel ?? 'auto',
             chatBusy: Boolean(activeTurn),
+            ...(freshHandoff ? { externalHandoff: freshHandoff } : {}),
           });
         }
         return;
@@ -1672,6 +1963,10 @@ export function createBridgeHubServer({
         }
 
         if (msg?.type === 'new_conversation') {
+          const preserveHandoff = msg.preserveHandoff === true;
+          if (!preserveHandoff) {
+            latestExternalHandoff = null;
+          }
           const requestedModel =
             msg.model !== undefined ? normalizeModelId(msg.model) : activeModel;
           const canKeepFresh =
@@ -1697,10 +1992,16 @@ export function createBridgeHubServer({
           broadcastToSidepanels({
             type: 'conversation_started',
             conversationId: null,
+            preserveHandoff,
           });
           if (!canKeepFresh && msg.model !== undefined) {
             prewarmRunner({ conversationId: null, model: requestedModel });
           }
+          return;
+        }
+
+        if (msg?.type === 'dismiss_external_handoff') {
+          latestExternalHandoff = null;
           return;
         }
 
@@ -1817,8 +2118,16 @@ export function createBridgeHubServer({
             typeof msg.continueFromAppId === 'string' && msg.continueFromAppId.trim()
               ? msg.continueFromAppId.trim()
               : null;
+          const seedHistory = msg.seedHistory !== false;
+          const handoffContext =
+            msg.handoffContext &&
+            typeof msg.handoffContext === 'object' &&
+            !Array.isArray(msg.handoffContext)
+              ? msg.handoffContext
+              : null;
           const requestedModel = normalizeModelId(msg.model);
           activeModel = requestedModel;
+          latestExternalHandoff = null;
 
           let seededMessages = null;
           let seededTitle = null;
@@ -1838,12 +2147,14 @@ export function createBridgeHubServer({
             savedImages,
           });
 
+          const handoffPreamble = buildExternalHandoffPreamble(handoffContext);
+
           if (continueFromAppId) {
             const appMessages = readAppTranscript(continueFromAppId, {
               appBrainDir,
               limit: 100,
             });
-            if (appMessages === null) {
+            if (appMessages === null && seedHistory) {
               ws.sendJson({
                 type: 'chat_error',
                 error: 'CONVERSATION_NOT_FOUND',
@@ -1852,12 +2163,26 @@ export function createBridgeHubServer({
               return;
             }
 
-            const continuationPreamble = buildAppContinuationPreamble(appMessages);
-            if (continuationPreamble) {
-              promptForAgy = `${continuationPreamble}\n\n${promptForAgy}`;
+            const preambleParts = [];
+            if (appMessages) {
+              const continuationPreamble = buildAppContinuationPreamble(appMessages);
+              if (continuationPreamble) {
+                preambleParts.push(continuationPreamble);
+              }
             }
-            seededMessages = appMessages;
-            seededTitle = appTitleCache.get(continueFromAppId) ?? null;
+            if (handoffPreamble) {
+              preambleParts.push(handoffPreamble);
+            }
+            if (preambleParts.length > 0) {
+              promptForAgy = `${preambleParts.join('\n\n')}\n\n${promptForAgy}`;
+            }
+            seededMessages = seedHistory ? appMessages : null;
+            seededTitle =
+              appTitleCache.get(continueFromAppId) ??
+              (typeof handoffContext?.appConversationTitle === 'string' &&
+              handoffContext.appConversationTitle.trim()
+                ? handoffContext.appConversationTitle.trim()
+                : null);
 
             const canReuseFreshForApp =
               Boolean(activeRunner) &&
@@ -1882,6 +2207,9 @@ export function createBridgeHubServer({
             }
             activeRunnerFresh = false;
           } else {
+            if (handoffPreamble) {
+              promptForAgy = `${handoffPreamble}\n\n${promptForAgy}`;
+            }
             const requestedId =
               typeof msg.conversationId === 'string' && msg.conversationId.trim()
                 ? msg.conversationId.trim()
@@ -1959,6 +2287,26 @@ export function createBridgeHubServer({
             .catch((err) => {
               ws.sendJson({
                 type: 'open_local_file_result',
+                ok: false,
+                error: 'OPEN_FAILED',
+                message: err instanceof Error ? err.message : String(err),
+              });
+            });
+          return;
+        }
+
+        if (msg?.type === 'open_app_conversation') {
+          void Promise.resolve(
+            openAntigravityAppFn({
+              conversationId: msg.conversationId ?? null,
+            })
+          )
+            .then((result) => {
+              ws.sendJson({ type: 'open_app_conversation_result', ...result });
+            })
+            .catch((err) => {
+              ws.sendJson({
+                type: 'open_app_conversation_result',
                 ok: false,
                 error: 'OPEN_FAILED',
                 message: err instanceof Error ? err.message : String(err),

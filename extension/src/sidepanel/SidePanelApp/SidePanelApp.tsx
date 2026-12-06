@@ -334,12 +334,29 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
     setIsForkUnlocked(false);
   }, [chat.activeConversationId, chat.isReadOnly]);
 
+  const lastSeenHandoffIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const nextId = chat.externalHandoff?.id ?? null;
+    if (!nextId) {
+      lastSeenHandoffIdRef.current = null;
+      return;
+    }
+    if (lastSeenHandoffIdRef.current !== nextId) {
+      lastSeenHandoffIdRef.current = nextId;
+      setIsHistoryOpen(false);
+      setConfirmDeleteActive(false);
+      setIsForkUnlocked(false);
+      void refreshStatus();
+    }
+  }, [chat.externalHandoff?.id, refreshStatus]);
+
   useEffect(() => {
     if (!pendingNewConversation || !chat.wsConnected) {
       return;
     }
     setPendingNewConversation(false);
-    chat.startNewConversation();
+    chat.startNewConversation({ preserveHandoff: true });
     void refreshStatus();
   }, [chat.startNewConversation, chat.wsConnected, pendingNewConversation, refreshStatus]);
 
@@ -879,6 +896,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             <MessageStream
               conversationId={chat.activeConversationId}
               messages={chat.messages}
+              externalHandoff={chat.externalHandoff}
               isStreaming={chat.isStreaming}
               isConnected={isConnected}
               onReconnect={() => void handleReconnect()}
@@ -886,6 +904,13 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
                 if (!chat.openLocalFile(filePath, reveal)) {
                   void navigator.clipboard?.writeText?.(filePath).catch(() => {});
                 }
+              }}
+              onOpenHandoffInExtension={(conversationId) => {
+                closeHistory();
+                chat.selectConversation(conversationId, 'app');
+              }}
+              onOpenHandoffInApp={(conversationId) => {
+                chat.openAppConversation(conversationId);
               }}
             />
           )}

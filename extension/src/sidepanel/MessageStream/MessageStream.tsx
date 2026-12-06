@@ -1,17 +1,25 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from '../../components/Icon';
 import { t } from '../../i18n';
-import type { ChatMessage, ChatToolStep } from '../../shared/messages';
+import type {
+  ChatMessage,
+  ChatToolStep,
+  ExternalAppHandoff,
+} from '../../shared/messages';
+import { AppHandoffCard } from '../AppHandoffCard';
 import { MarkdownText } from '../MarkdownText';
 import './MessageStream.scss';
 
 export interface MessageStreamProps {
   conversationId?: string | null;
   messages: ChatMessage[];
+  externalHandoff?: ExternalAppHandoff | null;
   isStreaming: boolean;
   isConnected: boolean;
   onReconnect: () => void;
   onOpenLocalFile?: (filePath: string, reveal?: boolean) => void;
+  onOpenHandoffInExtension?: (conversationId: string) => void;
+  onOpenHandoffInApp?: (conversationId: string | null) => void;
 }
 
 function getStepDisplayText(step: ChatToolStep): string {
@@ -65,10 +73,13 @@ function formatWorkedSummary(
 export function MessageStream({
   conversationId = null,
   messages,
+  externalHandoff = null,
   isStreaming,
   isConnected,
   onReconnect,
   onOpenLocalFile,
+  onOpenHandoffInExtension,
+  onOpenHandoffInApp,
 }: MessageStreamProps) {
   const containerRef = useRef<HTMLElement | null>(null);
   const lastScrolledStateRef = useRef<{
@@ -162,36 +173,53 @@ export function MessageStream({
       ) : null}
 
       {messages.length === 0 ? (
-        <div className="message-stream__empty">
-          {!isConnected ? (
-            <>
-              <h2 className="message-stream__empty-title">
-                {t('sidePanel.offlineTitle')}
-              </h2>
-              <p className="message-stream__empty-subtitle">
-                {t('sidePanel.offlineSubtitle')}
-              </p>
-              <button
-                type="button"
-                className="message-stream__reconnect-button message-stream__reconnect-button--centered"
-                onClick={onReconnect}
-              >
-                {t('actions.reconnect')}
-              </button>
-            </>
-          ) : (
-            <>
-              <h2 className="message-stream__empty-title">
-                {t('sidePanel.emptyTitle')}
-              </h2>
-              <p className="message-stream__empty-subtitle">
-                {t('sidePanel.emptySubtitle')}
-              </p>
-            </>
-          )}
-        </div>
+        !isConnected ? (
+          <div className="message-stream__empty">
+            <h2 className="message-stream__empty-title">
+              {t('sidePanel.offlineTitle')}
+            </h2>
+            <p className="message-stream__empty-subtitle">
+              {t('sidePanel.offlineSubtitle')}
+            </p>
+            <button
+              type="button"
+              className="message-stream__reconnect-button message-stream__reconnect-button--centered"
+              onClick={onReconnect}
+            >
+              {t('actions.reconnect')}
+            </button>
+          </div>
+        ) : externalHandoff &&
+          onOpenHandoffInExtension &&
+          onOpenHandoffInApp ? (
+          <AppHandoffCard
+            handoff={externalHandoff}
+            variant="hero"
+            onOpenInExtension={onOpenHandoffInExtension}
+            onOpenInApp={onOpenHandoffInApp}
+          />
+        ) : (
+          <div className="message-stream__empty">
+            <h2 className="message-stream__empty-title">
+              {t('sidePanel.emptyTitle')}
+            </h2>
+            <p className="message-stream__empty-subtitle">
+              {t('sidePanel.emptySubtitle')}
+            </p>
+          </div>
+        )
       ) : (
         <div className="message-stream__list">
+          {externalHandoff &&
+          onOpenHandoffInExtension &&
+          onOpenHandoffInApp ? (
+            <AppHandoffCard
+              handoff={externalHandoff}
+              variant="compact"
+              onOpenInExtension={onOpenHandoffInExtension}
+              onOpenInApp={onOpenHandoffInApp}
+            />
+          ) : null}
           {messages.map((message, index) => {
             const isLast = index === messages.length - 1;
             const isActiveStream =

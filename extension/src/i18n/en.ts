@@ -163,6 +163,22 @@ export const en = {
   'confirmWindow.expiredSubtitle': 'You can close this tab.',
   'confirmWindow.closeTab': 'Close tab',
   'confirmWindow.untitledTab': 'Active tab',
+  'handoff.title': 'Done from Antigravity App',
+  'handoff.fromConversation': 'From “{title}”',
+  'handoff.fromAppFallback': 'Started in Antigravity App',
+  'handoff.moreActions': '+{count} more',
+  'handoff.continueHint':
+    'Ask a follow-up below — your App conversation context is attached.',
+  'handoff.openInExtension': 'View in extension',
+  'handoff.openInExtensionAria':
+    'Open the originating App conversation inside the Side Panel',
+  'handoff.openInApp': 'Open in App',
+  'handoff.openInAppAria': 'Switch to the Antigravity desktop App',
+  'handoff.contextBarLabel': 'From “{title}”',
+  'handoff.contextBarFallback': 'From Antigravity App',
+  'handoff.extensionShort': 'Extension',
+  'handoff.appShort': 'App',
+  'handoff.openAppFailed': 'Could not switch to the Antigravity desktop App.',
   'popup.quickActions': 'Quick Controls',
 } as const;
 

@@ -10,11 +10,14 @@ import test from 'node:test';
 
 import {
   createBridgeHubServer,
+  formatCompletedBrowserAction,
   formatPromptWithContext,
+  openAntigravityAppSafe,
   openLocalFileSafe,
   saveImageCaptureAttachment,
 } from '../scripts/bridge-hub.mjs';
 import { ensureBridgeHub, handleRpcMessage } from '../scripts/mcp-server.mjs';
+import { detectActiveAppConversation } from '../scripts/shared/conversations.mjs';
 import { computeAcceptKey, upgradeToWebSocket } from '../scripts/shared/ws-server.mjs';
 
 const VALID_EXT_ORIGIN = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -2311,5 +2314,376 @@ test('Bridge Hub sends tool_cancel to /ws/extension when an /ipc/tool request ti
   } finally {
     await hub.stop();
     fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('openAntigravityAppSafe validates conversation IDs and spawns antigravity:// with shell=false', () => {
+  const calls = [];
+  const mockSpawn = (cmd, args, opts) => {
+    calls.push({ cmd, args, opts });
+    return { on() {}, unref() {} };
+  };
+
+  const invalidRes = openAntigravityAppSafe({
+    conversationId: '../evil && calc',
+    platform: 'win32',
+    spawnFn: mockSpawn,
+  });
+  assert.equal(invalidRes.ok, false);
+  assert.equal(invalidRes.error, 'INVALID_CONVERSATION');
+  assert.equal(calls.length, 0);
+
+  const winRes = openAntigravityAppSafe({
+    conversationId: '12345678-1234-4123-8123-123456789abc',
+    platform: 'win32',
+    spawnFn: mockSpawn,
+  });
+  assert.equal(winRes.ok, true);
+  assert.equal(winRes.target, 'antigravity://');
+  assert.equal(winRes.conversationId, '12345678-1234-4123-8123-123456789abc');
+  assert.equal(calls[0].cmd, 'rundll32.exe');
+  assert.deepEqual(calls[0].args, ['url.dll,FileProtocolHandler', 'antigravity://']);
+  assert.equal(calls[0].opts.shell, false);
+
+  const macRes = openAntigravityAppSafe({
+    platform: 'darwin',
+    spawnFn: mockSpawn,
+  });
+  assert.equal(macRes.ok, true);
+  assert.equal(calls[1].cmd, 'open');
+  assert.deepEqual(calls[1].args, ['antigravity://']);
+
+  const linuxRes = openAntigravityAppSafe({
+    platform: 'linux',
+    spawnFn: mockSpawn,
+  });
+  assert.equal(linuxRes.ok, true);
+  assert.equal(calls[2].cmd, 'xdg-open');
+  assert.deepEqual(calls[2].args, ['antigravity://']);
+});
+
+test('detectActiveAppConversation prefers RUN_STATE_RUNNING App conversation and extracts latest prompt', async () => {
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-detect-app-'));
+  const runningId = '11111111-2222-3333-4444-555555555555';
+  const idleId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+
+  try {
+    const runningLogs = path.join(brainDir, runningId, '.system_generated', 'logs');
+    fs.mkdirSync(runningLogs, { recursive: true });
+    fs.writeFileSync(
+      path.join(runningLogs, 'transcript.jsonl'),
+      `${JSON.stringify({
+        step_index: 1,
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>Go open Instagram for me</USER_REQUEST>',
+        created_at: new Date().toISOString(),
+      })}\n`,
+      'utf8'
+    );
+
+    const mockFetch = async () => ({
+      ok: true,
+      async json() {
+        return {
+          conversations: [
+            {
+              id: idleId,
+              annotations: { title: 'Older idle chat' },
+              state: {
+                summary: 'Idle',
+                runState: 'RUN_STATE_IDLE',
+                updateTime: new Date().toISOString(),
+              },
+            },
+            {
+              id: runningId,
+              annotations: { title: 'Instagram check' },
+              state: {
+                summary: 'Opening Instagram',
+                runState: 'RUN_STATE_RUNNING',
+                updateTime: new Date(Date.now() - 2000).toISOString(),
+              },
+            },
+          ],
+        };
+      },
+    });
+
+    const detected = await detectActiveAppConversation({
+      lsAddress: '127.0.0.1:49999',
+      csrfToken: 'test-token',
+      appBrainDir: brainDir,
+      fetchImpl: mockFetch,
+    });
+
+    assert.ok(detected);
+    assert.equal(detected.id, runningId);
+    assert.equal(detected.title, 'Instagram check');
+    assert.equal(detected.latestUserPrompt, 'Go open Instagram for me');
+    assert.equal(detected.runState, 'RUN_STATE_RUNNING');
+  } finally {
+    fs.rmSync(brainDir, { recursive: true, force: true });
+  }
+});
+
+test('Bridge Hub broadcasts external_handoff on App Chrome Use, groups bursts, delivers on auth_ok, and injects context on follow-up without seeding old App history', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-handoff-state-'));
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-handoff-brain-'));
+  const appConvId = '12345678-1234-4123-8123-123456789abc';
+  const appLogs = path.join(brainDir, appConvId, '.system_generated', 'logs');
+  fs.mkdirSync(appLogs, { recursive: true });
+  fs.writeFileSync(
+    path.join(appLogs, 'transcript.jsonl'),
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>Open Instagram so I can check my DMs</USER_REQUEST>',
+        created_at: new Date().toISOString(),
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        content: 'Opening Instagram in your Chrome browser.',
+        created_at: new Date().toISOString(),
+      }),
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  const sentPrompts = [];
+  const appOpenCalls = [];
+
+  class HandoffCapturingRunner extends MockChatRunner {
+    async sendTurn(content) {
+      sentPrompts.push(content);
+      await super.sendTurn(content);
+    }
+  }
+
+  const mockFetch = async () => ({
+    ok: true,
+    async json() {
+      return {
+        conversations: [
+          {
+            id: appConvId,
+            annotations: { title: 'Instagram DMs' },
+            state: {
+              summary: 'Open Instagram in Chrome',
+              runState: 'RUN_STATE_RUNNING',
+              updateTime: new Date().toISOString(),
+            },
+          },
+        ],
+      };
+    },
+  });
+
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    appBrainDir: brainDir,
+    lsAddress: '127.0.0.1:49998',
+    csrfToken: 'csrf-handoff-test',
+    fetchImpl: mockFetch,
+    pingIntervalMs: 0,
+    runnerFactory: ({ conversationId }) =>
+      new HandoffCapturingRunner({ conversationId }),
+    openAntigravityAppFn: (opts) => {
+      appOpenCalls.push(opts);
+      return { ok: true, target: 'antigravity://', conversationId: opts?.conversationId };
+    },
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    assert.equal(
+      formatCompletedBrowserAction(
+        'browser_open_tab',
+        { url: 'https://www.instagram.com/' },
+        { url: 'https://www.instagram.com/', title: 'Instagram' }
+      ),
+      'Opened instagram.com'
+    );
+
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const extWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/extension',
+      origin: VALID_EXT_ORIGIN,
+    });
+    extWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(extWs, (m) => m.type === 'auth_ok');
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    const initialAuth = await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+    assert.equal(initialAuth.externalHandoff, undefined);
+
+    // 1. Trigger external browser_open_tab from Antigravity App (activeTurn === null)
+    const openIpcPromise = fetch(`${baseUrl}/ipc/tool`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Antigravity-Hub-Secret': hub.getHubSecret(),
+      },
+      body: JSON.stringify({
+        tool: 'browser_open_tab',
+        args: { url: 'https://www.instagram.com/' },
+      }),
+    });
+    const openReq = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: openReq.requestId,
+      ok: true,
+      origin: 'https://www.instagram.com',
+      data: {
+        tabId: 77,
+        url: 'https://www.instagram.com/',
+        title: 'Instagram',
+      },
+    });
+    const openRes = await openIpcPromise;
+    assert.equal(openRes.status, 200);
+
+    const firstHandoffMsg = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'external_handoff'
+    );
+    assert.equal(firstHandoffMsg.handoff.appConversationId, appConvId);
+    assert.equal(firstHandoffMsg.handoff.appConversationTitle, 'Instagram DMs');
+    assert.equal(
+      firstHandoffMsg.handoff.appRequestPreview,
+      'Open Instagram so I can check my DMs'
+    );
+    assert.equal(firstHandoffMsg.handoff.actionSummary, 'Opened instagram.com');
+    assert.deepEqual(firstHandoffMsg.handoff.actions, ['Opened instagram.com']);
+    const groupedId = firstHandoffMsg.handoff.id;
+
+    // 2. Second tool in same burst updates the same handoff ID
+    const clickIpcPromise = fetch(`${baseUrl}/ipc/tool`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Antigravity-Hub-Secret': hub.getHubSecret(),
+      },
+      body: JSON.stringify({
+        tool: 'browser_click',
+        args: { tabId: 77, ref: 'e4' },
+      }),
+    });
+    const clickReq = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: clickReq.requestId,
+      ok: true,
+      origin: 'https://www.instagram.com',
+      data: { clicked: true },
+    });
+    await clickIpcPromise;
+
+    const secondHandoffMsg = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'external_handoff'
+    );
+    assert.equal(secondHandoffMsg.handoff.id, groupedId);
+    assert.equal(secondHandoffMsg.handoff.actionSummary, 'Clicked element');
+    assert.deepEqual(secondHandoffMsg.handoff.actions, [
+      'Opened instagram.com',
+      'Clicked element',
+    ]);
+    assert.equal(secondHandoffMsg.handoff.tabUrl, 'https://www.instagram.com/');
+
+    // 3. Preserving handoff across ConfirmWindow's new_conversation
+    spWs.sendJson({ type: 'new_conversation', preserveHandoff: true });
+    const startedMsg = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'conversation_started'
+    );
+    assert.equal(startedMsg.preserveHandoff, true);
+
+    // 4. Newly opened Side Panel receives the unconsumed handoff in auth_ok
+    const spWs2 = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs2.sendJson({ type: 'auth', token: pairData.token });
+    const auth2 = await nextJsonFrame(spWs2, (m) => m.type === 'auth_ok');
+    assert.equal(auth2.externalHandoff?.id, groupedId);
+    assert.equal(auth2.externalHandoff?.appConversationId, appConvId);
+
+    // 5. Open in Antigravity App WS action delegates to safe launcher
+    spWs.sendJson({
+      type: 'open_app_conversation',
+      conversationId: appConvId,
+    });
+    const openAppResult = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'open_app_conversation_result'
+    );
+    assert.equal(openAppResult.ok, true);
+    assert.deepEqual(appOpenCalls, [{ conversationId: appConvId }]);
+
+    // 6. Follow-up chat_send from handoff injects App context + handoff summary,
+    //    without seeding old App messages into the new Side Panel conversation
+    spWs.sendJson({
+      type: 'chat_send',
+      content: 'Now summarize the top message',
+      continueFromAppId: appConvId,
+      seedHistory: false,
+      handoffContext: {
+        actionSummary: 'Opened instagram.com',
+        tabUrl: 'https://www.instagram.com/',
+        tabTitle: 'Instagram',
+        appConversationTitle: 'Instagram DMs',
+      },
+    });
+    const chatRes = await nextJsonFrame(spWs, (m) => m.type === 'chat_result');
+    assert.equal(chatRes.status, 'ok');
+    assert.equal(sentPrompts.length, 1);
+    assert.match(sentPrompts[0], /Open Instagram so I can check my DMs/);
+    assert.match(sentPrompts[0], /Completed browser action: Opened instagram\.com/);
+    assert.match(sentPrompts[0], /Now summarize the top message/);
+
+    spWs.sendJson({
+      type: 'load_conversation',
+      conversationId: 'conv-sidepanel-mock',
+      source: 'cli',
+    });
+    const loadedConv = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'conversation_history'
+    );
+    assert.equal(loadedConv.messages.length, 2);
+    assert.equal(loadedConv.messages[0].content, 'Now summarize the top message');
+
+    spWs2.close();
+    spWs.close();
+    extWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
   }
 });
