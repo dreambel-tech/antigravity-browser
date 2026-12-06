@@ -22,12 +22,12 @@ jobs:
           cache: 'npm'
           cache-dependency-path: extension/package-lock.json
 
-      - name: Run bridge, MCP, and unit tests
-        run: node --test tests/*.test.mjs
-
       - name: Install extension dependencies
         working-directory: extension
         run: npm ci
+
+      - name: Run bridge, MCP, and unit tests
+        run: node --test tests/*.test.mjs
 
       - name: Typecheck extension
         working-directory: extension
