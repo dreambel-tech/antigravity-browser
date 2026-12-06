@@ -190,3 +190,47 @@ test('planOrganicTypingSteps preserves UTF-16 emojis and caps duration on long t
   const totalDelay = longSteps.reduce((acc, s) => acc + s.delayMs, 0);
   assert.ok(totalDelay < 2500, `Expected brisk long-text typing, got ${totalDelay}ms`);
 });
+
+test('planSmoothScrollSteps generates exact-sum ease-in-out inertia steps and respects reducedMotion', async () => {
+  const { planSmoothScrollSteps } = await loadCdpHelpers();
+
+  assert.deepEqual(planSmoothScrollSteps(0, 0), []);
+
+  const standardSteps = planSmoothScrollSteps(0, 480);
+  assert.ok(standardSteps.length >= 12 && standardSteps.length <= 42);
+  assert.equal(
+    standardSteps.reduce((sum, s) => sum + s.deltaY, 0),
+    480
+  );
+  assert.equal(
+    standardSteps.reduce((sum, s) => sum + s.deltaX, 0),
+    0
+  );
+  const totalDuration = standardSteps.reduce((sum, s) => sum + s.delayMs, 0);
+  assert.ok(
+    totalDuration >= 250 && totalDuration <= 800,
+    `Expected bounded smooth scroll duration, got ${totalDuration}ms`
+  );
+  // Acceleration + inertia: middle step moves faster than first and last steps.
+  const midIdx = Math.floor(standardSteps.length / 2);
+  assert.ok(standardSteps[midIdx].deltaY > standardSteps[0].deltaY);
+  assert.ok(standardSteps[midIdx].deltaY > standardSteps.at(-1).deltaY);
+
+  // Negative & diagonal scroll preserves exact signed sums.
+  const diagonalSteps = planSmoothScrollSteps(-315, 1400);
+  assert.equal(
+    diagonalSteps.reduce((sum, s) => sum + s.deltaX, 0),
+    -315
+  );
+  assert.equal(
+    diagonalSteps.reduce((sum, s) => sum + s.deltaY, 0),
+    1400
+  );
+  const diagonalDuration = diagonalSteps.reduce((sum, s) => sum + s.delayMs, 0);
+  assert.ok(diagonalDuration <= 800);
+
+  // Reduced motion collapses to a single instant step.
+  assert.deepEqual(planSmoothScrollSteps(0, 600, { reducedMotion: true }), [
+    { deltaX: 0, deltaY: 600, delayMs: 0 },
+  ]);
+});

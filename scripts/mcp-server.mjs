@@ -8,6 +8,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -22,7 +23,10 @@ import {
   isUrlAllowed,
   wrapUntrustedPageContent,
 } from './shared/constants.mjs';
+import { extractCallerSessionHints } from './shared/sessions.mjs';
 import { MCP_TOOLS, TOOL_NAMES } from './shared/tools.mjs';
+
+const DEFAULT_SHIM_INSTANCE_ID = crypto.randomUUID();
 
 const UNTRUSTED_CONTENT_TOOLS = new Set([
   'browser_snapshot',
@@ -374,21 +378,37 @@ export async function handleRpcMessage(message, context) {
       }
 
       const bridgeTimeoutMs = computeToolBridgeTimeoutMs(toolName, toolArgs);
-      const callerConversationId =
-        typeof context.callerConversationId === 'string' &&
-        context.callerConversationId.trim().length > 0
-          ? context.callerConversationId.trim()
-          : typeof process.env.ANTIGRAVITY_CONVERSATION_ID === 'string' &&
-              process.env.ANTIGRAVITY_CONVERSATION_ID.trim().length > 0
-            ? process.env.ANTIGRAVITY_CONVERSATION_ID.trim()
-            : undefined;
+      const sessionHints = extractCallerSessionHints({
+        params,
+        toolArgs,
+        context,
+        env: process.env,
+        defaultShimId: DEFAULT_SHIM_INSTANCE_ID,
+      });
       const ipc = await callHubIpc(hub.hubUrl, hub.hubSecret, '/ipc/tool', {
         method: 'POST',
         body: {
           tool: toolName,
           args: toolArgs,
           timeoutMs: bridgeTimeoutMs,
-          ...(callerConversationId ? { callerConversationId } : {}),
+          ...(sessionHints.callerConversationId
+            ? { callerConversationId: sessionHints.callerConversationId }
+            : {}),
+          ...(sessionHints.rootConversationId
+            ? { rootConversationId: sessionHints.rootConversationId }
+            : {}),
+          ...(sessionHints.metaSessionId
+            ? { metaSessionId: sessionHints.metaSessionId }
+            : {}),
+          ...(sessionHints.sessionLabel
+            ? { sessionLabel: sessionHints.sessionLabel }
+            : {}),
+          ...(sessionHints.shimInstanceId
+            ? { shimInstanceId: sessionHints.shimInstanceId }
+            : {}),
+          ...(sessionHints.callerSource
+            ? { callerSource: sessionHints.callerSource }
+            : {}),
         },
         timeoutMs: bridgeTimeoutMs + 5_000,
       });

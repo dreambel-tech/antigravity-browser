@@ -9,12 +9,24 @@ import {
 import { Icon } from '../../components/Icon';
 import { t } from '../../i18n';
 import type {
+  AgentTabGroupColor,
   ExternalAppHandoff,
   ModelOption,
   RegionCaptureAttachment,
   SharedTabSummary,
   TextSelectionContext,
 } from '../../shared/messages';
+
+export interface AgentGroupOption {
+  sessionKey: string;
+  label: string;
+  color: AgentTabGroupColor;
+  tabCount: number;
+  firstTabId: number | null;
+  appConversationId: string | null;
+  hasHandoff: boolean;
+  isRunning: boolean;
+}
 import { EffortSlider } from './EffortSlider';
 import {
   type ModelFamily,
@@ -35,6 +47,10 @@ export interface PromptComposerProps {
   isBusy: boolean;
   activeTabShared: boolean;
   sharedTabs: SharedTabSummary[];
+  tabsTitle?: string | null;
+  agentGroups?: AgentGroupOption[];
+  selectedGroupKey?: string | null;
+  onSelectGroup?: (group: AgentGroupOption) => void;
   textSelection: TextSelectionContext | null;
   regionCaptures: RegionCaptureAttachment[];
   handoffContext?: ExternalAppHandoff | null;
@@ -77,6 +93,10 @@ export function PromptComposer({
   isBusy,
   activeTabShared,
   sharedTabs,
+  tabsTitle = null,
+  agentGroups = [],
+  selectedGroupKey = null,
+  onSelectGroup,
   textSelection,
   regionCaptures,
   handoffContext = null,
@@ -100,12 +120,13 @@ export function PromptComposer({
   onStop,
 }: PromptComposerProps) {
   const [draft, setDraft] = useState('');
-  const [openPopover, setOpenPopover] = useState<'plus' | 'tabs' | 'model' | null>(
-    null
-  );
+  const [openPopover, setOpenPopover] = useState<
+    'plus' | 'tabs' | 'groups' | 'model' | null
+  >(null);
   const [showMoreModels, setShowMoreModels] = useState(false);
   const plusAnchorRef = useRef<HTMLDivElement | null>(null);
   const tabsAnchorRef = useRef<HTMLDivElement | null>(null);
+  const groupsAnchorRef = useRef<HTMLDivElement | null>(null);
   const modelAnchorRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -131,6 +152,12 @@ export function PromptComposer({
   }, [sharedTabs.length, openPopover]);
 
   useEffect(() => {
+    if (agentGroups.length === 0 && openPopover === 'groups') {
+      setOpenPopover(null);
+    }
+  }, [agentGroups.length, openPopover]);
+
+  useEffect(() => {
     if (openPopover !== 'model') {
       setShowMoreModels(false);
       return;
@@ -147,7 +174,9 @@ export function PromptComposer({
         ? plusAnchorRef.current
         : openPopover === 'tabs'
           ? tabsAnchorRef.current
-          : modelAnchorRef.current;
+          : openPopover === 'groups'
+            ? groupsAnchorRef.current
+            : modelAnchorRef.current;
 
     const handlePointerDown = (event: globalThis.PointerEvent) => {
       const target = event.target as Node | null;
@@ -594,7 +623,7 @@ export function PromptComposer({
                   >
                     <div className="prompt-composer__tabs-header">
                       <span className="prompt-composer__popover-label">
-                        {t('sidePanel.sharedTabsTitle')}
+                        {tabsTitle || t('sidePanel.sharedTabsTitle')}
                       </span>
                       {sharedTabs.length > 1 ? (
                         <button
@@ -614,6 +643,9 @@ export function PromptComposer({
                     <div className="prompt-composer__tabs-list">
                       {sharedTabs.map((tab) => {
                         const tabLabel = tab.title || tab.url || `Tab ${tab.id}`;
+                        const showGroupSwatch =
+                          Boolean(tab.agentLabel) ||
+                          (tab.groupColor && tab.groupColor !== 'blue');
                         return (
                           <div key={tab.id} className="prompt-composer__tab-row">
                             <button
@@ -629,9 +661,22 @@ export function PromptComposer({
                                 onFocusTab(tab.id);
                               }}
                             >
+                              {showGroupSwatch ? (
+                                <span
+                                  className={`prompt-composer__tab-swatch prompt-composer__tab-swatch--${
+                                    tab.groupColor ?? 'blue'
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                              ) : null}
                               <span className="prompt-composer__tab-row-title">
                                 {tabLabel}
                               </span>
+                              {showGroupSwatch && tab.agentLabel ? (
+                                <span className="prompt-composer__tab-agent">
+                                  {tab.agentLabel}
+                                </span>
+                              ) : null}
                             </button>
                             <button
                               type="button"
@@ -651,6 +696,92 @@ export function PromptComposer({
                 ) : null}
               </div>
             ) : null}
+
+            {agentGroups.length > 0 ? (() => {
+              const activeGroup =
+                agentGroups.find((g) => g.sessionKey === selectedGroupKey) ??
+                agentGroups[0];
+              return (
+                <div className="prompt-composer__menu-anchor" ref={groupsAnchorRef}>
+                  <button
+                    type="button"
+                    className={`prompt-composer__group-chip${
+                      openPopover === 'groups'
+                        ? ' prompt-composer__group-chip--open'
+                        : ''
+                    }`}
+                    aria-label={t('multiAgent.groupPillAria', {
+                      group: activeGroup.label,
+                    })}
+                    aria-expanded={openPopover === 'groups'}
+                    title={activeGroup.label}
+                    onClick={() =>
+                      setOpenPopover((prev) =>
+                        prev === 'groups' ? null : 'groups'
+                      )
+                    }
+                  >
+                    <span
+                      className={`prompt-composer__group-pill-color prompt-composer__group-pill-color--${activeGroup.color}`}
+                      aria-hidden="true"
+                    />
+                    <Icon name="keyboard_arrow_down" size={15} />
+                  </button>
+
+                  {openPopover === 'groups' ? (
+                    <div
+                      className="prompt-composer__popover prompt-composer__popover--left prompt-composer__popover--groups"
+                      role="menu"
+                      aria-label={t('multiAgent.groupsPopoverTitle')}
+                    >
+                      <div className="prompt-composer__popover-label">
+                        {agentGroups.length >= 2
+                          ? t('multiAgent.groupsPopoverTitle')
+                          : t('multiAgent.singleGroupPopoverTitle')}
+                      </div>
+
+                      <div className="prompt-composer__groups-list">
+                        {agentGroups.map((group) => {
+                          const isSelected =
+                            group.sessionKey === activeGroup.sessionKey;
+                          return (
+                            <button
+                              key={group.sessionKey}
+                              type="button"
+                              className={`prompt-composer__group-row${
+                                isSelected
+                                  ? ' prompt-composer__group-row--selected'
+                                  : ''
+                              }`}
+                              role="menuitemradio"
+                              aria-checked={isSelected}
+                              title={group.label}
+                              onClick={() => {
+                                setOpenPopover(null);
+                                onSelectGroup?.(group);
+                              }}
+                            >
+                              <span
+                                className={`prompt-composer__tab-swatch prompt-composer__tab-swatch--${group.color}`}
+                                aria-hidden="true"
+                              />
+                              <span className="prompt-composer__group-row-name">
+                                {group.label}
+                              </span>
+                              {group.tabCount > 0 ? (
+                                <span className="prompt-composer__group-row-count">
+                                  {group.tabCount}
+                                </span>
+                              ) : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })() : null}
           </div>
 
           <div className="prompt-composer__right">

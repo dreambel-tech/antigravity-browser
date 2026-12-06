@@ -271,3 +271,176 @@ test('window-selection decides open_tab and request_access strategies across sin
     kind: 'none_shareable',
   });
 });
+
+test('multi-agent tab group formatting, session isolation, and syncManagedGroupsWithSessions promotion', async () => {
+  const prevChrome = globalThis.chrome;
+  let nextGroupId = 100;
+  const mockGroups = [];
+  const mockTabs = [
+    { id: 10, windowId: 1, groupId: -1, title: 'Lead Tab', url: 'https://lead.example.com' },
+    { id: 20, windowId: 1, groupId: -1, title: 'Research Tab', url: 'https://research.example.com' },
+    { id: 30, windowId: 1, groupId: -1, title: 'QA Tab', url: 'https://qa.example.com' },
+  ];
+  const storageLocal = {};
+
+  globalThis.chrome = {
+    storage: {
+      local: {
+        get: async (key) => (key in storageLocal ? { [key]: storageLocal[key] } : {}),
+        set: async (obj) => {
+          Object.assign(storageLocal, obj);
+        },
+      },
+      session: {
+        get: async () => ({}),
+        set: async () => {},
+      },
+    },
+    tabGroups: {
+      TAB_GROUP_ID_NONE: -1,
+      query: async (filter = {}) =>
+        mockGroups.filter(
+          (g) => filter.windowId === undefined || g.windowId === filter.windowId
+        ),
+      update: async (groupId, props) => {
+        const grp = mockGroups.find((g) => g.id === groupId);
+        if (!grp) throw new Error(`Missing group ${groupId}`);
+        if (props.title !== undefined) grp.title = props.title;
+        if (props.color !== undefined) grp.color = props.color;
+        return { ...grp };
+      },
+    },
+    tabs: {
+      get: async (tabId) => {
+        const tab = mockTabs.find((t) => t.id === tabId);
+        if (!tab) throw new Error(`Missing tab ${tabId}`);
+        return { ...tab };
+      },
+      query: async (filter = {}) =>
+        mockTabs.filter(
+          (t) => filter.windowId === undefined || t.windowId === filter.windowId
+        ),
+      group: async ({ tabIds, groupId, createProperties }) => {
+        let gid = groupId;
+        if (gid === undefined) {
+          gid = nextGroupId++;
+          mockGroups.push({
+            id: gid,
+            windowId: createProperties?.windowId ?? 1,
+            title: '',
+            color: 'grey',
+          });
+        }
+        for (const tid of tabIds) {
+          const t = mockTabs.find((x) => x.id === tid);
+          if (t) t.groupId = gid;
+        }
+        return gid;
+      },
+    },
+  };
+
+  try {
+    const tabGroup = await loadTabGroupModule();
+
+    // Title formatting & recognition across all three formats
+    assert.equal(tabGroup.formatAgentTabGroupTitle(null, 'antigravity_dot'), 'Antigravity');
+    assert.equal(
+      tabGroup.formatAgentTabGroupTitle('Research', 'antigravity_dot'),
+      'Antigravity • Research'
+    );
+    assert.equal(tabGroup.formatAgentTabGroupTitle('Research', 'agy_dot'), 'AGY • Research');
+    assert.equal(tabGroup.formatAgentTabGroupTitle('Research', 'label_agy'), 'Research (AGY)');
+    assert.equal(tabGroup.isManagedTabGroupTitle('Antigravity'), true);
+    assert.equal(tabGroup.isManagedTabGroupTitle('Antigravity • Research'), true);
+    assert.equal(tabGroup.isManagedTabGroupTitle('AGY • Research'), true);
+    assert.equal(tabGroup.isManagedTabGroupTitle('Research (AGY)'), true);
+    assert.equal(tabGroup.isManagedTabGroupTitle('Personal Tabs'), false);
+
+    // 1. Solo default places tab into blue `Antigravity` group
+    const soloSession = {
+      sessionKey: 'default',
+      label: 'Antigravity',
+      color: 'blue',
+      colorHex: '#6ea8fe',
+      isSoloDefault: true,
+    };
+    const soloGroupId = await tabGroup.ensureAntigravityTabGroup(10, soloSession, {
+      assignOwner: true,
+    });
+    assert.equal(mockGroups.find((g) => g.id === soloGroupId).title, 'Antigravity');
+    assert.equal(mockGroups.find((g) => g.id === soloGroupId).color, 'blue');
+
+    // 2. Named session in the same window creates a distinct colored group
+    const researchSession = {
+      sessionKey: 'label:research',
+      label: 'Research',
+      color: 'purple',
+      colorHex: '#c084fc',
+      isSoloDefault: false,
+    };
+    const researchGroupId = await tabGroup.ensureAntigravityTabGroup(20, researchSession, {
+      assignOwner: true,
+    });
+    assert.notEqual(researchGroupId, soloGroupId);
+    assert.equal(
+      mockGroups.find((g) => g.id === researchGroupId).title,
+      'Antigravity • Research'
+    );
+    assert.equal(mockGroups.find((g) => g.id === researchGroupId).color, 'purple');
+
+    // 3. Another named session gets its own group and scopes findAntigravityGroups
+    const qaSession = {
+      sessionKey: 'label:qa',
+      label: 'QA',
+      color: 'cyan',
+      colorHex: '#38bdf8',
+      isSoloDefault: false,
+    };
+    const qaGroupId = await tabGroup.ensureAntigravityTabGroup(30, qaSession, {
+      assignOwner: true,
+    });
+    assert.notEqual(qaGroupId, researchGroupId);
+    assert.equal(tabGroup.getTabOwner(20)?.sessionKey, 'label:research');
+    assert.equal(tabGroup.getTabOwner(30)?.sessionKey, 'label:qa');
+
+    const onlyResearch = await tabGroup.findAntigravityGroups(1, 'label:research');
+    assert.deepEqual(
+      onlyResearch.map((g) => g.id),
+      [researchGroupId]
+    );
+
+    // 4. Solo->Multi promotion updates solo `Antigravity` title via syncManagedGroupsWithSessions
+    await tabGroup.syncManagedGroupsWithSessions(
+      [
+        {
+          sessionKey: 'default',
+          label: 'Lead Agent',
+          color: 'blue',
+          isSoloDefault: true,
+          tabIds: [10],
+        },
+        {
+          sessionKey: 'label:research',
+          label: 'Research',
+          color: 'purple',
+          isSoloDefault: false,
+          tabIds: [20],
+        },
+      ],
+      true
+    );
+    assert.equal(
+      mockGroups.find((g) => g.id === soloGroupId).title,
+      'Antigravity • Lead Agent'
+    );
+
+    // 5. Changing Tab Group format re-titles existing managed groups cleanly
+    await tabGroup.setTabGroupFormat('agy_dot');
+    assert.equal(mockGroups.find((g) => g.id === soloGroupId).title, 'AGY • Lead Agent');
+    assert.equal(mockGroups.find((g) => g.id === researchGroupId).title, 'AGY • Research');
+    assert.equal(mockGroups.find((g) => g.id === qaGroupId).title, 'AGY • QA');
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
+});

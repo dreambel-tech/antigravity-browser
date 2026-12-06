@@ -7,6 +7,18 @@
         "timeout": 10
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|browser_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/sync-app-titles.mjs --hook pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "type": "command",

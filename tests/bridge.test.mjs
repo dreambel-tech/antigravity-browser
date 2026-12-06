@@ -2884,3 +2884,422 @@ test('Bridge Hub groups same App conversation handoffs beyond burst window and b
     fs.rmSync(brainDir, { recursive: true, force: true });
   }
 });
+
+test('multi-agent shared MCP shim isolates tabs by sessionKey, inherits tabId, rejects cross-agent access, and scopes external handoffs', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-multi-state-'));
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-multi-brain-'));
+
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    appBrainDir: brainDir,
+    pingIntervalMs: 0,
+    runnerFactory: ({ conversationId }) => new MockChatRunner({ conversationId }),
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: { Origin: VALID_EXT_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const extWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/extension',
+      origin: VALID_EXT_ORIGIN,
+    });
+    extWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(extWs, (m) => m.type === 'auth_ok');
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+
+    // Helper calling MCP handleRpcMessage as if coming from one shared stdio shim
+    const callSharedShim = async (id, name, args, meta = undefined) => {
+      const sent = [];
+      const rpcPromise = handleRpcMessage(
+        {
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: {
+            name,
+            arguments: args,
+            ...(meta ? { _meta: meta } : {}),
+          },
+        },
+        {
+          send: (msg) => sent.push(msg),
+          hubHost: host,
+          hubPort: port,
+          stateDir,
+          autoSpawn: false,
+          shimInstanceId: 'shared-shim-1',
+        }
+      );
+      return { rpcPromise, sent };
+    };
+
+    // 1. Agent "Research" opens tab 101 via shared shim
+    const researchCall = await callSharedShim(1, 'browser_open_tab', {
+      url: 'https://docs.example.com/',
+      session: 'Research',
+    });
+    const req1 = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    assert.equal(req1.tool, 'browser_open_tab');
+    assert.equal(req1.session.sessionKey, 'session:research');
+    assert.equal(req1.session.label, 'Research');
+    assert.equal(req1.session.color, 'blue');
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: req1.requestId,
+      ok: true,
+      origin: 'https://docs.example.com',
+      data: { tabId: 101, url: 'https://docs.example.com/', title: 'Docs' },
+    });
+    await researchCall.rpcPromise;
+    assert.equal(researchCall.sent.at(-1).result.isError, undefined);
+
+    const h1 = await nextJsonFrame(spWs, (m) => m.type === 'external_handoff');
+    assert.equal(h1.handoffs.length, 1);
+    assert.equal(h1.handoffs[0].sessionKey, 'session:research');
+
+    // Drain Research's post-open sync_sessions (`multiAgent: true`, 1 session)
+    const syncAfterResearch = await nextJsonFrame(extWs, (m) => m.type === 'sync_sessions');
+    assert.equal(syncAfterResearch.multiAgent, true);
+    assert.equal(syncAfterResearch.sessions.length, 1);
+
+    // 2. Agent "Checkout" enters on the same shared shim -> distinct color & multiAgent sync_sessions
+    const checkoutCall = await callSharedShim(2, 'browser_open_tab', {
+      url: 'https://shop.example.com/cart',
+      session: 'Checkout',
+    });
+
+    const req2 = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    assert.equal(req2.tool, 'browser_open_tab');
+    assert.equal(req2.session.sessionKey, 'session:checkout');
+    assert.equal(req2.session.label, 'Checkout');
+    assert.equal(req2.session.color, 'purple');
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: req2.requestId,
+      ok: true,
+      origin: 'https://shop.example.com',
+      data: { tabId: 202, url: 'https://shop.example.com/cart', title: 'Cart' },
+    });
+    await checkoutCall.rpcPromise;
+
+    const syncAfterCheckout = await nextJsonFrame(extWs, (m) => m.type === 'sync_sessions');
+    assert.equal(syncAfterCheckout.multiAgent, true);
+    assert.equal(syncAfterCheckout.sessions.length, 2);
+    assert.deepEqual(
+      syncAfterCheckout.sessions.map((s) => s.sessionKey).sort(),
+      ['session:checkout', 'session:research']
+    );
+
+    const h2 = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'external_handoff' && m.handoffs?.length === 2
+    );
+    assert.deepEqual(
+      h2.handoffs.map((h) => h.sessionKey).sort(),
+      ['session:checkout', 'session:research']
+    );
+
+    // 3. Subsequent call on tab 101 with NO session hint inherits `session:research` deterministically
+    const inheritCall = await callSharedShim(3, 'browser_click', {
+      tabId: 101,
+      ref: 'e1',
+    });
+    const req3 = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    assert.equal(req3.tool, 'browser_click');
+    assert.equal(req3.session.sessionKey, 'session:research');
+    assert.equal(req3.session.color, 'blue');
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: req3.requestId,
+      ok: true,
+      origin: 'https://docs.example.com',
+      data: { clicked: true },
+    });
+    await inheritCall.rpcPromise;
+
+    await nextJsonFrame(spWs, (m) => m.type === 'external_handoff');
+
+    // 4. Cross-agent access attempt: Research tries to act on Checkout's tab 202 -> fail closed 403
+    const crossCall = await callSharedShim(
+      4,
+      'browser_click',
+      { tabId: 202, ref: 'e2' },
+      { agentLabel: 'Research' }
+    );
+    await crossCall.rpcPromise;
+    assert.equal(crossCall.sent.at(-1).result.isError, true);
+    const crossPayload = JSON.parse(crossCall.sent.at(-1).result.content[0].text);
+    assert.equal(crossPayload.error, 'TAB_OWNED_BY_OTHER_SESSION');
+
+    // 5. Scoped remove_external_handoff_action & chat_send handoffSessionKey clear only target session
+    spWs.sendJson({
+      type: 'chat_send',
+      content: 'Continue research flow',
+      handoffSessionKey: 'session:research',
+    });
+    const dismissedResearch = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'external_handoff_dismissed'
+    );
+    assert.equal(dismissedResearch.sessionKey, 'session:research');
+    assert.equal(dismissedResearch.handoffs.length, 1);
+    assert.equal(dismissedResearch.handoffs[0].sessionKey, 'session:checkout');
+    await nextJsonFrame(spWs, (m) => m.type === 'chat_result');
+
+    // 6. Closing the last tab of Checkout clears its session and stale handoff (no ghost groups)
+    extWs.sendJson({ type: 'tab_closed', tabId: 202 });
+    const checkoutClosed = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'external_handoff_dismissed' && m.sessionKey === 'session:checkout'
+    );
+    assert.equal(checkoutClosed.handoffs.length, 0);
+
+    // 7. PreToolUse /ipc/hook-caller attributes exact conversationId and clean derived label
+    const hookRes = await fetch(`${baseUrl}/ipc/hook-caller`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Antigravity-Hub-Secret': hub.getHubSecret(),
+      },
+      body: JSON.stringify({
+        conversationId: 'conv_hook_design_01',
+        tool: 'browser_open_tab',
+        url: 'https://github.com/dreambel-tech/antigravity-browser',
+        title: 'Antigravity Browser — Design System, Docs & Public-Ready Polish',
+      }),
+    });
+    assert.equal(hookRes.status, 200);
+
+    const hookOpenPromise = fetch(`${baseUrl}/ipc/tool`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Antigravity-Hub-Secret': hub.getHubSecret(),
+      },
+      body: JSON.stringify({
+        tool: 'browser_open_tab',
+        args: { url: 'https://github.com/dreambel-tech/antigravity-browser' },
+        shimInstanceId: 'shared-shim-1',
+      }),
+    });
+    const hookReq = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    assert.equal(hookReq.session.sessionKey, 'conv:conv_hook_design_01');
+    assert.equal(hookReq.session.label, 'Design System');
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: hookReq.requestId,
+      ok: true,
+      origin: 'https://github.com',
+      data: {
+        tabId: 404,
+        url: 'https://github.com/dreambel-tech/antigravity-browser',
+        title: 'antigravity-browser',
+      },
+    });
+    assert.equal((await hookOpenPromise).status, 200);
+
+    spWs.close();
+    extWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
+  }
+});
+
+test('multi-agent targeted emergency_stop and per-tab user_takeover isolate abort to target session and leave Side Panel turn alive', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-stop-state-'));
+  const runners = [];
+
+  class TrackingRunner extends MockChatRunner {
+    constructor(opts) {
+      super(opts);
+      runners.push(this);
+    }
+    async abortTurn() {
+      this.abortedCount += 1;
+      this.busy = false;
+    }
+  }
+
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    pingIntervalMs: 0,
+    runnerFactory: (opts) => new TrackingRunner(opts),
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: { Origin: VALID_EXT_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const extWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/extension',
+      origin: VALID_EXT_ORIGIN,
+    });
+    extWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(extWs, (m) => m.type === 'auth_ok');
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+
+    // Start an active Side Panel chat turn that stays running in the background
+    spWs.sendJson({ type: 'chat_send', content: 'HANG_WITH_TOOL' });
+    await nextJsonFrame(spWs, (m) => m.type === 'chat_tool' && m.toolName === 'browser_wait');
+    assert.equal(runners.length, 1);
+    assert.equal(runners[0].busy, true);
+
+    const invokeTool = (tool, args, sessionLabel = undefined) =>
+      fetch(`${baseUrl}/ipc/tool`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Antigravity-Hub-Secret': hub.getHubSecret(),
+        },
+        body: JSON.stringify({
+          tool,
+          args,
+          ...(sessionLabel ? { sessionLabel } : {}),
+        }),
+      });
+
+    // Establish Alpha on tab 301 and Beta on tab 302 while Side Panel turn is running
+    const alphaOpen = invokeTool('browser_open_tab', { url: 'https://alpha.example.com/', session: 'Alpha' }, 'Alpha');
+    const alphaOpenReq = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: alphaOpenReq.requestId,
+      ok: true,
+      origin: 'https://alpha.example.com',
+      data: { tabId: 301, url: 'https://alpha.example.com/', title: 'Alpha' },
+    });
+    assert.equal((await alphaOpen).status, 200);
+
+    const betaOpen = invokeTool('browser_open_tab', { url: 'https://beta.example.com/', session: 'Beta' }, 'Beta');
+    const betaOpenReq = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: betaOpenReq.requestId,
+      ok: true,
+      origin: 'https://beta.example.com',
+      data: { tabId: 302, url: 'https://beta.example.com/', title: 'Beta' },
+    });
+    assert.equal((await betaOpen).status, 200);
+
+    // 1. Both Alpha and Beta start concurrent slow actions
+    const alphaSlow = invokeTool('browser_wait', { tabId: 301, text: 'AlphaDone' });
+    const alphaSlowReq = await nextJsonFrame(
+      extWs,
+      (m) => m.type === 'tool_request' && m.tool === 'browser_wait' && m.args?.tabId === 301
+    );
+    const betaSlow = invokeTool('browser_wait', { tabId: 302, text: 'BetaDone' });
+    const betaSlowReq = await nextJsonFrame(
+      extWs,
+      (m) => m.type === 'tool_request' && m.tool === 'browser_wait' && m.args?.tabId === 302
+    );
+
+    // Targeted emergency_stop ONLY for `session:alpha`
+    spWs.sendJson({ type: 'emergency_stop', sessionKey: 'session:alpha' });
+    const extStop = await nextJsonFrame(extWs, (m) => m.type === 'emergency_stop');
+    assert.equal(extStop.sessionKey, 'session:alpha');
+
+    const spTakeover = await nextJsonFrame(spWs, (m) => m.type === 'user_takeover');
+    assert.equal(spTakeover.sessionKey, 'session:alpha');
+
+    const alphaSlowRes = await alphaSlow;
+    assert.equal(alphaSlowRes.status, 409);
+    const alphaErrBody = await alphaSlowRes.json();
+    assert.equal(alphaErrBody.error, 'USER_TAKEOVER');
+
+    // Side Panel active turn and Beta's action remain untouched!
+    assert.equal(runners[0].abortedCount, 0);
+    assert.equal(runners[0].busy, true);
+
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: betaSlowReq.requestId,
+      ok: true,
+      origin: 'https://beta.example.com',
+      data: { matched: true },
+    });
+    const betaSlowRes = await betaSlow;
+    assert.equal(betaSlowRes.status, 200);
+    // Avoid unused variable warning conceptually; respond cleanly if extension ever ignores late cancel
+    assert.ok(alphaSlowReq.requestId);
+
+    // 2. Per-tab user_takeover from extension aborts ONLY Beta (tab 302), leaving Alpha alive
+    const alphaClick = invokeTool('browser_click', { tabId: 301, ref: 'e1' });
+    const alphaClickReq = await nextJsonFrame(
+      extWs,
+      (m) => m.type === 'tool_request' && m.tool === 'browser_click' && m.args?.tabId === 301
+    );
+    const betaClick = invokeTool('browser_click', { tabId: 302, ref: 'e2' });
+    await nextJsonFrame(
+      extWs,
+      (m) => m.type === 'tool_request' && m.tool === 'browser_click' && m.args?.tabId === 302
+    );
+
+    extWs.sendJson({ type: 'user_takeover', tabId: 302, sessionKey: 'session:beta' });
+    const spBetaTakeover = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'user_takeover' && m.tabId === 302
+    );
+    assert.equal(spBetaTakeover.sessionKey, 'session:beta');
+
+    const betaClickRes = await betaClick;
+    assert.equal(betaClickRes.status, 409);
+    const betaErrBody = await betaClickRes.json();
+    assert.equal(betaErrBody.error, 'USER_TAKEOVER');
+
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: alphaClickReq.requestId,
+      ok: true,
+      origin: 'https://alpha.example.com',
+      data: { clicked: true },
+    });
+    const alphaClickRes = await alphaClick;
+    assert.equal(alphaClickRes.status, 200);
+    assert.equal(runners[0].abortedCount, 0);
+
+    spWs.close();
+    extWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});

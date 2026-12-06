@@ -374,6 +374,41 @@ function hasAppTranscript(conversationId, appBrainDir) {
   return resolveAppTranscriptPath(conversationId, appBrainDir) !== null;
 }
 
+function extractCleanFallbackTitle(cleanedContent) {
+  const lines = String(cleanedContent ?? '').split(/\r?\n/);
+  for (const rawLine of lines) {
+    let line = rawLine
+      .replace(/^\s*>+\s*/g, '')
+      .replace(/^\s*#+\s*/g, '')
+      .replace(/^\s*(?:[-*•]\s+|\d+[.)]\s+)/g, '')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/__([^_]+)__/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!line) {
+      continue;
+    }
+    if (
+      /^(?:objectifs?|contexte?|goals?|summary|r[ée]sum[ée]|[ée]tat|status|t[âa]ches?|tasks?|brief|prompt|notes?|introduction|intro)$/i.test(
+        line
+      )
+    ) {
+      continue;
+    }
+    line = line
+      .replace(
+        /^(?:reprise\s+de\s+session|session\s+relay|relay\s+brief|brief\s+de\s+relais|handoff)(?:\s*\([^)]*\))?\s*[:\-—–]?\s*/i,
+        ''
+      )
+      .trim();
+    if (line) {
+      return summarizeText(line, 60);
+    }
+  }
+  return summarizeText(cleanedContent, 60);
+}
+
 /**
  * Extracts a fallback display title from the first USER_INPUT entry in a transcript.
  * @param {string} transcriptPath
@@ -397,7 +432,7 @@ function readFirstUserTitle(transcriptPath) {
         if (parsed?.type === 'USER_INPUT' && typeof parsed.content === 'string') {
           const cleaned = cleanAppUserContent(parsed.content);
           if (cleaned) {
-            return summarizeText(cleaned, 60);
+            return extractCleanFallbackTitle(cleaned);
           }
         }
       }

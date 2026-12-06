@@ -1,2 +1,2 @@
 export { PromptComposer } from './PromptComposer';
-export type { PromptComposerProps } from './PromptComposer';
+export type { AgentGroupOption, PromptComposerProps } from './PromptComposer';

@@ -508,4 +508,57 @@
       color: var(--ink);
     }
   }
+
+  &__agent-chip {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 8px 0 9px;
+    border-right: 1px solid var(--hairline);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+
+  &__swatch {
+    width: 3px;
+    height: 12px;
+    border-radius: var(--r-pill);
+    flex: none;
+    background-color: var(--agent-blue);
+
+    &--blue {
+      background-color: var(--agent-blue);
+    }
+
+    &--purple {
+      background-color: var(--agent-purple);
+    }
+
+    &--cyan {
+      background-color: var(--agent-cyan);
+    }
+
+    &--green {
+      background-color: var(--agent-green);
+    }
+
+    &--orange {
+      background-color: var(--agent-orange);
+    }
+
+    &--pink {
+      background-color: var(--agent-pink);
+    }
+
+    &--yellow {
+      background-color: var(--agent-yellow);
+    }
+
+    &--red {
+      background-color: var(--agent-red);
+    }
+  }
 }

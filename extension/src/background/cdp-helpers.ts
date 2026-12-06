@@ -416,6 +416,79 @@ export interface OrganicTypingStep {
   delayMs: number;
 }
 
+export interface SmoothScrollStep {
+  deltaX: number;
+  deltaY: number;
+  delayMs: number;
+}
+
+/**
+ * Plans progressive mouse-wheel pulses along a smooth ease-in-out inertia curve
+ * so scrolling feels fluid and legible without rounding drift.
+ */
+export function planSmoothScrollSteps(
+  rawDeltaX: number,
+  rawDeltaY: number,
+  options: { reducedMotion?: boolean } = {}
+): SmoothScrollStep[] {
+  const totalX = Number.isFinite(rawDeltaX) ? Math.round(rawDeltaX) : 0;
+  const totalY = Number.isFinite(rawDeltaY) ? Math.round(rawDeltaY) : 0;
+  if (totalX === 0 && totalY === 0) {
+    return [];
+  }
+
+  const distance = Math.hypot(totalX, totalY);
+  if (options.reducedMotion || distance < 24) {
+    return [{ deltaX: totalX, deltaY: totalY, delayMs: 0 }];
+  }
+
+  const durationMs = Math.round(Math.min(720, Math.max(300, 220 + distance * 0.45)));
+  const maxStepsByDistance = Math.max(4, Math.ceil(distance / 3));
+  const stepCount = Math.min(42, maxStepsByDistance, Math.max(8, Math.round(durationMs / 17)));
+  const frameIntervalMs = Math.max(12, Math.round(durationMs / stepCount));
+
+  // Blended sine + cubic ease-in-out gives a gentle launch, steady cruise, and soft inertia settle.
+  const easeInertia = (t: number): number => {
+    const sine = 0.5 * (1 - Math.cos(Math.PI * t));
+    const cubic = t < 0.5 ? 4 * t * t * t : 1 - ((-2 * t + 2) ** 3) / 2;
+    return 0.35 * sine + 0.65 * cubic;
+  };
+
+  const steps: SmoothScrollStep[] = [];
+  let prevX = 0;
+  let prevY = 0;
+  let pendingDelayMs = 0;
+
+  for (let i = 1; i <= stepCount; i += 1) {
+    const isLast = i === stepCount;
+    const progress = isLast ? 1 : easeInertia(i / stepCount);
+    const nextX = isLast ? totalX : Math.round(totalX * progress);
+    const nextY = isLast ? totalY : Math.round(totalY * progress);
+    const stepX = nextX - prevX;
+    const stepY = nextY - prevY;
+
+    if (stepX === 0 && stepY === 0 && !isLast) {
+      pendingDelayMs += frameIntervalMs;
+      continue;
+    }
+
+    if (stepX !== 0 || stepY !== 0) {
+      steps.push({
+        deltaX: stepX,
+        deltaY: stepY,
+        delayMs: isLast ? 0 : frameIntervalMs + pendingDelayMs,
+      });
+      pendingDelayMs = 0;
+      prevX = nextX;
+      prevY = nextY;
+    } else if (steps.length > 0 && isLast) {
+      steps[steps.length - 1].delayMs = 0;
+    }
+  }
+
+  return steps;
+}
+
 /**
  * Plans brisk, human-followable typing bursts for a single line of text without
  * splitting UTF-16 surrogate pairs. Short messages type char-by-char; longer text

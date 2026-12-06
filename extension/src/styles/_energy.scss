@@ -11,6 +11,7 @@
 
 .en-lit {
   position: relative;
+  --capsule-ink: var(--capsule-blue-ink);
   --lit-stops: transparent 0deg 200deg,
     oklch(0.58 0.24 278) 255deg,
     oklch(0.74 0.17 240) 310deg,
@@ -19,10 +20,74 @@
 }
 
 .en-lit--blue {
+  --capsule-ink: var(--capsule-blue-ink);
   --lit-stops: transparent 0deg 215deg,
     oklch(0.62 0.19 262) 270deg,
     oklch(0.78 0.14 235) 320deg,
     oklch(0.92 0.07 215) 346deg,
+    transparent 360deg;
+}
+
+.en-lit--purple {
+  --capsule-ink: var(--agent-purple);
+  --lit-stops: transparent 0deg 215deg,
+    oklch(0.60 0.22 296) 270deg,
+    oklch(0.76 0.16 308) 320deg,
+    oklch(0.90 0.09 316) 346deg,
+    transparent 360deg;
+}
+
+.en-lit--cyan {
+  --capsule-ink: var(--agent-cyan);
+  --lit-stops: transparent 0deg 215deg,
+    oklch(0.62 0.15 212) 270deg,
+    oklch(0.78 0.13 200) 320deg,
+    oklch(0.92 0.07 192) 346deg,
+    transparent 360deg;
+}
+
+.en-lit--green {
+  --capsule-ink: var(--agent-green);
+  --lit-stops: transparent 0deg 215deg,
+    oklch(0.60 0.16 156) 270deg,
+    oklch(0.76 0.14 166) 320deg,
+    oklch(0.90 0.08 176) 346deg,
+    transparent 360deg;
+}
+
+.en-lit--orange {
+  --capsule-ink: var(--agent-orange);
+  --lit-stops: transparent 0deg 215deg,
+    oklch(0.66 0.19 46) 270deg,
+    oklch(0.79 0.16 62) 320deg,
+    oklch(0.92 0.09 76) 346deg,
+    transparent 360deg;
+}
+
+.en-lit--pink {
+  --capsule-ink: var(--agent-pink);
+  --lit-stops: transparent 0deg 215deg,
+    oklch(0.62 0.22 350) 270deg,
+    oklch(0.78 0.16 340) 320deg,
+    oklch(0.91 0.08 334) 346deg,
+    transparent 360deg;
+}
+
+.en-lit--yellow {
+  --capsule-ink: var(--agent-yellow);
+  --lit-stops: transparent 0deg 215deg,
+    oklch(0.76 0.17 86) 270deg,
+    oklch(0.86 0.14 92) 320deg,
+    oklch(0.94 0.07 96) 346deg,
+    transparent 360deg;
+}
+
+.en-lit--red {
+  --capsule-ink: var(--agent-red);
+  --lit-stops: transparent 0deg 215deg,
+    oklch(0.60 0.21 25) 270deg,
+    oklch(0.74 0.16 18) 320deg,
+    oklch(0.90 0.08 12) 346deg,
     transparent 360deg;
 }
 
@@ -80,15 +145,19 @@
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  height: 40px;
+  gap: 8px;
+  height: 36px;
+  max-width: 100%;
   padding: 0 14px;
   border-radius: var(--r-pill);
   background: var(--elevated);
-  color: var(--capsule-blue-ink);
-  box-shadow: var(--shadow-1);
-  font-size: 14px;
+  color: var(--capsule-ink, var(--capsule-blue-ink));
+  box-shadow: var(--shadow-2);
+  font-size: 13px;
   font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .en-stop-iconbtn {

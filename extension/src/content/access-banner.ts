@@ -1,4 +1,5 @@
 import { t } from '../i18n';
+import type { AgentTabGroupColor } from '../shared/messages';
 import { safeSendRuntimeMessage } from './runtime';
 
 const ACCESS_REQUEST_ROOT_ID = 'antigravity-access-request-root';
@@ -155,7 +156,8 @@ export function unmountAccessRequestBanner(requestId?: string): void {
 
 export function showAccessRequestBanner(
   requestId: string,
-  reason: string | null
+  reason: string | null,
+  options?: { agentLabel?: string | null; color?: AgentTabGroupColor }
 ): void {
   unmountAccessRequestBanner();
 
@@ -169,11 +171,18 @@ export function showAccessRequestBanner(
   const card = document.createElement('section');
   card.className = 'en-access-card';
   card.setAttribute('role', 'dialog');
-  card.setAttribute('aria-label', t('accessRequest.title'));
+  const agentLabel =
+    typeof options?.agentLabel === 'string' && options.agentLabel.trim()
+      ? options.agentLabel.trim()
+      : null;
+  const headingText = agentLabel
+    ? t('accessRequest.agentTitle', { agent: agentLabel })
+    : t('accessRequest.title');
+  card.setAttribute('aria-label', headingText);
 
   const title = document.createElement('h2');
   title.className = 'en-access-title';
-  title.textContent = t('accessRequest.title');
+  title.textContent = headingText;
 
   const copy = document.createElement('p');
   copy.className = 'en-access-copy';

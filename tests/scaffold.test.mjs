@@ -15,6 +15,15 @@ import {
   isUrlAllowed,
   wrapUntrustedPageContent,
 } from '../scripts/shared/constants.mjs';
+import {
+  AGENT_TAB_GROUP_COLORS,
+  allocateAgentColor,
+  deriveLabelFromUrl,
+  deriveShortLabelFromTitle,
+  extractCallerSessionHints,
+  normalizeAgentLabel,
+  slugifySessionLabel,
+} from '../scripts/shared/sessions.mjs';
 import { MCP_TOOLS } from '../scripts/shared/tools.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -238,4 +247,86 @@ test('MCP handleRpcMessage and Bridge Hub HTTP /health work cleanly', async () =
     await hub.stop();
     fs.rmSync(tempStateDir, { recursive: true, force: true });
   }
+});
+
+test('entry tools expose optional session schema and shared sessions helpers normalize & allocate deterministically', () => {
+  const entryTools = new Set([
+    'browser_status',
+    'browser_list_tabs',
+    'browser_request_access',
+    'browser_open_tab',
+  ]);
+  for (const tool of MCP_TOOLS) {
+    const props = tool.inputSchema?.properties ?? {};
+    if (entryTools.has(tool.name)) {
+      assert.equal(props.session?.type, 'string', `${tool.name} should declare string session schema`);
+      assert.equal(props.session?.maxLength, 48);
+    } else {
+      assert.equal(props.session, undefined, `${tool.name} should inherit session by tabId`);
+    }
+  }
+
+  assert.equal(normalizeAgentLabel('  Research\n\tAgent  '), 'Research Agent');
+  assert.equal(normalizeAgentLabel('   '), null);
+  assert.equal(normalizeAgentLabel(123), null);
+  assert.equal(normalizeAgentLabel('Very Long Multi-Agent Label That Exceeds Limit', 12).endsWith('…'), true);
+  assert.equal(normalizeAgentLabel('Very Long Multi-Agent Label That Exceeds Limit', 12).length <= 12, true);
+
+  assert.equal(slugifySessionLabel('Équipe QA / #2!'), 'equipe-qa-2');
+  assert.equal(deriveShortLabelFromTitle('Multi Agent Chrome Refactor'), 'Multi Agent Chrome');
+  assert.equal(
+    deriveShortLabelFromTitle('Multi-Agent Chrome Use (v0.3.0)'),
+    'Multi-Agent Chrome'
+  );
+  assert.equal(
+    deriveShortLabelFromTitle(
+      'Antigravity Browser — Design System, Docs & Public-Ready Polish'
+    ),
+    'Design System'
+  );
+  assert.equal(
+    deriveShortLabelFromTitle('## 1. Objectif\nConcevoir le support Multi-Agent'),
+    'Concevoir'
+  );
+  assert.equal(
+    deriveShortLabelFromTitle(
+      'Reprise de session (brief de relais) — Capitalisation Design System'
+    ),
+    'Capitalisation'
+  );
+  assert.equal(deriveShortLabelFromTitle('## 1. Objectif', 'Instagram'), 'Instagram');
+  assert.equal(deriveShortLabelFromTitle('', 'Fallback'), 'Fallback');
+  assert.equal(deriveLabelFromUrl('https://www.instagram.com/'), 'Instagram');
+  assert.equal(deriveLabelFromUrl('https://github.com/dreambel-tech/antigravity-browser'), 'GitHub');
+  assert.equal(deriveLabelFromUrl('http://localhost:5173/app'), 'localhost:5173');
+
+  assert.equal(allocateAgentColor([]), 'blue');
+  assert.equal(allocateAgentColor(['blue']), 'purple');
+  assert.equal(allocateAgentColor(AGENT_TAB_GROUP_COLORS), 'blue');
+  assert.equal(
+    allocateAgentColor([...AGENT_TAB_GROUP_COLORS, 'blue', 'purple']),
+    'cyan'
+  );
+
+  const hints = extractCallerSessionHints({
+    params: {
+      _meta: {
+        conversationId: 'conv_alpha_1234',
+        rootConversationId: 'conv_root_9999',
+        sessionId: 'meta-sess-1',
+        agentLabel: 'Meta Agent',
+      },
+    },
+    toolArgs: { session: 'Explicit Research' },
+    env: { ANTIGRAVITY_CONVERSATION_ID: 'env_conv_should_lose', ANTIGRAVITY_BROWSER_CALLER_SOURCE: 'sidepanel' },
+    defaultShimId: 'shim-1',
+  });
+  assert.deepEqual(hints, {
+    callerConversationId: 'conv_alpha_1234',
+    rootConversationId: 'conv_root_9999',
+    metaSessionId: 'meta-sess-1',
+    sessionLabel: 'Explicit Research',
+    shimInstanceId: 'shim-1',
+    callerSource: 'sidepanel',
+  });
 });

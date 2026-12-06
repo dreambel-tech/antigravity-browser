@@ -1,30 +1,265 @@
-export const TAB_GROUP_TITLE = 'Antigravity';
+import type {
+  AgentTabGroupColor,
+  TabGroupNameFormat,
+  ToolSessionContext,
+} from '../shared/messages';
 
-/**
- * Finds all dedicated Antigravity Chrome Tab Groups (optionally scoped to one window).
- */
-export async function findAntigravityGroups(
-  windowId?: number
-): Promise<chrome.tabGroups.TabGroup[]> {
-  const query: chrome.tabGroups.QueryInfo =
-    windowId === undefined
-      ? { title: TAB_GROUP_TITLE }
-      : { title: TAB_GROUP_TITLE, windowId };
-  return chrome.tabGroups.query(query);
+export const TAB_GROUP_TITLE = 'Antigravity';
+const STORAGE_FORMAT_KEY = 'antigravityTabGroupFormat';
+const SESSION_GROUPS_KEY = 'antigravityManagedGroupsV1';
+const SESSION_OWNERS_KEY = 'antigravityTabOwnersV1';
+
+export interface ManagedGroupMeta {
+  sessionKey: string;
+  label: string | null;
+  color: AgentTabGroupColor;
+}
+
+export interface TabOwnerMeta {
+  sessionKey: string;
+  label: string | null;
+  color: AgentTabGroupColor;
+}
+
+export interface SyncSessionSpec {
+  sessionKey: string;
+  label: string | null;
+  color: AgentTabGroupColor;
+  isSoloDefault?: boolean;
+  tabIds?: number[];
+}
+
+const VALID_COLORS = new Set<AgentTabGroupColor>([
+  'blue',
+  'purple',
+  'cyan',
+  'green',
+  'orange',
+  'pink',
+  'yellow',
+  'red',
+]);
+
+let currentFormat: TabGroupNameFormat = 'antigravity_dot';
+let stateHydrated = false;
+const managedGroups = new Map<number, ManagedGroupMeta>();
+const tabOwners = new Map<number, TabOwnerMeta>();
+
+export function normalizeTabGroupFormat(raw: unknown): TabGroupNameFormat {
+  if (raw === 'agy_dot' || raw === 'label_agy' || raw === 'antigravity_dot') {
+    return raw;
+  }
+  return 'antigravity_dot';
+}
+
+function sanitizeLabel(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const clean = raw
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) {
+    return null;
+  }
+  return clean.length <= 22 ? clean : `${clean.slice(0, 21).trimEnd()}…`;
 }
 
 /**
- * Finds the first matching Antigravity Chrome Tab Group if it exists.
+ * Formats a Chrome Tab Group title according to the user's configured format.
+ */
+export function formatAgentTabGroupTitle(
+  label?: string | null,
+  format: TabGroupNameFormat = currentFormat
+): string {
+  const clean = sanitizeLabel(label);
+  if (!clean) {
+    return TAB_GROUP_TITLE;
+  }
+  if (format === 'agy_dot') {
+    return `AGY • ${clean}`;
+  }
+  if (format === 'label_agy') {
+    return `${clean} (AGY)`;
+  }
+  return `${TAB_GROUP_TITLE} • ${clean}`;
+}
+
+/**
+ * Checks whether a Chrome Tab Group title belongs to Antigravity Browser.
+ */
+export function isManagedTabGroupTitle(title: string | undefined): boolean {
+  if (typeof title !== 'string' || title.length === 0) {
+    return false;
+  }
+  return (
+    title === TAB_GROUP_TITLE ||
+    title.startsWith(`${TAB_GROUP_TITLE} • `) ||
+    title.startsWith('AGY • ') ||
+    /^.+\s\(AGY\)$/.test(title)
+  );
+}
+
+async function hydrateStateOnce(): Promise<void> {
+  if (stateHydrated) {
+    return;
+  }
+  stateHydrated = true;
+  if (typeof chrome === 'undefined') {
+    return;
+  }
+  try {
+    const localData = await chrome.storage?.local?.get?.(STORAGE_FORMAT_KEY);
+    if (localData && STORAGE_FORMAT_KEY in localData) {
+      currentFormat = normalizeTabGroupFormat(localData[STORAGE_FORMAT_KEY]);
+    }
+  } catch {
+    // Ignore storage unavailability in tests/restricted contexts.
+  }
+  try {
+    const sessionStorage = chrome.storage?.session;
+    if (!sessionStorage?.get) {
+      return;
+    }
+    const stored = await sessionStorage.get([SESSION_GROUPS_KEY, SESSION_OWNERS_KEY]);
+    const rawGroups = stored?.[SESSION_GROUPS_KEY];
+    if (rawGroups && typeof rawGroups === 'object' && !Array.isArray(rawGroups)) {
+      for (const [rawId, meta] of Object.entries(rawGroups as Record<string, unknown>)) {
+        const gid = Number.parseInt(rawId, 10);
+        const rec = meta as Partial<ManagedGroupMeta> | null;
+        if (
+          Number.isInteger(gid) &&
+          gid > 0 &&
+          rec &&
+          typeof rec.sessionKey === 'string' &&
+          VALID_COLORS.has(rec.color as AgentTabGroupColor)
+        ) {
+          managedGroups.set(gid, {
+            sessionKey: rec.sessionKey,
+            label: sanitizeLabel(rec.label),
+            color: rec.color as AgentTabGroupColor,
+          });
+        }
+      }
+    }
+    const rawOwners = stored?.[SESSION_OWNERS_KEY];
+    if (rawOwners && typeof rawOwners === 'object' && !Array.isArray(rawOwners)) {
+      for (const [rawId, meta] of Object.entries(rawOwners as Record<string, unknown>)) {
+        const tid = Number.parseInt(rawId, 10);
+        const rec = meta as Partial<TabOwnerMeta> | null;
+        if (
+          Number.isInteger(tid) &&
+          tid > 0 &&
+          rec &&
+          typeof rec.sessionKey === 'string' &&
+          VALID_COLORS.has(rec.color as AgentTabGroupColor)
+        ) {
+          tabOwners.set(tid, {
+            sessionKey: rec.sessionKey,
+            label: sanitizeLabel(rec.label),
+            color: rec.color as AgentTabGroupColor,
+          });
+        }
+      }
+    }
+  } catch {
+    // Ignore session storage errors.
+  }
+}
+
+function persistSessionMaps(): void {
+  if (typeof chrome === 'undefined' || !chrome.storage?.session?.set) {
+    return;
+  }
+  const groupsObj: Record<string, ManagedGroupMeta> = {};
+  for (const [gid, meta] of managedGroups.entries()) {
+    groupsObj[String(gid)] = meta;
+  }
+  const ownersObj: Record<string, TabOwnerMeta> = {};
+  for (const [tid, meta] of tabOwners.entries()) {
+    ownersObj[String(tid)] = meta;
+  }
+  void chrome.storage.session
+    .set({
+      [SESSION_GROUPS_KEY]: groupsObj,
+      [SESSION_OWNERS_KEY]: ownersObj,
+    })
+    .catch(() => {});
+}
+
+export async function getTabGroupFormat(): Promise<TabGroupNameFormat> {
+  await hydrateStateOnce();
+  return currentFormat;
+}
+
+export async function setTabGroupFormat(
+  nextFormat: TabGroupNameFormat
+): Promise<TabGroupNameFormat> {
+  await hydrateStateOnce();
+  const normalized = normalizeTabGroupFormat(nextFormat);
+  currentFormat = normalized;
+  if (typeof chrome !== 'undefined' && chrome.storage?.local?.set) {
+    await chrome.storage.local.set({ [STORAGE_FORMAT_KEY]: normalized }).catch(() => {});
+  }
+  // Retitle all existing managed groups with explicit labels immediately.
+  const groups = await findAntigravityGroups();
+  await Promise.all(
+    groups.map(async (group) => {
+      const meta = managedGroups.get(group.id);
+      if (!meta?.label) {
+        return;
+      }
+      const nextTitle = formatAgentTabGroupTitle(meta.label, normalized);
+      if (group.title !== nextTitle) {
+        await chrome.tabGroups?.update?.(group.id, { title: nextTitle }).catch(() => {});
+      }
+    })
+  );
+  return normalized;
+}
+
+/**
+ * Finds all managed Antigravity Chrome Tab Groups (optionally scoped to one window
+ * and/or a specific agent session key).
+ */
+export async function findAntigravityGroups(
+  windowId?: number,
+  sessionKey?: string | null
+): Promise<chrome.tabGroups.TabGroup[]> {
+  await hydrateStateOnce();
+  const query: chrome.tabGroups.QueryInfo =
+    windowId === undefined ? {} : { windowId };
+  const allGroups = await chrome.tabGroups.query(query);
+  return allGroups.filter((group) => {
+    const meta = managedGroups.get(group.id);
+    const managed = Boolean(meta) || isManagedTabGroupTitle(group.title);
+    if (!managed) {
+      return false;
+    }
+    if (sessionKey) {
+      if (meta) {
+        return meta.sessionKey === sessionKey;
+      }
+      return sessionKey === 'default' && group.title === TAB_GROUP_TITLE;
+    }
+    return true;
+  });
+}
+
+/**
+ * Finds the first matching managed Antigravity Tab Group if it exists.
  */
 export async function findAntigravityGroup(
-  windowId?: number
+  windowId?: number,
+  sessionKey?: string | null
 ): Promise<chrome.tabGroups.TabGroup | null> {
-  const groups = await findAntigravityGroups(windowId);
+  const groups = await findAntigravityGroups(windowId, sessionKey);
   return groups[0] ?? null;
 }
 
 /**
- * Returns all Antigravity Tab Groups and their deduplicated member tabs across windows.
+ * Returns all managed Antigravity Tab Groups and their deduplicated member tabs.
  */
 export async function getAntigravitySharedTabs(
   windowId?: number
@@ -50,49 +285,188 @@ export async function getAntigravitySharedTabs(
   return { groups, tabs };
 }
 
+export function getTabOwner(tabId: number): TabOwnerMeta | null {
+  return tabOwners.get(tabId) ?? null;
+}
+
+export function getManagedGroupMeta(groupId: number): ManagedGroupMeta | null {
+  return managedGroups.get(groupId) ?? null;
+}
+
+export function clearTabOwner(tabId: number): void {
+  if (tabOwners.delete(tabId)) {
+    persistSessionMaps();
+  }
+}
+
+export function clearManagedGroup(groupId: number): void {
+  if (managedGroups.delete(groupId)) {
+    persistSessionMaps();
+  }
+}
+
+export function getSessionTabIds(sessionKey: string): number[] {
+  const ids: number[] = [];
+  for (const [tabId, meta] of tabOwners.entries()) {
+    if (meta.sessionKey === sessionKey) {
+      ids.push(tabId);
+    }
+  }
+  return ids;
+}
+
 /**
- * Adds a tab to the Antigravity Tab Group, creating the group if needed.
+ * Adds a tab to the target session's Antigravity Tab Group, creating or styling
+ * the group cleanly (solo = blue `Antigravity`; multi/named = colored `Antigravity • <label>`).
  */
-export async function ensureAntigravityTabGroup(tabId: number): Promise<number> {
+export async function ensureAntigravityTabGroup(
+  tabId: number,
+  session?: ToolSessionContext | null,
+  options: { assignOwner?: boolean } = {}
+): Promise<number> {
+  await hydrateStateOnce();
   const tab = await chrome.tabs.get(tabId);
-  const existing = await findAntigravityGroup(tab.windowId);
+
+  const isSolo = !session || session.isSoloDefault;
+  const sessionKey = isSolo ? 'default' : session.sessionKey;
+  const label = isSolo ? null : sanitizeLabel(session.label);
+  const color: AgentTabGroupColor = isSolo
+    ? 'blue'
+    : VALID_COLORS.has(session.color)
+      ? session.color
+      : 'blue';
+  const targetTitle = isSolo
+    ? TAB_GROUP_TITLE
+    : formatAgentTabGroupTitle(label, currentFormat);
+
+  const existing = await findAntigravityGroup(tab.windowId, sessionKey);
+  let groupId: number;
 
   if (existing) {
     await chrome.tabs.group({ tabIds: [tabId], groupId: existing.id });
-    return existing.id;
+    groupId = existing.id;
+    if (existing.title !== targetTitle || existing.color !== color) {
+      await chrome.tabGroups
+        ?.update?.(groupId, { title: targetTitle, color })
+        .catch(() => {});
+    }
+  } else {
+    groupId = await chrome.tabs.group({
+      tabIds: [tabId],
+      createProperties: { windowId: tab.windowId },
+    });
+    await chrome.tabGroups.update(groupId, {
+      title: targetTitle,
+      color,
+    });
   }
 
-  const groupId = await chrome.tabs.group({
-    tabIds: [tabId],
-    createProperties: { windowId: tab.windowId },
-  });
-  await chrome.tabGroups.update(groupId, {
-    title: TAB_GROUP_TITLE,
-    color: 'blue',
-  });
+  managedGroups.set(groupId, { sessionKey, label, color });
+  if (options.assignOwner && session && !isSolo) {
+    tabOwners.set(tabId, { sessionKey: session.sessionKey, label, color });
+  } else if (options.assignOwner && session?.sessionKey) {
+    tabOwners.set(tabId, {
+      sessionKey: session.sessionKey,
+      label,
+      color,
+    });
+  }
+  persistSessionMaps();
   return groupId;
+}
+
+/**
+ * Synchronizes existing Chrome Tab Groups with Hub session descriptors (e.g. when a
+ * second concurrent agent enters and solo `Antigravity` promotes to a labeled group).
+ */
+export async function syncManagedGroupsWithSessions(
+  sessions: SyncSessionSpec[],
+  multiAgent: boolean
+): Promise<void> {
+  await hydrateStateOnce();
+  if (!Array.isArray(sessions) || sessions.length === 0) {
+    return;
+  }
+
+  const allGroups = await findAntigravityGroups();
+  const groupsById = new Map(allGroups.map((g) => [g.id, g]));
+
+  for (const spec of sessions) {
+    const isSolo = !multiAgent && Boolean(spec.isSoloDefault);
+    const label = isSolo ? null : sanitizeLabel(spec.label);
+    const color: AgentTabGroupColor = isSolo
+      ? 'blue'
+      : VALID_COLORS.has(spec.color)
+        ? spec.color
+        : 'blue';
+    const nextTitle = isSolo
+      ? TAB_GROUP_TITLE
+      : formatAgentTabGroupTitle(label, currentFormat);
+
+    const groupIdsToUpdate = new Set<number>();
+    for (const [gid, meta] of managedGroups.entries()) {
+      if (meta.sessionKey === spec.sessionKey && groupsById.has(gid)) {
+        groupIdsToUpdate.add(gid);
+      }
+    }
+
+    if (Array.isArray(spec.tabIds)) {
+      for (const tid of spec.tabIds) {
+        tabOwners.set(tid, { sessionKey: spec.sessionKey, label, color });
+        try {
+          const tab = await chrome.tabs.get(tid);
+          if (
+            typeof tab.groupId === 'number' &&
+            tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE &&
+            groupsById.has(tab.groupId)
+          ) {
+            groupIdsToUpdate.add(tab.groupId);
+          }
+        } catch {
+          // Ignore closed tabs.
+        }
+      }
+    }
+
+    for (const gid of groupIdsToUpdate) {
+      const grp = groupsById.get(gid);
+      managedGroups.set(gid, { sessionKey: spec.sessionKey, label, color });
+      if (grp && (grp.title !== nextTitle || grp.color !== color)) {
+        await chrome.tabGroups
+          ?.update?.(gid, { title: nextTitle, color })
+          .catch(() => {});
+      }
+    }
+  }
+
+  persistSessionMaps();
 }
 
 /**
  * Enforces strict Tab Group isolation before inspecting or acting on any tab.
  */
 export async function isTabInAntigravityGroup(tabId: number): Promise<boolean> {
+  await hydrateStateOnce();
   try {
     const tab = await chrome.tabs.get(tabId);
     if (tab.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) {
       return false;
     }
+    if (managedGroups.has(tab.groupId)) {
+      return true;
+    }
     const group = await chrome.tabGroups.get(tab.groupId);
-    return group.title === TAB_GROUP_TITLE;
+    return isManagedTabGroupTitle(group.title);
   } catch {
     return false;
   }
 }
 
 /**
- * Removes a single tab from the Antigravity Tab Group without closing it.
+ * Removes a single tab from its managed Antigravity Tab Group without closing it.
  */
 export async function unshareTab(tabId: number): Promise<void> {
+  clearTabOwner(tabId);
   try {
     await chrome.tabs.ungroup(tabId);
   } catch {
@@ -101,7 +475,7 @@ export async function unshareTab(tabId: number): Promise<void> {
 }
 
 /**
- * Removes all tabs from the Antigravity Tab Group across all windows and returns their IDs.
+ * Removes all tabs from managed Antigravity Tab Groups across all windows.
  */
 export async function unshareAllTabs(): Promise<number[]> {
   const { tabs } = await getAntigravitySharedTabs();
@@ -111,6 +485,11 @@ export async function unshareAllTabs(): Promise<number[]> {
   if (tabIds.length === 0) {
     return [];
   }
+  for (const id of tabIds) {
+    tabOwners.delete(id);
+  }
+  managedGroups.clear();
+  persistSessionMaps();
   try {
     await chrome.tabs.ungroup(tabIds as [number, ...number[]]);
   } catch {

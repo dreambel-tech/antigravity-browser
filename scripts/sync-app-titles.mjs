@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getHubStatePath } from './shared/constants.mjs';
-import { saveAppTitlesCache } from './shared/conversations.mjs';
+import { loadAppTitlesCache, saveAppTitlesCache } from './shared/conversations.mjs';
 
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/;
 
@@ -129,13 +129,14 @@ export async function syncAppTitles({
   return { synced: true, count: Object.keys(conversationsMap).length };
 }
 
-function drainStdin(timeoutMs = 200) {
+function readHookStdinJson(timeoutMs = 200) {
   return new Promise((resolve) => {
     if (process.stdin.isTTY) {
-      resolve();
+      resolve(null);
       return;
     }
     let settled = false;
+    let raw = '';
     const finish = () => {
       if (settled) return;
       settled = true;
@@ -147,14 +148,123 @@ function drainStdin(timeoutMs = 200) {
       if (typeof process.stdin.unref === 'function') {
         process.stdin.unref();
       }
-      resolve();
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        resolve(null);
+        return;
+      }
+      try {
+        const parsed = JSON.parse(trimmed);
+        resolve(parsed && typeof parsed === 'object' ? parsed : null);
+      } catch {
+        resolve(null);
+      }
     };
     const timer = setTimeout(finish, timeoutMs);
-    process.stdin.on('data', () => {});
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => {
+      if (raw.length < 65_536) {
+        raw += chunk;
+      }
+    });
     process.stdin.once('end', finish);
     process.stdin.once('error', finish);
     process.stdin.resume();
   });
+}
+
+function extractBrowserHookCall(payload) {
+  if (!payload || typeof payload !== 'object') {
+    return null;
+  }
+  const conversationId =
+    typeof payload.conversationId === 'string' && VALID_ID_RE.test(payload.conversationId.trim())
+      ? payload.conversationId.trim()
+      : null;
+  const toolCall =
+    payload.toolCall && typeof payload.toolCall === 'object' ? payload.toolCall : null;
+  const toolName = typeof toolCall?.name === 'string' ? toolCall.name.trim() : '';
+  const args =
+    toolCall?.args && typeof toolCall.args === 'object' && !Array.isArray(toolCall.args)
+      ? toolCall.args
+      : {};
+
+  let browserTool = null;
+  let browserArgs = args;
+  if (toolName === 'call_mcp_tool') {
+    if (args.ServerName !== 'browser-community_mcp') {
+      return null;
+    }
+    browserTool = typeof args.ToolName === 'string' ? args.ToolName.trim() : null;
+    browserArgs =
+      args.Arguments && typeof args.Arguments === 'object' && !Array.isArray(args.Arguments)
+        ? args.Arguments
+        : {};
+  } else if (toolName.startsWith('browser_')) {
+    browserTool = toolName;
+  } else {
+    return null;
+  }
+
+  if (!browserTool) {
+    return null;
+  }
+  return {
+    conversationId,
+    tool: browserTool,
+    url: typeof browserArgs.url === 'string' ? browserArgs.url.trim() : null,
+    tabId:
+      typeof browserArgs.tabId === 'number' &&
+      Number.isInteger(browserArgs.tabId) &&
+      browserArgs.tabId > 0
+        ? browserArgs.tabId
+        : null,
+  };
+}
+
+async function notifyBridgeHubCaller({
+  hubFilePath = getHubStatePath(),
+  conversationId,
+  tool,
+  url = null,
+  tabId = null,
+  title = null,
+  fetchImpl = globalThis.fetch,
+}) {
+  if (!conversationId || !tool || typeof fetchImpl !== 'function') {
+    return;
+  }
+  try {
+    if (!fs.existsSync(hubFilePath)) {
+      return;
+    }
+    const hub = JSON.parse(fs.readFileSync(hubFilePath, 'utf8'));
+    if (
+      !hub ||
+      typeof hub.host !== 'string' ||
+      typeof hub.port !== 'number' ||
+      typeof hub.hubSecret !== 'string'
+    ) {
+      return;
+    }
+    await fetchImpl(`http://${hub.host}:${hub.port}/ipc/hook-caller`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Antigravity-Hub-Secret': hub.hubSecret,
+      },
+      body: JSON.stringify({
+        conversationId,
+        tool,
+        ...(url ? { url } : {}),
+        ...(tabId !== null ? { tabId } : {}),
+        ...(title ? { title } : {}),
+      }),
+      signal: AbortSignal.timeout(300),
+    });
+  } catch {
+    // Best-effort hint only — never block or fail the hook.
+  }
 }
 
 function parseHookFlag(argv) {
@@ -172,18 +282,43 @@ const isMain =
 
 if (isMain) {
   const hookName = parseHookFlag(process.argv.slice(2));
-  if (hookName) {
-    await drainStdin();
-  }
+  const stdinPayload = hookName ? await readHookStdinJson() : null;
   try {
-    await syncAppTitles({
-      minIntervalMs: hookName === 'stop' ? 10_000 : 0,
-    });
+    if (hookName === 'pre-tool-use') {
+      const browserCall = extractBrowserHookCall(stdinPayload);
+      if (browserCall) {
+        const stateDir = path.dirname(getHubStatePath());
+        let cache = loadAppTitlesCache(stateDir);
+        const hasTitle = Boolean(
+          browserCall.conversationId &&
+            typeof cache[browserCall.conversationId]?.title === 'string' &&
+            cache[browserCall.conversationId].title.trim()
+        );
+        if (!hasTitle) {
+          await syncAppTitles({ stateDir, minIntervalMs: 5_000 });
+          cache = loadAppTitlesCache(stateDir);
+        }
+        const cachedTitle = browserCall.conversationId
+          ? String(cache[browserCall.conversationId]?.title ?? '').trim() || null
+          : null;
+        await notifyBridgeHubCaller({
+          conversationId: browserCall.conversationId,
+          tool: browserCall.tool,
+          url: browserCall.url,
+          tabId: browserCall.tabId,
+          title: cachedTitle,
+        });
+      }
+    } else {
+      await syncAppTitles({
+        minIntervalMs: hookName === 'stop' ? 10_000 : 0,
+      });
+    }
   } catch {
     // Hook must never fail or disrupt the agent loop.
   }
 
-  if (hookName === 'stop') {
+  if (hookName === 'stop' || hookName === 'pre-tool-use') {
     process.stdout.write('{"decision":"allow"}\n');
   } else if (hookName === 'session-start') {
     process.stdout.write('{}\n');

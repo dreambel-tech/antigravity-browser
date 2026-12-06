@@ -1,12 +1,19 @@
 import { t } from '../i18n';
+import type { AgentTabGroupColor } from '../shared/messages';
 
 const OVERLAY_ROOT_ID = 'antigravity-browser-overlay-root';
+
+export interface OverlayThemeOptions {
+  color?: AgentTabGroupColor;
+  agentLabel?: string | null;
+}
 
 interface OverlayState {
   host: HTMLDivElement;
   shadow: ShadowRoot;
   cursorEl: HTMLDivElement;
   pointerEl: HTMLDivElement;
+  brandEl: HTMLSpanElement;
   subLabelEl: HTMLSpanElement;
   visible: boolean;
   x: number;
@@ -29,18 +36,139 @@ function buildOverlayStyles(): string {
       --en-font: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
       --frame-border: oklch(0.56 0.21 258 / 0.84);
       --frame-glow: oklch(0.58 0.22 260 / 0.22);
+      --frame-inner: oklch(0.76 0.16 235 / 0.45);
       --cursor-accent: oklch(0.56 0.21 258);
       --cursor-ring: oklch(0.68 0.18 250 / 0.45);
+      --cursor-ring-bg: oklch(0.68 0.18 250 / 0.16);
       --cursor-badge-ink: #ffffff;
+      --cursor-sub-ink: rgba(255, 255, 255, 0.86);
       font-family: var(--en-font);
+    }
+
+    :host([data-agent-color='purple']) {
+      --frame-border: oklch(0.54 0.22 295 / 0.86);
+      --frame-glow: oklch(0.56 0.23 295 / 0.22);
+      --frame-inner: oklch(0.74 0.16 295 / 0.44);
+      --cursor-accent: oklch(0.52 0.22 295);
+      --cursor-ring: oklch(0.66 0.19 295 / 0.45);
+      --cursor-ring-bg: oklch(0.66 0.19 295 / 0.16);
+    }
+
+    :host([data-agent-color='cyan']) {
+      --frame-border: oklch(0.52 0.14 210 / 0.86);
+      --frame-glow: oklch(0.56 0.15 210 / 0.22);
+      --frame-inner: oklch(0.76 0.12 205 / 0.44);
+      --cursor-accent: oklch(0.50 0.14 210);
+      --cursor-ring: oklch(0.66 0.14 208 / 0.45);
+      --cursor-ring-bg: oklch(0.66 0.14 208 / 0.16);
+    }
+
+    :host([data-agent-color='green']) {
+      --frame-border: oklch(0.52 0.16 156 / 0.86);
+      --frame-glow: oklch(0.55 0.16 158 / 0.22);
+      --frame-inner: oklch(0.74 0.14 162 / 0.42);
+      --cursor-accent: oklch(0.49 0.15 156);
+      --cursor-ring: oklch(0.66 0.15 160 / 0.45);
+      --cursor-ring-bg: oklch(0.66 0.15 160 / 0.16);
+    }
+
+    :host([data-agent-color='orange']) {
+      --frame-border: oklch(0.60 0.19 46 / 0.88);
+      --frame-glow: oklch(0.62 0.20 46 / 0.22);
+      --frame-inner: oklch(0.78 0.15 52 / 0.44);
+      --cursor-accent: oklch(0.57 0.19 44);
+      --cursor-ring: oklch(0.70 0.17 48 / 0.48);
+      --cursor-ring-bg: oklch(0.70 0.17 48 / 0.18);
+    }
+
+    :host([data-agent-color='pink']) {
+      --frame-border: oklch(0.56 0.21 350 / 0.86);
+      --frame-glow: oklch(0.58 0.22 350 / 0.22);
+      --frame-inner: oklch(0.76 0.16 346 / 0.44);
+      --cursor-accent: oklch(0.54 0.21 350);
+      --cursor-ring: oklch(0.68 0.18 348 / 0.45);
+      --cursor-ring-bg: oklch(0.68 0.18 348 / 0.16);
+    }
+
+    :host([data-agent-color='yellow']) {
+      --frame-border: oklch(0.74 0.17 85 / 0.90);
+      --frame-glow: oklch(0.78 0.16 86 / 0.24);
+      --frame-inner: oklch(0.86 0.14 90 / 0.46);
+      --cursor-accent: oklch(0.80 0.16 86);
+      --cursor-ring: oklch(0.78 0.16 86 / 0.50);
+      --cursor-ring-bg: oklch(0.80 0.16 86 / 0.20);
+      --cursor-badge-ink: #16181b;
+      --cursor-sub-ink: rgba(22, 24, 27, 0.78);
+    }
+
+    :host([data-agent-color='red']) {
+      --frame-border: oklch(0.55 0.21 25 / 0.88);
+      --frame-glow: oklch(0.58 0.22 25 / 0.22);
+      --frame-inner: oklch(0.74 0.16 20 / 0.44);
+      --cursor-accent: oklch(0.53 0.21 25);
+      --cursor-ring: oklch(0.66 0.19 22 / 0.46);
+      --cursor-ring-bg: oklch(0.66 0.19 22 / 0.18);
     }
 
     @media (prefers-color-scheme: dark) {
       :host {
         --frame-border: oklch(0.68 0.20 250 / 0.86);
         --frame-glow: oklch(0.62 0.24 260 / 0.32);
+        --frame-inner: oklch(0.76 0.16 235 / 0.45);
         --cursor-accent: oklch(0.64 0.20 254);
         --cursor-ring: oklch(0.74 0.16 245 / 0.5);
+        --cursor-ring-bg: oklch(0.68 0.18 250 / 0.18);
+      }
+      :host([data-agent-color='purple']) {
+        --frame-border: oklch(0.68 0.21 295 / 0.88);
+        --frame-glow: oklch(0.64 0.23 295 / 0.32);
+        --cursor-accent: oklch(0.62 0.21 295);
+        --cursor-ring: oklch(0.74 0.18 295 / 0.50);
+        --cursor-ring-bg: oklch(0.68 0.19 295 / 0.18);
+      }
+      :host([data-agent-color='cyan']) {
+        --frame-border: oklch(0.70 0.14 206 / 0.88);
+        --frame-glow: oklch(0.66 0.16 208 / 0.30);
+        --cursor-accent: oklch(0.58 0.14 208);
+        --cursor-ring: oklch(0.74 0.14 205 / 0.50);
+        --cursor-ring-bg: oklch(0.68 0.14 208 / 0.18);
+      }
+      :host([data-agent-color='green']) {
+        --frame-border: oklch(0.68 0.16 158 / 0.88);
+        --frame-glow: oklch(0.62 0.17 160 / 0.30);
+        --cursor-accent: oklch(0.56 0.15 158);
+        --cursor-ring: oklch(0.74 0.14 162 / 0.50);
+        --cursor-ring-bg: oklch(0.66 0.15 160 / 0.18);
+      }
+      :host([data-agent-color='orange']) {
+        --frame-border: oklch(0.72 0.18 48 / 0.90);
+        --frame-glow: oklch(0.68 0.20 48 / 0.32);
+        --cursor-accent: oklch(0.64 0.18 46);
+        --cursor-ring: oklch(0.76 0.16 50 / 0.52);
+        --cursor-ring-bg: oklch(0.70 0.17 48 / 0.20);
+      }
+      :host([data-agent-color='pink']) {
+        --frame-border: oklch(0.70 0.20 348 / 0.88);
+        --frame-glow: oklch(0.64 0.22 348 / 0.32);
+        --cursor-accent: oklch(0.62 0.20 348);
+        --cursor-ring: oklch(0.74 0.18 346 / 0.50);
+        --cursor-ring-bg: oklch(0.68 0.18 348 / 0.18);
+      }
+      :host([data-agent-color='yellow']) {
+        --frame-border: oklch(0.82 0.16 88 / 0.90);
+        --frame-glow: oklch(0.78 0.16 86 / 0.32);
+        --cursor-accent: oklch(0.82 0.16 88);
+        --cursor-ring: oklch(0.84 0.15 90 / 0.52);
+        --cursor-ring-bg: oklch(0.82 0.16 88 / 0.20);
+        --cursor-badge-ink: #16181b;
+        --cursor-sub-ink: rgba(22, 24, 27, 0.78);
+      }
+      :host([data-agent-color='red']) {
+        --frame-border: oklch(0.68 0.20 24 / 0.88);
+        --frame-glow: oklch(0.62 0.22 24 / 0.32);
+        --cursor-accent: oklch(0.60 0.20 24);
+        --cursor-ring: oklch(0.72 0.18 22 / 0.50);
+        --cursor-ring-bg: oklch(0.66 0.19 22 / 0.20);
       }
     }
 
@@ -51,7 +179,7 @@ function buildOverlayStyles(): string {
       border: 2.5px solid var(--frame-border);
       box-shadow:
         inset 0 0 28px 3px var(--frame-glow),
-        inset 0 0 8px 1px oklch(0.76 0.16 235 / 0.45);
+        inset 0 0 8px 1px var(--frame-inner);
       pointer-events: none;
       animation: en-frame-pulse 2.6s ease-in-out infinite;
     }
@@ -118,7 +246,7 @@ function buildOverlayStyles(): string {
       font-size: 10px;
       font-weight: 500;
       line-height: 12px;
-      color: rgba(255, 255, 255, 0.86);
+      color: var(--cursor-sub-ink);
       letter-spacing: 0.01em;
     }
 
@@ -141,7 +269,7 @@ function buildOverlayStyles(): string {
       border-radius: 50%;
       pointer-events: none;
       border: 2px solid var(--cursor-ring);
-      background: oklch(0.68 0.18 250 / 0.16);
+      background: var(--cursor-ring-bg);
       animation: en-click-ring-fade 460ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
     }
 
@@ -234,8 +362,40 @@ function setCursorSubLabel(
   }
 }
 
-export function mountOverlay(showThinkingCursor = true): OverlayState {
+function formatBrandLabel(agentLabel?: string | null): string {
+  const clean =
+    typeof agentLabel === 'string'
+      ? agentLabel.replace(/\s+/g, ' ').trim()
+      : '';
+  if (!clean) {
+    return 'AGY';
+  }
+  const clipped = clean.length <= 18 ? clean : `${clean.slice(0, 17).trimEnd()}…`;
+  return `AGY • ${clipped}`;
+}
+
+function applyOverlayTheme(
+  host: HTMLDivElement,
+  brandEl: HTMLSpanElement,
+  theme?: OverlayThemeOptions
+): void {
+  const color = theme?.color && theme.color !== 'blue' ? theme.color : null;
+  if (color) {
+    host.setAttribute('data-agent-color', color);
+  } else {
+    host.removeAttribute('data-agent-color');
+  }
+  brandEl.textContent = formatBrandLabel(theme?.agentLabel);
+}
+
+export function mountOverlay(
+  showThinkingCursor = true,
+  theme?: OverlayThemeOptions
+): OverlayState {
   if (overlayState) {
+    if (theme) {
+      applyOverlayTheme(overlayState.host, overlayState.brandEl, theme);
+    }
     if (showThinkingCursor && overlayState.animFrame === null) {
       if (!overlayState.visible) {
         overlayState.visible = true;
@@ -275,7 +435,7 @@ export function mountOverlay(showThinkingCursor = true): OverlayState {
 
   const brandEl = document.createElement('span');
   brandEl.className = 'en-cursor__brand';
-  brandEl.textContent = 'AGY';
+  applyOverlayTheme(host, brandEl, theme);
 
   const subLabelEl = document.createElement('span');
   subLabelEl.className = 'en-cursor__sub';
@@ -298,6 +458,7 @@ export function mountOverlay(showThinkingCursor = true): OverlayState {
     shadow,
     cursorEl,
     pointerEl,
+    brandEl,
     subLabelEl,
     visible: false,
     x: initialX,
@@ -374,12 +535,13 @@ function triggerClickFeedback(state: OverlayState, x: number, y: number): void {
 export function moveAgentCursor(
   action: 'click' | 'focus' | 'hover',
   rawX: number,
-  rawY: number
+  rawY: number,
+  theme?: OverlayThemeOptions
 ): number {
   if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
     return 0;
   }
-  const state = mountOverlay(false);
+  const state = mountOverlay(false, theme);
   const vw = Math.max(window.innerWidth || 1280, 1);
   const vh = Math.max(window.innerHeight || 720, 1);
   const targetX = Math.max(0, Math.min(vw, rawX));

@@ -3,6 +3,13 @@
  * Zero third-party dependencies.
  */
 
+const SESSION_PARAM_SCHEMA = {
+  type: 'string',
+  maxLength: 48,
+  description:
+    'Optional short session or agent label (e.g., "research", "checkout-qa") to isolate tabs, colored Tab Groups, and Side Panel handoffs when multiple agents or /swarm workers run in parallel.',
+};
+
 export const MCP_TOOLS = [
   {
     name: 'browser_status',
@@ -10,24 +17,28 @@ export const MCP_TOOLS = [
       'Check whether the local Antigravity Browser Bridge Hub and paired Chromium extension are reachable and connected.',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        session: SESSION_PARAM_SCHEMA,
+      },
       additionalProperties: false,
     },
   },
   {
     name: 'browser_list_tabs',
     description:
-      'List all tabs currently shared inside the Antigravity Chrome Tab Group across all open windows (tabId, windowId, groupId, title, url, active state).',
+      'List tabs accessible to this session inside managed Antigravity Chrome Tab Groups across all open windows (tabs owned by this session plus unowned manually shared tabs, with group color and owner metadata).',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        session: SESSION_PARAM_SCHEMA,
+      },
       additionalProperties: false,
     },
   },
   {
     name: 'browser_request_access',
     description:
-      'Ask the user in Chromium for explicit permission to share their active HTTP(S) tab into the Antigravity Tab Group. When multiple Chromium windows are open, prompts in candidate windows so the user can confirm which window to share. Never exposes unshared tab details unless the user approves.',
+      'Ask the user in Chromium for explicit permission to share their active HTTP(S) tab into this session’s Antigravity Tab Group. When multiple Chromium windows are open, prompts in candidate windows so the user can confirm which window to share. Never exposes unshared tab details unless the user approves.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -43,6 +54,7 @@ export const MCP_TOOLS = [
           description:
             'Optional Chromium window ID when targeting a specific already-known window.',
         },
+        session: SESSION_PARAM_SCHEMA,
         timeoutMs: {
           type: 'integer',
           minimum: 5000,
@@ -57,7 +69,7 @@ export const MCP_TOOLS = [
   {
     name: 'browser_open_tab',
     description:
-      'Open a new http/https URL in a background tab automatically placed inside the isolated Antigravity Tab Group without stealing focus by default, and wait for initial load. When multiple Chromium windows are open without an unambiguous target group, asks the user in Chromium to confirm the target window first.',
+      'Open a new http/https URL in a background tab automatically placed inside this session’s isolated Antigravity Tab Group without stealing focus by default, and wait for initial load. When multiple Chromium windows are open without an unambiguous target group, asks the user in Chromium to confirm the target window first.',
     inputSchema: {
       type: 'object',
       required: ['url'],
@@ -77,6 +89,7 @@ export const MCP_TOOLS = [
           description:
             'Optional Chromium window ID in which to open the tab (e.g. from browser_list_tabs).',
         },
+        session: SESSION_PARAM_SCHEMA,
         waitForLoad: {
           type: 'boolean',
           description: 'Wait for the page to finish loading before returning (default true).',

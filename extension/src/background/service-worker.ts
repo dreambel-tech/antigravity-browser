@@ -1,17 +1,22 @@
 import { t } from '../i18n';
 import type {
+  AgentTabGroupColor,
   ExtensionActionResponse,
   ExtensionRuntimeMessage,
   ExtensionStatus,
   PendingAccessRequest,
   RegionCaptureRect,
   SidePanelPortMessage,
+  ToolSessionContext,
   WindowConfirmationPayload,
 } from '../shared/messages';
 import { isUrlAllowed } from '../shared/url-guard';
 import {
+  clearActiveActionsForSession,
   connectToBridge,
   getBridgeConnectionState,
+  notifyTabClosed,
+  notifyTabsUnshared,
   notifyUserTakeover,
   pairWithCode,
   refreshPairingState,
@@ -25,13 +30,23 @@ import {
   registerCdpListeners,
   releaseTabControl,
   setAccessRequestHandler,
+  setTabTakeoverListener,
   setTargetWindowResolver,
+  stopSessionControl,
 } from './cdp-controller';
 import {
+  clearManagedGroup,
+  clearTabOwner,
   ensureAntigravityTabGroup,
   findAntigravityGroups,
   getAntigravitySharedTabs,
+  getManagedGroupMeta,
+  getSessionTabIds,
+  getTabGroupFormat,
+  getTabOwner,
   isTabInAntigravityGroup,
+  normalizeTabGroupFormat,
+  setTabGroupFormat,
   unshareAllTabs,
   unshareTab,
 } from './tab-group';
@@ -61,6 +76,9 @@ interface PendingAccessState {
   tabTitle: string;
   tabOrigin: string;
   requestedAt: string;
+  sessionKey: string | null;
+  agentLabel: string | null;
+  agentColor: AgentTabGroupColor;
   resolve: (decision: { approved: boolean; reason?: string }) => void;
 }
 
@@ -82,11 +100,11 @@ interface PendingWindowConfirmationState {
   }) => void;
 }
 
-let pendingAccessState: PendingAccessState | null = null;
-let pendingWindowConfirmation: PendingWindowConfirmationState | null = null;
+const pendingAccessStates = new Map<string, PendingAccessState>();
+const pendingWindowConfirmations = new Map<string, PendingWindowConfirmationState>();
 
 function toPendingAccessRequest(
-  state: PendingAccessState | null
+  state: PendingAccessState | null | undefined
 ): PendingAccessRequest | null {
   if (!state) return null;
   return {
@@ -95,7 +113,25 @@ function toPendingAccessRequest(
     tabTitle: state.tabTitle,
     tabOrigin: state.tabOrigin,
     requestedAt: state.requestedAt,
+    sessionKey: state.sessionKey,
+    agentLabel: state.agentLabel,
+    agentColor: state.agentColor,
   };
+}
+
+function getPendingAccessRequestsList(): PendingAccessRequest[] {
+  return [...pendingAccessStates.values()]
+    .map((entry) => toPendingAccessRequest(entry))
+    .filter((entry): entry is PendingAccessRequest => entry !== null);
+}
+
+function broadcastPendingAccessRequests(): void {
+  const requests = getPendingAccessRequestsList();
+  broadcastToSidePanelPorts({
+    type: 'ACCESS_REQUEST_UPDATED',
+    request: requests[0] ?? null,
+    requests,
+  });
 }
 
 function setAccessBadge(active: boolean): void {
@@ -110,7 +146,9 @@ function setAccessBadge(active: boolean): void {
 }
 
 function syncAccessBadge(): void {
-  setAccessBadge(Boolean(pendingAccessState || pendingWindowConfirmation));
+  setAccessBadge(
+    pendingAccessStates.size > 0 || pendingWindowConfirmations.size > 0
+  );
 }
 
 function resolvePendingAccess(
@@ -118,10 +156,10 @@ function resolvePendingAccess(
   approved: boolean,
   reasonCode?: string
 ): boolean {
-  if (!pendingAccessState || pendingAccessState.requestId !== requestId) {
+  const target = pendingAccessStates.get(requestId);
+  if (!target) {
     return false;
   }
-  const target = pendingAccessState;
   target.resolve({ approved, reason: reasonCode });
   return true;
 }
@@ -132,13 +170,11 @@ function resolvePendingWindowConfirmation(
   approved: boolean,
   reasonCode?: string
 ): boolean {
-  if (
-    !pendingWindowConfirmation ||
-    pendingWindowConfirmation.requestId !== requestId
-  ) {
+  const target = pendingWindowConfirmations.get(requestId);
+  if (!target) {
     return false;
   }
-  const entry = pendingWindowConfirmation.entriesByWindowId.get(windowId);
+  const entry = target.entriesByWindowId.get(windowId);
   if (!entry) {
     return false;
   }
@@ -149,7 +185,6 @@ function resolvePendingWindowConfirmation(
   ) {
     return false;
   }
-  const target = pendingWindowConfirmation;
   if (approved) {
     pendingSidePanelNewConversationUntil = Date.now() + 8_000;
     if (activeSidePanelPorts.size > 0) {
@@ -164,10 +199,12 @@ function resolvePendingWindowConfirmation(
   return true;
 }
 
-async function collectNormalWindowCandidates(): Promise<WindowCandidateSummary[]> {
+async function collectNormalWindowCandidates(
+  sessionKey?: string | null
+): Promise<WindowCandidateSummary[]> {
   const [windows, groups] = await Promise.all([
     chrome.windows.getAll({ windowTypes: ['normal'], populate: true }),
-    findAntigravityGroups(),
+    findAntigravityGroups(undefined, sessionKey),
   ]);
   return buildWindowCandidateSummaries(windows, groups, isUrlAllowed);
 }
@@ -180,18 +217,22 @@ async function promptForWindowConfirmation(
     targetOrigin: string | null;
     reason: string | null;
     timeoutMs: number;
+    session?: ToolSessionContext | null;
   },
   signal: AbortSignal
 ): Promise<{ approved: boolean; windowId?: number; reason?: string }> {
-  if (pendingWindowConfirmation) {
-    pendingWindowConfirmation.resolve({ approved: false, reason: 'SUPERSEDED' });
-    pendingWindowConfirmation = null;
-  }
-
   const requestId = crypto.randomUUID();
   const requestedAt = new Date().toISOString();
   const entriesByWindowId = new Map<number, PendingWindowConfirmationEntry>();
   const confirmTabIds = new Set<number>();
+  const agentLabel =
+    options.session && !options.session.isSoloDefault
+      ? options.session.label ?? null
+      : null;
+  const agentColor: AgentTabGroupColor =
+    options.session && !options.session.isSoloDefault
+      ? options.session.color
+      : 'blue';
 
   options.candidates.forEach((candidate, index) => {
     const payload: WindowConfirmationPayload = {
@@ -217,6 +258,8 @@ async function promptForWindowConfirmation(
       hasAntigravityGroup: candidate.hasAntigravityGroup,
       sharedTabCount: candidate.sharedTabCount,
       requestedAt,
+      agentLabel,
+      agentColor,
     };
     entriesByWindowId.set(candidate.windowId, {
       candidate,
@@ -241,9 +284,7 @@ async function promptForWindowConfirmation(
         chrome.tabs.onRemoved.removeListener(onTabRemoved);
         chrome.windows.onRemoved.removeListener(onWindowRemoved);
         signal.removeEventListener('abort', onAbort);
-        if (pendingWindowConfirmation?.requestId === requestId) {
-          pendingWindowConfirmation = null;
-        }
+        pendingWindowConfirmations.delete(requestId);
         syncAccessBadge();
 
         const tabsToClose = [...confirmTabIds];
@@ -297,13 +338,13 @@ async function promptForWindowConfirmation(
         finish({ approved: false, reason: 'TIMEOUT' });
       }, options.timeoutMs);
 
-      pendingWindowConfirmation = {
+      pendingWindowConfirmations.set(requestId, {
         requestId,
         mode: options.mode,
         entriesByWindowId,
         confirmTabIds,
         resolve: finish,
-      };
+      });
 
       chrome.tabs.onRemoved.addListener(onTabRemoved);
       chrome.windows.onRemoved.addListener(onWindowRemoved);
@@ -364,10 +405,15 @@ async function handleResolveTargetWindow(
     url: string;
     origin: string;
     requestedWindowId?: number;
+    session?: ToolSessionContext | null;
   },
   signal: AbortSignal
 ): Promise<TargetWindowResolution> {
-  const candidates = await collectNormalWindowCandidates();
+  const sessionKeyForGroup =
+    options.session && !options.session.isSoloDefault
+      ? options.session.sessionKey
+      : undefined;
+  const candidates = await collectNormalWindowCandidates(sessionKeyForGroup);
   const strategy = decideOpenTabWindowStrategy(
     candidates,
     options.requestedWindowId
@@ -384,6 +430,7 @@ async function handleResolveTargetWindow(
       targetOrigin: options.origin,
       reason: null,
       timeoutMs: WINDOW_CONFIRM_TIMEOUT_MS,
+      session: options.session,
     },
     signal
   );
@@ -407,7 +454,8 @@ async function handleResolveTargetWindow(
 
 async function handleBrowserAccessRequest(
   args: Record<string, unknown>,
-  signal: AbortSignal
+  signal: AbortSignal,
+  session?: ToolSessionContext | null
 ): Promise<{ data: unknown; origin: string | null }> {
   const rawReason =
     typeof args.reason === 'string'
@@ -464,6 +512,7 @@ async function handleBrowserAccessRequest(
         targetOrigin: null,
         reason,
         timeoutMs,
+        session,
       },
       signal
     );
@@ -524,10 +573,22 @@ async function handleBrowserAccessRequest(
       throw new BrowserControlError('URL_BLOCKED', latestCheck.reason);
     }
 
+    const existingOwner = getTabOwner(targetTabId);
+    if (
+      existingOwner &&
+      session?.sessionKey &&
+      existingOwner.sessionKey !== session.sessionKey
+    ) {
+      throw new BrowserControlError(
+        'TAB_OWNED_BY_OTHER_SESSION',
+        `Tab ${targetTabId} is owned by another active agent session (${existingOwner.label ?? existingOwner.sessionKey}).`
+      );
+    }
+
     const alreadyShared = await isTabInAntigravityGroup(targetTabId);
-    const groupId = alreadyShared
-      ? latestTab.groupId
-      : await ensureAntigravityTabGroup(targetTabId);
+    const groupId = await ensureAntigravityTabGroup(targetTabId, session, {
+      assignOwner: true,
+    });
     await chrome.tabs.update(targetTabId, { active: true }).catch(() => {});
     void syncSelectionTrackingForActiveTab();
 
@@ -577,6 +638,20 @@ async function handleBrowserAccessRequest(
     if (!urlCheck.allowed) {
       throw new BrowserControlError('URL_BLOCKED', urlCheck.reason);
     }
+    const existingOwner = getTabOwner(tabId);
+    if (
+      existingOwner &&
+      session?.sessionKey &&
+      existingOwner.sessionKey !== session.sessionKey
+    ) {
+      throw new BrowserControlError(
+        'TAB_OWNED_BY_OTHER_SESSION',
+        `Tab ${tabId} is owned by another active agent session (${existingOwner.label ?? existingOwner.sessionKey}).`
+      );
+    }
+    const groupId = await ensureAntigravityTabGroup(tabId, session, {
+      assignOwner: true,
+    });
     return {
       data: {
         approved: true,
@@ -586,7 +661,7 @@ async function handleBrowserAccessRequest(
         title: activeTab.title ?? '',
         url: tabUrl,
         origin: urlCheck.origin,
-        groupId: activeTab.groupId,
+        groupId,
       },
       origin: urlCheck.origin,
     };
@@ -604,13 +679,19 @@ async function handleBrowserAccessRequest(
     };
   }
 
-  if (pendingAccessState) {
-    pendingAccessState.resolve({ approved: false, reason: 'SUPERSEDED' });
-    pendingAccessState = null;
+  for (const existing of [...pendingAccessStates.values()]) {
+    if (existing.tabId === tabId) {
+      existing.resolve({ approved: false, reason: 'SUPERSEDED' });
+      pendingAccessStates.delete(existing.requestId);
+    }
   }
 
   const requestId = crypto.randomUUID();
   const requestedAt = new Date().toISOString();
+  const requestAgentLabel =
+    session && !session.isSoloDefault ? session.label ?? null : null;
+  const requestAgentColor: AgentTabGroupColor =
+    session && !session.isSoloDefault ? session.color : 'blue';
 
   const decision = await new Promise<{ approved: boolean; reason?: string }>(
     (resolve) => {
@@ -621,11 +702,9 @@ async function handleBrowserAccessRequest(
         clearTimeout(timer);
         chrome.tabs.onRemoved.removeListener(onRemoved);
         signal.removeEventListener('abort', onAbort);
-        if (pendingAccessState?.requestId === requestId) {
-          pendingAccessState = null;
-        }
+        pendingAccessStates.delete(requestId);
         syncAccessBadge();
-        broadcastToSidePanelPorts({ type: 'ACCESS_REQUEST_UPDATED', request: null });
+        broadcastPendingAccessRequests();
         void chrome.tabs
           .sendMessage(tabId, {
             type: 'OVERLAY_HIDE_ACCESS_REQUEST',
@@ -653,24 +732,25 @@ async function handleBrowserAccessRequest(
         finish({ approved: false, reason: 'TIMEOUT' });
       }, timeoutMs);
 
-      pendingAccessState = {
+      const nextState: PendingAccessState = {
         requestId,
         tabId,
         reason,
         tabTitle: activeTab.title?.trim() || 'Active tab',
         tabOrigin: urlCheck.origin,
         requestedAt,
+        sessionKey: session?.sessionKey ?? null,
+        agentLabel: requestAgentLabel,
+        agentColor: requestAgentColor,
         resolve: finish,
       };
+      pendingAccessStates.set(requestId, nextState);
 
       chrome.tabs.onRemoved.addListener(onRemoved);
       signal.addEventListener('abort', onAbort, { once: true });
 
       syncAccessBadge();
-      broadcastToSidePanelPorts({
-        type: 'ACCESS_REQUEST_UPDATED',
-        request: toPendingAccessRequest(pendingAccessState),
-      });
+      broadcastPendingAccessRequests();
 
       if (activeTab.windowId !== undefined) {
         void chrome.windows
@@ -688,6 +768,8 @@ async function handleBrowserAccessRequest(
             type: 'OVERLAY_SHOW_ACCESS_REQUEST',
             requestId,
             reason,
+            agentLabel: requestAgentLabel,
+            color: requestAgentColor,
           })
         )
         .catch(() => {
@@ -726,7 +808,9 @@ async function handleBrowserAccessRequest(
     throw new BrowserControlError('URL_BLOCKED', latestCheck.reason);
   }
 
-  const groupId = await ensureAntigravityTabGroup(tabId);
+  const groupId = await ensureAntigravityTabGroup(tabId, session, {
+    assignOwner: true,
+  });
   void syncSelectionTrackingForActiveTab();
 
   return {
@@ -920,8 +1004,16 @@ function ensureWatchdogAlarm(): void {
 
 enableSidePanelOnActionClick();
 registerCdpListeners();
-setActiveActionListener((activeAction) => {
-  broadcastToSidePanelPorts({ type: 'ACTIVE_ACTION_UPDATED', activeAction });
+setActiveActionListener((activeAction, activeSessionActions) => {
+  broadcastToSidePanelPorts({
+    type: 'ACTIVE_ACTION_UPDATED',
+    activeAction,
+    activeSessionActions,
+  });
+});
+setTabTakeoverListener((tabId, sessionKey) => {
+  clearActiveActionsForSession(sessionKey);
+  notifyUserTakeover({ tabId, sessionKey });
 });
 setAccessRequestHandler(handleBrowserAccessRequest);
 setTargetWindowResolver(handleResolveTargetWindow);
@@ -932,7 +1024,7 @@ function isRuntimeMessage(value: unknown): value is ExtensionRuntimeMessage {
   if (typeof value !== 'object' || value === null) {
     return false;
   }
-  const candidate = value as { type?: unknown; code?: unknown; tabId?: unknown };
+  const candidate = value as { type?: unknown; code?: unknown; tabId?: unknown; format?: unknown };
   switch (candidate.type) {
     case 'GET_STATUS':
     case 'SHARE_ACTIVE_TAB':
@@ -953,6 +1045,8 @@ function isRuntimeMessage(value: unknown): value is ExtensionRuntimeMessage {
     case 'OVERLAY_HIDE_ACCESS_REQUEST':
     case 'REGION_CAPTURE_CANCELLED':
       return true;
+    case 'SET_TAB_GROUP_FORMAT':
+      return typeof candidate.format === 'string';
     case 'RESOLVE_ACCESS_REQUEST':
     case 'ACCESS_REQUEST_DECISION':
       return (
@@ -1001,23 +1095,78 @@ export async function getExtensionStatus(): Promise<ExtensionStatus> {
     await connectToBridge();
     bridge = getBridgeConnectionState();
   }
-  const [{ groups, tabs: sharedTabsRaw }, activeTab] = await Promise.all([
+  const [{ groups, tabs: sharedTabsRaw }, activeTab, tabGroupFormat] = await Promise.all([
     getAntigravitySharedTabs(),
     queryActiveTab(),
+    getTabGroupFormat(),
   ]);
+
+  const groupsById = new Map(groups.map((group) => [group.id, group]));
+  const extractGroupLabelFromTitle = (title?: string): string | null => {
+    if (!title) return null;
+    if (title.startsWith('Antigravity • ')) {
+      return title.slice('Antigravity • '.length).trim() || null;
+    }
+    if (title.startsWith('AGY • ')) {
+      return title.slice('AGY • '.length).trim() || null;
+    }
+    if (title.endsWith(' (AGY)')) {
+      return title.slice(0, -' (AGY)'.length).trim() || null;
+    }
+    return null;
+  };
+  const toAgentColor = (raw: unknown): AgentTabGroupColor => {
+    if (
+      raw === 'blue' ||
+      raw === 'purple' ||
+      raw === 'cyan' ||
+      raw === 'green' ||
+      raw === 'orange' ||
+      raw === 'pink' ||
+      raw === 'yellow' ||
+      raw === 'red'
+    ) {
+      return raw;
+    }
+    return 'blue';
+  };
 
   const sharedTabs = sharedTabsRaw
     .filter((tab): tab is chrome.tabs.Tab & { id: number } => typeof tab.id === 'number')
-    .map((tab) => ({
-      id: tab.id,
-      title: tab.title?.trim() || 'Untitled tab',
-      url: tab.url ?? '',
-      windowId: tab.windowId,
-    }));
+    .map((tab) => {
+      const owner = getTabOwner(tab.id);
+      const groupMeta =
+        typeof tab.groupId === 'number' ? getManagedGroupMeta(tab.groupId) : null;
+      const chromeGroup =
+        typeof tab.groupId === 'number' ? groupsById.get(tab.groupId) : undefined;
+      return {
+        id: tab.id,
+        title: tab.title?.trim() || 'Untitled tab',
+        url: tab.url ?? '',
+        windowId: tab.windowId,
+        groupId: tab.groupId,
+        sessionKey: owner?.sessionKey ?? groupMeta?.sessionKey ?? null,
+        agentLabel:
+          owner?.label ??
+          groupMeta?.label ??
+          extractGroupLabelFromTitle(chromeGroup?.title),
+        groupColor:
+          owner?.color ?? groupMeta?.color ?? toAgentColor(chromeGroup?.color),
+      };
+    });
   const groupIds = groups.map((group) => group.id);
-  const activeTabShared = Boolean(
-    activeTab && groups.some((group) => group.id === activeTab.groupId)
-  );
+  const activeChromeGroup =
+    activeTab && typeof activeTab.groupId === 'number'
+      ? groupsById.get(activeTab.groupId) ?? null
+      : null;
+  const activeTabShared = Boolean(activeChromeGroup);
+  const activeTabOwner =
+    activeTabShared && typeof activeTab?.id === 'number'
+      ? getTabOwner(activeTab.id)
+      : null;
+  const activeTabGroupMeta =
+    activeChromeGroup ? getManagedGroupMeta(activeChromeGroup.id) : null;
+  const pendingAccessRequests = getPendingAccessRequestsList();
 
   return {
     bridgeConnected: bridge.bridgeConnected,
@@ -1025,19 +1174,39 @@ export async function getExtensionStatus(): Promise<ExtensionStatus> {
     connectionSuperseded: bridge.connectionSuperseded,
     sharedTabCount: sharedTabs.length,
     activeTabShared,
+    activeTabId: activeTab?.id ?? null,
+    activeTabGroupId: activeChromeGroup ? activeChromeGroup.id : null,
+    activeTabSessionKey: activeTabShared
+      ? activeTabOwner?.sessionKey ?? activeTabGroupMeta?.sessionKey ?? null
+      : null,
+    activeTabGroupColor: activeTabShared
+      ? activeTabOwner?.color ??
+        activeTabGroupMeta?.color ??
+        toAgentColor(activeChromeGroup?.color)
+      : null,
+    activeTabGroupLabel: activeTabShared
+      ? activeTabOwner?.label ??
+        activeTabGroupMeta?.label ??
+        extractGroupLabelFromTitle(activeChromeGroup?.title)
+      : null,
     sharedTabs,
     groupId: groupIds[0] ?? null,
     groupIds,
     activeAction: bridge.activeAction,
-    pendingAccessRequest: toPendingAccessRequest(pendingAccessState),
+    activeSessionActions: bridge.activeSessionActions,
+    pendingAccessRequest: pendingAccessRequests[0] ?? null,
+    pendingAccessRequests,
+    tabGroupFormat,
   };
 }
 
 async function handleShareActiveTab(): Promise<ExtensionStatus> {
   const activeTab = await queryActiveTab();
   if (activeTab?.id !== undefined) {
-    if (pendingAccessState && pendingAccessState.tabId === activeTab.id) {
-      resolvePendingAccess(pendingAccessState.requestId, true);
+    for (const pending of [...pendingAccessStates.values()]) {
+      if (pending.tabId === activeTab.id) {
+        resolvePendingAccess(pending.requestId, true);
+      }
     }
     await ensureAntigravityTabGroup(activeTab.id);
     void syncSelectionTrackingForActiveTab();
@@ -1054,6 +1223,7 @@ async function handleUnshareTab(tabId?: number): Promise<ExtensionStatus> {
   if (targetTabId !== undefined) {
     await releaseTabControl(targetTabId);
     await unshareTab(targetTabId);
+    notifyTabsUnshared([targetTabId]);
   }
   return getExtensionStatus();
 }
@@ -1061,6 +1231,7 @@ async function handleUnshareTab(tabId?: number): Promise<ExtensionStatus> {
 async function handleUnshareAllTabs(): Promise<ExtensionStatus> {
   const ungroupedIds = await unshareAllTabs();
   await Promise.all(ungroupedIds.map((id) => releaseTabControl(id)));
+  notifyTabsUnshared(ungroupedIds);
   return getExtensionStatus();
 }
 
@@ -1077,9 +1248,16 @@ async function handleFocusTab(tabId: number): Promise<ExtensionStatus> {
   return getExtensionStatus();
 }
 
-async function handleEmergencyStop(): Promise<ExtensionStatus> {
-  await emergencyStopAll();
-  notifyUserTakeover();
+async function handleEmergencyStop(sessionKey?: string): Promise<ExtensionStatus> {
+  if (sessionKey && sessionKey.trim()) {
+    const trimmed = sessionKey.trim();
+    await stopSessionControl(trimmed);
+    clearActiveActionsForSession(trimmed);
+    notifyUserTakeover({ sessionKey: trimmed });
+  } else {
+    await emergencyStopAll();
+    notifyUserTakeover();
+  }
   return getExtensionStatus();
 }
 
@@ -1150,7 +1328,14 @@ chrome.tabs.onActivated.addListener(() => {
   }
 });
 
-chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (
+    changeInfo.groupId === chrome.tabGroups?.TAB_GROUP_ID_NONE &&
+    getTabOwner(tabId)
+  ) {
+    clearTabOwner(tabId);
+    notifyTabsUnshared([tabId]);
+  }
   if (
     activeSidePanelPorts.size > 0 &&
     tab.active &&
@@ -1162,6 +1347,38 @@ chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   trackedSelectionTabIds.delete(tabId);
+  clearTabOwner(tabId);
+  notifyTabClosed(tabId);
+});
+
+chrome.tabGroups?.onRemoved?.addListener((group) => {
+  const meta = getManagedGroupMeta(group.id);
+  clearManagedGroup(group.id);
+  if (!meta) {
+    return;
+  }
+  const candidateTabIds = getSessionTabIds(meta.sessionKey);
+  if (candidateTabIds.length === 0) {
+    return;
+  }
+  void (async () => {
+    const unshared: number[] = [];
+    for (const tabId of candidateTabIds) {
+      try {
+        const current = await chrome.tabs.get(tabId);
+        if (current.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) {
+          clearTabOwner(tabId);
+          unshared.push(tabId);
+        }
+      } catch {
+        clearTabOwner(tabId);
+        unshared.push(tabId);
+      }
+    }
+    if (unshared.length > 0) {
+      notifyTabsUnshared(unshared);
+    }
+  })();
 });
 
 chrome.windows?.onFocusChanged?.addListener((windowId) => {
@@ -1196,11 +1413,13 @@ chrome.runtime.onConnect.addListener((port) => {
     return;
   }
   activeSidePanelPorts.add(port);
-  if (pendingAccessState) {
+  if (pendingAccessStates.size > 0) {
+    const requests = getPendingAccessRequestsList();
     try {
       port.postMessage({
         type: 'ACCESS_REQUEST_UPDATED',
-        request: toPendingAccessRequest(pendingAccessState),
+        request: requests[0] ?? null,
+        requests,
       } satisfies SidePanelPortMessage);
     } catch {
       // Ignore transient disconnect.
@@ -1264,7 +1483,10 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
       case 'OPEN_SIDE_PANEL':
         return { ok: true, status: await handleOpenSidePanel() };
       case 'EMERGENCY_STOP':
-        return { ok: true, status: await handleEmergencyStop() };
+        return { ok: true, status: await handleEmergencyStop(rawMessage.sessionKey) };
+      case 'SET_TAB_GROUP_FORMAT':
+        await setTabGroupFormat(normalizeTabGroupFormat(rawMessage.format));
+        return { ok: true, status: await getExtensionStatus() };
       case 'PAIR_WITH_CODE':
         await pairWithCode(rawMessage.code);
         return { ok: true, status: await getExtensionStatus() };
@@ -1286,34 +1508,33 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
         return { ok: true, status: await getExtensionStatus() };
       }
       case 'ACCESS_REQUEST_DECISION': {
-        if (!sender.tab?.id || pendingAccessState?.tabId !== sender.tab.id) {
+        const pending = pendingAccessStates.get(rawMessage.requestId);
+        if (!sender.tab?.id || !pending || pending.tabId !== sender.tab.id) {
           return { ok: false, error: 'No matching pending access request for this tab.' };
         }
         resolvePendingAccess(rawMessage.requestId, rawMessage.approved);
         return { ok: true };
       }
       case 'GET_WINDOW_CONFIRMATION': {
+        const pendingWin = pendingWindowConfirmations.get(rawMessage.requestId);
         if (
           sender.id !== chrome.runtime.id ||
           !sender.tab?.id ||
-          !pendingWindowConfirmation ||
-          pendingWindowConfirmation.requestId !== rawMessage.requestId ||
-          !pendingWindowConfirmation.confirmTabIds.has(sender.tab.id)
+          !pendingWin ||
+          !pendingWin.confirmTabIds.has(sender.tab.id)
         ) {
           return { ok: true, confirmation: null };
         }
-        const entry = pendingWindowConfirmation.entriesByWindowId.get(
-          rawMessage.windowId
-        );
+        const entry = pendingWin.entriesByWindowId.get(rawMessage.windowId);
         return { ok: true, confirmation: entry?.payload ?? null };
       }
       case 'RESOLVE_WINDOW_CONFIRMATION': {
+        const pendingWin = pendingWindowConfirmations.get(rawMessage.requestId);
         if (
           sender.id !== chrome.runtime.id ||
           !sender.tab?.id ||
-          !pendingWindowConfirmation ||
-          pendingWindowConfirmation.requestId !== rawMessage.requestId ||
-          !pendingWindowConfirmation.confirmTabIds.has(sender.tab.id) ||
+          !pendingWin ||
+          !pendingWin.confirmTabIds.has(sender.tab.id) ||
           sender.tab.windowId !== rawMessage.windowId
         ) {
           return { ok: false, error: 'No matching pending window confirmation.' };

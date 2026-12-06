@@ -10,6 +10,7 @@ export type MaterialSymbolName =
   | 'format_size'
   | 'close'
   | 'tab'
+  | 'tab_group'
   | 'check'
   | 'keyboard_arrow_down'
   | 'chevron_right'

@@ -1,4 +1,5 @@
 import { t } from '../i18n';
+import type { AgentTabGroupColor, ToolSessionContext } from '../shared/messages';
 import { isUrlAllowed } from '../shared/url-guard';
 import {
   type CdpAxNode,
@@ -6,6 +7,7 @@ import {
   isHashOnlyNavigation,
   pickBestQuadCenter,
   planOrganicTypingSteps,
+  planSmoothScrollSteps,
   quadToCenter,
   resolveKeySpec,
   splitTextForTyping,
@@ -15,6 +17,9 @@ import {
   TAB_GROUP_TITLE,
   ensureAntigravityTabGroup,
   getAntigravitySharedTabs,
+  getManagedGroupMeta,
+  getSessionTabIds,
+  getTabOwner,
   isTabInAntigravityGroup,
 } from './tab-group';
 
@@ -60,7 +65,8 @@ export interface ViewportMetrics {
 
 export type AccessRequestHandler = (
   args: Record<string, unknown>,
-  signal: AbortSignal
+  signal: AbortSignal,
+  session?: ToolSessionContext | null
 ) => Promise<{ data: unknown; origin: string | null }>;
 
 export type TargetWindowResolution =
@@ -72,9 +78,16 @@ export type TargetWindowResolver = (
     url: string;
     origin: string;
     requestedWindowId?: number;
+    session?: ToolSessionContext | null;
   },
   signal: AbortSignal
 ) => Promise<TargetWindowResolution>;
+
+interface ActiveRequestEntry {
+  controller: AbortController;
+  sessionKey: string | null;
+  tabId: number | null;
+}
 
 const attachedTabs = new Set<number>();
 const tabRefs = new Map<number, Map<string, number>>();
@@ -82,11 +95,15 @@ const consoleLogs = new Map<number, ConsoleLogEntry[]>();
 const networkLogs = new Map<number, NetworkRequestEntry[]>();
 const activeAborts = new Set<AbortController>();
 const requestAborts = new Map<string, AbortController>();
+const activeRequests = new Map<string, ActiveRequestEntry>();
 const idleDetachTimers = new Map<number, ReturnType<typeof setTimeout>>();
 
 let listenersRegistered = false;
 let accessRequestHandler: AccessRequestHandler | null = null;
 let targetWindowResolver: TargetWindowResolver | null = null;
+let tabTakeoverListener:
+  | ((tabId: number, sessionKey: string | null) => void)
+  | null = null;
 
 export function setAccessRequestHandler(handler: AccessRequestHandler | null): void {
   accessRequestHandler = handler;
@@ -94,6 +111,21 @@ export function setAccessRequestHandler(handler: AccessRequestHandler | null): v
 
 export function setTargetWindowResolver(resolver: TargetWindowResolver | null): void {
   targetWindowResolver = resolver;
+}
+
+export function setTabTakeoverListener(
+  listener: ((tabId: number, sessionKey: string | null) => void) | null
+): void {
+  tabTakeoverListener = listener;
+}
+
+function hasActiveRequestForTab(tabId: number): boolean {
+  for (const entry of activeRequests.values()) {
+    if (entry.tabId === tabId) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function clearIdleDetachTimer(tabId: number): void {
@@ -108,7 +140,7 @@ function scheduleIdleDetach(tabId: number): void {
   clearIdleDetachTimer(tabId);
   const timer = setTimeout(() => {
     idleDetachTimers.delete(tabId);
-    if (attachedTabs.has(tabId) && activeAborts.size === 0) {
+    if (attachedTabs.has(tabId) && !hasActiveRequestForTab(tabId)) {
       void detachDebugger(tabId);
     }
   }, IDLE_DETACH_MS);
@@ -259,12 +291,23 @@ export async function releaseTabControl(tabId: number): Promise<void> {
   }
 }
 
-async function assertTabIsolated(tabId: number): Promise<chrome.tabs.Tab> {
+async function assertTabIsolated(
+  tabId: number,
+  session?: ToolSessionContext | null
+): Promise<chrome.tabs.Tab> {
   const inGroup = await isTabInAntigravityGroup(tabId);
   if (!inGroup) {
     throw new BrowserControlError(
       'TAB_NOT_IN_GROUP',
       `Tab ${tabId} is not in the "${TAB_GROUP_TITLE}" Tab Group. Use browser_request_access or ask the user to share the tab first.`
+    );
+  }
+
+  const owner = getTabOwner(tabId);
+  if (owner && session?.sessionKey && owner.sessionKey !== session.sessionKey) {
+    throw new BrowserControlError(
+      'TAB_OWNED_BY_OTHER_SESSION',
+      `Tab ${tabId} is owned by another active agent session (${owner.label ?? owner.sessionKey}).`
     );
   }
 
@@ -279,8 +322,11 @@ async function assertTabIsolated(tabId: number): Promise<chrome.tabs.Tab> {
   return tab;
 }
 
-async function ensureAttached(tabId: number): Promise<string> {
-  const tab = await assertTabIsolated(tabId);
+async function ensureAttached(
+  tabId: number,
+  session?: ToolSessionContext | null
+): Promise<string> {
+  const tab = await assertTabIsolated(tabId, session);
   const origin = (() => {
     try {
       return tab.url ? new URL(tab.url).origin : 'unknown';
@@ -310,13 +356,47 @@ async function ensureAttached(tabId: number): Promise<string> {
   return origin;
 }
 
-async function showOverlay(tabId: number, label: string): Promise<void> {
+interface OverlayTheme {
+  agentLabel?: string | null;
+  color?: AgentTabGroupColor;
+}
+
+function resolveOverlayTheme(
+  tabId: number,
+  session?: ToolSessionContext | null
+): OverlayTheme {
+  if (session && !session.isSoloDefault) {
+    return {
+      agentLabel: session.label ?? null,
+      color: session.color,
+    };
+  }
+  const owner = getTabOwner(tabId);
+  if (owner && owner.sessionKey !== 'default') {
+    return {
+      agentLabel: owner.label ?? null,
+      color: owner.color,
+    };
+  }
+  return { agentLabel: null, color: 'blue' };
+}
+
+async function showOverlay(
+  tabId: number,
+  label: string,
+  theme?: OverlayTheme
+): Promise<void> {
   try {
     await chrome.scripting.executeScript({
       target: { tabId },
       files: ['content-overlay.js'],
     });
-    await chrome.tabs.sendMessage(tabId, { type: 'OVERLAY_SHOW', label });
+    await chrome.tabs.sendMessage(tabId, {
+      type: 'OVERLAY_SHOW',
+      label,
+      ...(theme?.agentLabel !== undefined ? { agentLabel: theme.agentLabel } : {}),
+      ...(theme?.color ? { color: theme.color } : {}),
+    });
   } catch {
     // Overlay injection may fail on transitional/unloaded frames without blocking CDP.
   }
@@ -335,7 +415,8 @@ async function sendOverlayAction(
   action: 'click' | 'focus' | 'hover',
   x: number,
   y: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  theme?: OverlayTheme
 ): Promise<void> {
   try {
     const response = (await chrome.tabs.sendMessage(tabId, {
@@ -343,6 +424,8 @@ async function sendOverlayAction(
       action,
       x,
       y,
+      ...(theme?.agentLabel !== undefined ? { agentLabel: theme.agentLabel } : {}),
+      ...(theme?.color ? { color: theme.color } : {}),
     })) as { durationMs?: unknown } | undefined;
     const durationMs =
       typeof response?.durationMs === 'number' && Number.isFinite(response.durationMs)
@@ -363,19 +446,34 @@ function getActionLabel(tool: string): string {
   return t('overlay.agentActiveInTab');
 }
 
-function createAbortableSignal(requestId?: string): {
+function createAbortableSignal(
+  requestId?: string,
+  sessionKey: string | null = null
+): {
   controller: AbortController;
+  setTabId: (tabId: number | null) => void;
   cleanup: () => void;
 } {
   const controller = new AbortController();
+  const entry: ActiveRequestEntry = {
+    controller,
+    sessionKey,
+    tabId: null,
+  };
+  const mapKey = requestId || `anon-${crypto.randomUUID()}`;
   activeAborts.add(controller);
+  activeRequests.set(mapKey, entry);
   if (requestId) {
     requestAborts.set(requestId, controller);
   }
   return {
     controller,
+    setTabId: (tabId: number | null) => {
+      entry.tabId = tabId;
+    },
     cleanup: () => {
       activeAborts.delete(controller);
+      activeRequests.delete(mapKey);
       if (requestId && requestAborts.get(requestId) === controller) {
         requestAborts.delete(requestId);
       }
@@ -392,6 +490,7 @@ export function cancelBrowserToolRequest(
     return false;
   }
   requestAborts.delete(requestId);
+  activeRequests.delete(requestId);
   activeAborts.delete(controller);
   controller.abort(reason);
   return true;
@@ -932,14 +1031,36 @@ export function registerCdpListeners(): void {
   });
 
   chrome.debugger.onDetach.addListener((source, reason) => {
-    if (source.tabId !== undefined) {
-      attachedTabs.delete(source.tabId);
-      void hideOverlay(source.tabId);
+    const detachedTabId = source.tabId;
+    if (detachedTabId !== undefined) {
+      attachedTabs.delete(detachedTabId);
+      void hideOverlay(detachedTabId);
     }
     if (reason === 'canceled_by_user') {
-      for (const controller of [...activeAborts]) {
-        controller.abort();
-        activeAborts.delete(controller);
+      if (detachedTabId !== undefined) {
+        let abortedAny = false;
+        for (const [reqKey, entry] of [...activeRequests.entries()]) {
+          if (entry.tabId === detachedTabId) {
+            entry.controller.abort('USER_TAKEOVER');
+            activeAborts.delete(entry.controller);
+            requestAborts.delete(reqKey);
+            activeRequests.delete(reqKey);
+            abortedAny = true;
+          }
+        }
+        const ownerSessionKey = getTabOwner(detachedTabId)?.sessionKey ?? null;
+        if (!abortedAny && activeRequests.size <= 1) {
+          for (const controller of [...activeAborts]) {
+            controller.abort('USER_TAKEOVER');
+            activeAborts.delete(controller);
+          }
+        }
+        tabTakeoverListener?.(detachedTabId, ownerSessionKey);
+      } else {
+        for (const controller of [...activeAborts]) {
+          controller.abort('USER_TAKEOVER');
+          activeAborts.delete(controller);
+        }
       }
     }
   });
@@ -949,10 +1070,37 @@ export function registerCdpListeners(): void {
   });
 }
 
+export async function stopSessionControl(sessionKey: string): Promise<void> {
+  const tabsToStop = new Set<number>(getSessionTabIds(sessionKey));
+
+  for (const [reqKey, entry] of [...activeRequests.entries()]) {
+    if (entry.sessionKey === sessionKey) {
+      if (entry.tabId !== null) {
+        tabsToStop.add(entry.tabId);
+      }
+      entry.controller.abort('USER_TAKEOVER');
+      activeAborts.delete(entry.controller);
+      requestAborts.delete(reqKey);
+      activeRequests.delete(reqKey);
+    }
+  }
+
+  await Promise.all(
+    [...tabsToStop].map(async (tabId) => {
+      if (attachedTabs.has(tabId)) {
+        await detachDebugger(tabId);
+      } else {
+        await hideOverlay(tabId);
+      }
+    })
+  );
+}
+
 export async function emergencyStopAll(): Promise<void> {
   requestAborts.clear();
+  activeRequests.clear();
   for (const controller of [...activeAborts]) {
-    controller.abort();
+    controller.abort('USER_TAKEOVER');
     activeAborts.delete(controller);
   }
 
@@ -970,9 +1118,13 @@ export async function executeBrowserTool(
   tool: string,
   args: Record<string, unknown>,
   onActivity?: (label: string | null) => void,
-  requestId?: string
+  requestId?: string,
+  session?: ToolSessionContext | null
 ): Promise<{ data: unknown; origin: string | null }> {
-  const { controller, cleanup } = createAbortableSignal(requestId);
+  const { controller, setTabId, cleanup } = createAbortableSignal(
+    requestId,
+    session?.sessionKey ?? null
+  );
   const label = getActionLabel(tool);
   let targetTabForOverlay: number | null = null;
   if (tool !== 'browser_list_tabs') {
@@ -985,18 +1137,47 @@ export async function executeBrowserTool(
       if (groups.length === 0) {
         return { data: { tabs: [], groupId: null, groupIds: [] }, origin: null };
       }
-      return {
-        data: {
-          groupId: groups[0].id,
-          groupIds: groups.map((group) => group.id),
-          tabs: tabs.map((tab) => ({
+      const callerKey = session?.sessionKey ?? null;
+      const visibleTabs = tabs
+        .filter((tab) => {
+          if (typeof tab.id !== 'number') {
+            return false;
+          }
+          const owner = getTabOwner(tab.id);
+          if (!callerKey || !owner) {
+            return true;
+          }
+          return owner.sessionKey === callerKey;
+        })
+        .map((tab) => {
+          const owner = typeof tab.id === 'number' ? getTabOwner(tab.id) : null;
+          const groupMeta =
+            typeof tab.groupId === 'number' ? getManagedGroupMeta(tab.groupId) : null;
+          return {
             tabId: tab.id,
             windowId: tab.windowId,
             groupId: tab.groupId,
             title: tab.title ?? '',
             url: tab.url ?? '',
             active: tab.active,
-          })),
+            sessionKey: owner?.sessionKey ?? groupMeta?.sessionKey ?? null,
+            agentLabel: owner?.label ?? groupMeta?.label ?? null,
+            groupColor: owner?.color ?? groupMeta?.color ?? 'blue',
+            sharedManually: owner === null,
+          };
+        });
+      const visibleGroupIds = Array.from(
+        new Set(
+          visibleTabs
+            .map((tab) => tab.groupId)
+            .filter((gid): gid is number => typeof gid === 'number' && gid > 0)
+        )
+      );
+      return {
+        data: {
+          groupId: visibleGroupIds[0] ?? groups[0].id,
+          groupIds: visibleGroupIds.length > 0 ? visibleGroupIds : groups.map((g) => g.id),
+          tabs: visibleTabs,
         },
         origin: null,
       };
@@ -1009,7 +1190,7 @@ export async function executeBrowserTool(
           'Tab access requests are not initialized in the extension service worker.'
         );
       }
-      return await accessRequestHandler(args, controller.signal);
+      return await accessRequestHandler(args, controller.signal, session);
     }
 
     if (tool === 'browser_open_tab') {
@@ -1034,7 +1215,7 @@ export async function executeBrowserTool(
       let targetWindowId = requestedWindowId;
       if (targetWindowResolver) {
         const resolution = await targetWindowResolver(
-          { url, origin: check.origin, requestedWindowId },
+          { url, origin: check.origin, requestedWindowId, session },
           controller.signal
         );
         if (!resolution.approved) {
@@ -1065,7 +1246,10 @@ export async function executeBrowserTool(
       if (created.id === undefined) {
         throw new BrowserControlError('TAB_CREATE_FAILED', 'Chromium did not return a tab ID.');
       }
-      const groupId = await ensureAntigravityTabGroup(created.id);
+      setTabId(created.id);
+      const groupId = await ensureAntigravityTabGroup(created.id, session, {
+        assignOwner: true,
+      });
 
       let loaded = false;
       if (waitForLoad) {
@@ -1106,10 +1290,12 @@ export async function executeBrowserTool(
 
     const tabId = parseTabId(args);
     targetTabForOverlay = tabId;
+    setTabId(tabId);
+    const overlayTheme = resolveOverlayTheme(tabId, session);
     clearIdleDetachTimer(tabId);
 
     if (tool === 'browser_close_tab') {
-      const tab = await assertTabIsolated(tabId);
+      const tab = await assertTabIsolated(tabId, session);
       const origin = tab.url ? new URL(tab.url).origin : null;
       if (attachedTabs.has(tabId)) {
         await detachDebugger(tabId);
@@ -1121,7 +1307,7 @@ export async function executeBrowserTool(
     }
 
     if (tool === 'browser_navigate') {
-      const existingTab = await assertTabIsolated(tabId);
+      const existingTab = await assertTabIsolated(tabId, session);
       const url = String(args.url ?? '');
       const check = isUrlAllowed(url);
       if (!check.allowed) {
@@ -1134,7 +1320,7 @@ export async function executeBrowserTool(
           : 15_000;
 
       tabRefs.delete(tabId);
-      await showOverlay(tabId, label);
+      await showOverlay(tabId, label, overlayTheme);
 
       const hashOnly = isHashOnlyNavigation(existingTab.url ?? '', url);
       let loaded = true;
@@ -1175,9 +1361,9 @@ export async function executeBrowserTool(
       };
     }
 
-    const origin = await ensureAttached(tabId);
+    const origin = await ensureAttached(tabId, session);
     throwIfAborted(controller.signal);
-    await showOverlay(tabId, label);
+    await showOverlay(tabId, label, overlayTheme);
 
     switch (tool) {
       case 'browser_snapshot': {
@@ -1247,7 +1433,7 @@ export async function executeBrowserTool(
             origin,
           };
         } finally {
-          await showOverlay(tabId, label);
+          await showOverlay(tabId, label, overlayTheme);
         }
       }
 
@@ -1262,7 +1448,14 @@ export async function executeBrowserTool(
             : 1;
         const modifiers = toModifierBitmask(args.modifiers);
 
-        await sendOverlayAction(tabId, 'click', target.x, target.y, controller.signal);
+        await sendOverlayAction(
+          tabId,
+          'click',
+          target.x,
+          target.y,
+          controller.signal,
+          overlayTheme
+        );
         await dispatchMouseClick(tabId, target.x, target.y, {
           button,
           clickCount,
@@ -1284,7 +1477,14 @@ export async function executeBrowserTool(
       case 'browser_hover': {
         const target = await resolveTargetPoint(tabId, args);
         throwIfAborted(controller.signal);
-        await sendOverlayAction(tabId, 'hover', target.x, target.y, controller.signal);
+        await sendOverlayAction(
+          tabId,
+          'hover',
+          target.x,
+          target.y,
+          controller.signal,
+          overlayTheme
+        );
         await sendCdp(tabId, 'Input.dispatchMouseEvent', {
           type: 'mouseMoved',
           x: target.x,
@@ -1316,7 +1516,14 @@ export async function executeBrowserTool(
             // inputs that re-render on focus do not invalidate backendNodeId first.
             const { x, y } = await getElementCenter(tabId, backendNodeId);
             throwIfAborted(controller.signal);
-            await sendOverlayAction(tabId, 'focus', x, y, controller.signal);
+            await sendOverlayAction(
+              tabId,
+              'focus',
+              x,
+              y,
+              controller.signal,
+              overlayTheme
+            );
             await dispatchMouseClick(tabId, x, y, { button: 'left', clickCount: 1 });
             clickedBox = true;
           } catch (err) {
@@ -1353,7 +1560,14 @@ export async function executeBrowserTool(
             }
           }
         } else if (coords) {
-          await sendOverlayAction(tabId, 'focus', coords.x, coords.y, controller.signal);
+          await sendOverlayAction(
+            tabId,
+            'focus',
+            coords.x,
+            coords.y,
+            controller.signal,
+            overlayTheme
+          );
           await dispatchMouseClick(tabId, coords.x, coords.y, {
             button: 'left',
             clickCount: 1,
@@ -1455,7 +1669,7 @@ export async function executeBrowserTool(
         const value = String(args.value ?? '');
         try {
           const { x, y } = await getElementCenter(tabId, backendNodeId);
-          await sendOverlayAction(tabId, 'focus', x, y, controller.signal);
+          await sendOverlayAction(tabId, 'focus', x, y, controller.signal, overlayTheme);
         } catch {
           // Best-effort visual focus cursor glide.
         }
@@ -1524,13 +1738,38 @@ export async function executeBrowserTool(
         else if (direction === 'right') deltaX = amount;
         else if (direction === 'left') deltaX = -amount;
 
-        await sendCdp(tabId, 'Input.dispatchMouseEvent', {
-          type: 'mouseWheel',
-          x: wheelX,
-          y: wheelY,
-          deltaX,
-          deltaY,
-        });
+        const tabInfo = await chrome.tabs.get(tabId).catch(() => null);
+        const isTabVisible = Boolean(tabInfo?.active);
+        let reducedMotion = !isTabVisible;
+        if (isTabVisible) {
+          const motionEval = await sendCdp<{ result?: { value?: boolean } }>(
+            tabId,
+            'Runtime.evaluate',
+            {
+              expression:
+                "Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)",
+              returnByValue: true,
+            }
+          ).catch(() => null);
+          if (motionEval?.result?.value === true) {
+            reducedMotion = true;
+          }
+        }
+
+        const scrollSteps = planSmoothScrollSteps(deltaX, deltaY, { reducedMotion });
+        for (const step of scrollSteps) {
+          throwIfAborted(controller.signal);
+          await sendCdp(tabId, 'Input.dispatchMouseEvent', {
+            type: 'mouseWheel',
+            x: wheelX,
+            y: wheelY,
+            deltaX: step.deltaX,
+            deltaY: step.deltaY,
+          });
+          if (step.delayMs > 0) {
+            await sleepAbortable(step.delayMs, controller.signal);
+          }
+        }
         return {
           data: { tabId, direction, deltaX, deltaY, x: wheelX, y: wheelY },
           origin,
@@ -1668,7 +1907,11 @@ export async function executeBrowserTool(
     onActivity?.(null);
     if (targetTabForOverlay !== null) {
       if (attachedTabs.has(targetTabForOverlay)) {
-        await showOverlay(targetTabForOverlay, t('overlay.statusLabel'));
+        await showOverlay(
+          targetTabForOverlay,
+          t('overlay.statusLabel'),
+          resolveOverlayTheme(targetTabForOverlay, session)
+        );
         scheduleIdleDetach(targetTabForOverlay);
       } else {
         await hideOverlay(targetTabForOverlay);

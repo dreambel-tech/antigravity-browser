@@ -134,13 +134,26 @@ export function ExtensionPopup({ initialStatus }: ExtensionPopupProps) {
     }
   };
 
+  const pendingAccessRequests =
+    status.pendingAccessRequests && status.pendingAccessRequests.length > 0
+      ? status.pendingAccessRequests
+      : status.pendingAccessRequest
+        ? [status.pendingAccessRequest]
+        : [];
+  const activeAgentCount = status.activeSessionActions?.length ?? 0;
+
   return (
     <main className="extension-popup">
       <header className="extension-popup__header">
         <div className="extension-popup__title-block">
           <h1 className="extension-popup__title">{t('app.title')}</h1>
           <span className="extension-popup__tabs-meta">
-            {t('status.sharedTabsCount', { count: status.sharedTabCount })}
+            {activeAgentCount >= 2
+              ? `${t('status.sharedTabsCount', { count: status.sharedTabCount })} · ${t(
+                  'multiAgent.agentsRunningCount',
+                  { count: activeAgentCount }
+                )}`
+              : t('status.sharedTabsCount', { count: status.sharedTabCount })}
           </span>
         </div>
         <StatusBadge
@@ -198,56 +211,57 @@ export function ExtensionPopup({ initialStatus }: ExtensionPopupProps) {
         </button>
       ) : null}
 
-      {status.pendingAccessRequest ? (
-        <section
-          className="extension-popup__access-request"
-          role="alertdialog"
-          aria-label={t('accessRequest.title')}
-        >
-          <h2 className="extension-popup__access-title">
-            {t('accessRequest.title')}
-          </h2>
-          <p className="extension-popup__access-meta">
-            {status.pendingAccessRequest.tabTitle} ·{' '}
-            {status.pendingAccessRequest.tabOrigin}
-          </p>
-          {status.pendingAccessRequest.reason ? (
-            <p className="extension-popup__access-reason">
-              {status.pendingAccessRequest.reason}
+      {pendingAccessRequests.map((req) => {
+        const reqTitle = req.agentLabel
+          ? t('accessRequest.agentTitle', { agent: req.agentLabel })
+          : t('accessRequest.title');
+        return (
+          <section
+            key={req.requestId}
+            className="extension-popup__access-request"
+            role="alertdialog"
+            aria-label={reqTitle}
+          >
+            <h2 className="extension-popup__access-title">
+              {req.agentLabel || req.agentColor ? (
+                <span
+                  className={`extension-popup__agent-swatch extension-popup__agent-swatch--${
+                    req.agentColor ?? 'blue'
+                  }`}
+                  aria-hidden="true"
+                />
+              ) : null}
+              <span>{reqTitle}</span>
+            </h2>
+            <p className="extension-popup__access-meta">
+              {req.tabTitle} · {req.tabOrigin}
             </p>
-          ) : null}
-          <div className="extension-popup__access-actions">
-            <button
-              type="button"
-              className="extension-popup__button extension-popup__button--tonal extension-popup__button--compact"
-              aria-label={t('accessRequest.denyAria')}
-              disabled={isBusy}
-              onClick={() =>
-                void handleResolveAccess(
-                  status.pendingAccessRequest!.requestId,
-                  false
-                )
-              }
-            >
-              {t('accessRequest.deny')}
-            </button>
-            <button
-              type="button"
-              className="extension-popup__button extension-popup__button--filled extension-popup__button--compact"
-              aria-label={t('accessRequest.allowAria')}
-              disabled={isBusy}
-              onClick={() =>
-                void handleResolveAccess(
-                  status.pendingAccessRequest!.requestId,
-                  true
-                )
-              }
-            >
-              {t('accessRequest.allow')}
-            </button>
-          </div>
-        </section>
-      ) : null}
+            {req.reason ? (
+              <p className="extension-popup__access-reason">{req.reason}</p>
+            ) : null}
+            <div className="extension-popup__access-actions">
+              <button
+                type="button"
+                className="extension-popup__button extension-popup__button--tonal extension-popup__button--compact"
+                aria-label={t('accessRequest.denyAria')}
+                disabled={isBusy}
+                onClick={() => void handleResolveAccess(req.requestId, false)}
+              >
+                {t('accessRequest.deny')}
+              </button>
+              <button
+                type="button"
+                className="extension-popup__button extension-popup__button--filled extension-popup__button--compact"
+                aria-label={t('accessRequest.allowAria')}
+                disabled={isBusy}
+                onClick={() => void handleResolveAccess(req.requestId, true)}
+              >
+                {t('accessRequest.allow')}
+              </button>
+            </div>
+          </section>
+        );
+      })}
 
       {actionError ? (
         <p className="extension-popup__error" role="alert">

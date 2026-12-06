@@ -42,14 +42,21 @@ if (!globalRecord[GUARD_PROP]) {
     }
 
     if (rawMessage.type === 'OVERLAY_SHOW') {
-      mountOverlay();
+      mountOverlay(true, {
+        color: rawMessage.color,
+        agentLabel: rawMessage.agentLabel,
+      });
     } else if (rawMessage.type === 'OVERLAY_HIDE') {
       unmountOverlay();
     } else if (rawMessage.type === 'OVERLAY_ACTION') {
       const durationMs = moveAgentCursor(
         rawMessage.action,
         rawMessage.x,
-        rawMessage.y
+        rawMessage.y,
+        {
+          color: rawMessage.color,
+          agentLabel: rawMessage.agentLabel,
+        }
       );
       sendResponse({ ok: true, durationMs });
       return false;
@@ -60,7 +67,10 @@ if (!globalRecord[GUARD_PROP]) {
     } else if (rawMessage.type === 'OVERLAY_ENABLE_SELECTION_TRACKING') {
       setSelectionTrackingEnabled(Boolean(rawMessage.enabled));
     } else if (rawMessage.type === 'OVERLAY_SHOW_ACCESS_REQUEST') {
-      showAccessRequestBanner(rawMessage.requestId, rawMessage.reason);
+      showAccessRequestBanner(rawMessage.requestId, rawMessage.reason, {
+        agentLabel: rawMessage.agentLabel,
+        color: rawMessage.color,
+      });
     } else if (rawMessage.type === 'OVERLAY_HIDE_ACCESS_REQUEST') {
       unmountAccessRequestBanner(rawMessage.requestId);
     }

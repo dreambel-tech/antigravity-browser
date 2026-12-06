@@ -12,11 +12,12 @@ export interface AppHandoffCardProps {
   handoff: ExternalAppHandoff;
   variant: 'hero' | 'compact';
   sharedTabs?: SharedTabSummary[];
+  showAgentBadge?: boolean;
   onOpenInExtension: (conversationId: string) => void;
   onOpenInApp: (conversationId: string | null) => void;
   onStartNewChat?: () => void;
-  onDismiss?: () => void;
-  onRemoveAction?: (actionId: string, index: number) => void;
+  onDismiss?: (sessionKey?: string) => void;
+  onRemoveAction?: (actionId: string, index: number, sessionKey?: string) => void;
   onFocusTab?: (tabId: number) => void;
 }
 
@@ -61,6 +62,7 @@ export function AppHandoffCard({
   handoff,
   variant,
   sharedTabs = [],
+  showAgentBadge = false,
   onOpenInExtension,
   onOpenInApp,
   onStartNewChat,
@@ -70,6 +72,10 @@ export function AppHandoffCard({
 }: AppHandoffCardProps) {
   const [isActionsOpen, setIsActionsOpen] = useState(false);
   const actionsAnchorRef = useRef<HTMLDivElement | null>(null);
+  const sessionKey = handoff.sessionKey;
+  const agentColor = handoff.agentColor ?? 'blue';
+  const showSwatch =
+    showAgentBadge || (Boolean(handoff.agentLabel) && agentColor !== 'blue');
 
   const actionItems = useMemo<ExternalAppHandoffAction[]>(() => {
     if (handoff.actionItems && handoff.actionItems.length > 0) {
@@ -173,7 +179,7 @@ export function AppHandoffCard({
               aria-label={t('handoff.clearActionsAria')}
               onClick={() => {
                 setIsActionsOpen(false);
-                onDismiss();
+                onDismiss(sessionKey);
               }}
             >
               {t('handoff.clearActions')}
@@ -239,7 +245,7 @@ export function AppHandoffCard({
                     title={t('handoff.removeActionAria', {
                       action: item.summary,
                     })}
-                    onClick={() => onRemoveAction(item.id, originalIndex)}
+                    onClick={() => onRemoveAction(item.id, originalIndex, sessionKey)}
                   >
                     <Icon name="close" size={14} />
                   </button>
@@ -253,9 +259,13 @@ export function AppHandoffCard({
   };
 
   if (variant === 'compact') {
-    const sourceLabel = displaySource
+    const baseSourceLabel = displaySource
       ? t('handoff.contextBarLabel', { title: displaySource })
       : t('handoff.contextBarFallback');
+    const sourceLabel =
+      showSwatch && handoff.agentLabel
+        ? `${handoff.agentLabel} · ${baseSourceLabel}`
+        : baseSourceLabel;
     const summaryTitle = `${handoff.actionSummary} · ${sourceLabel}`;
 
     return (
@@ -265,6 +275,12 @@ export function AppHandoffCard({
         role="status"
       >
         <div className="app-handoff-card__compact-main">
+          {showSwatch ? (
+            <span
+              className={`app-handoff-card__swatch app-handoff-card__swatch--${agentColor}`}
+              aria-hidden="true"
+            />
+          ) : null}
           {primaryTabId !== null && onFocusTab ? (
             <button
               type="button"
@@ -352,7 +368,7 @@ export function AppHandoffCard({
               className="app-handoff-card__compact-dismiss"
               aria-label={t('handoff.dismissAria')}
               title={t('handoff.dismissAria')}
-              onClick={onDismiss}
+              onClick={() => onDismiss(sessionKey)}
             >
               <Icon name="close" size={14} />
             </button>
@@ -371,6 +387,15 @@ export function AppHandoffCard({
     >
       <div className="app-handoff-card__status-anchor" ref={actionsAnchorRef}>
         <div className="app-handoff-card__status">
+          {showSwatch && handoff.agentLabel ? (
+            <span className="app-handoff-card__agent-chip">
+              <span
+                className={`app-handoff-card__swatch app-handoff-card__swatch--${agentColor}`}
+                aria-hidden="true"
+              />
+              <span>{handoff.agentLabel}</span>
+            </span>
+          ) : null}
           {primaryTabId !== null && onFocusTab ? (
             <button
               type="button"
@@ -439,7 +464,7 @@ export function AppHandoffCard({
               title={t('handoff.dismissAria')}
               onClick={() => {
                 setIsActionsOpen(false);
-                onDismiss();
+                onDismiss(sessionKey);
               }}
             >
               <Icon name="close" size={14} />

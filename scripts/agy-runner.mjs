@@ -351,6 +351,10 @@ export class AgySessionRunner extends EventEmitter {
       cwd: this.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      env: {
+        ...process.env,
+        ANTIGRAVITY_BROWSER_CALLER_SOURCE: 'sidepanel',
+      },
     });
 
     this.child = child;

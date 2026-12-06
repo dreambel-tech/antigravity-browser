@@ -303,6 +303,138 @@
     }
   }
 
+  &__group-chip {
+    appearance: none;
+    height: 28px;
+    padding: 0 6px 0 8px;
+    border: 0;
+    border-radius: var(--r-pill);
+    background-color: var(--tonal);
+    color: var(--ink-2);
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    cursor: pointer;
+    flex: none;
+    transition:
+      background-color var(--dur-short) var(--ease-standard),
+      color var(--dur-short) var(--ease-standard);
+
+    &:hover,
+    &--open {
+      background-color: var(--tonal-hover);
+      color: var(--ink);
+    }
+  }
+
+  &__group-pill-color {
+    width: 14px;
+    height: 7px;
+    border-radius: var(--r-pill);
+    flex: none;
+    background-color: var(--agent-blue);
+
+    &--blue {
+      background-color: var(--agent-blue);
+    }
+
+    &--purple {
+      background-color: var(--agent-purple);
+    }
+
+    &--cyan {
+      background-color: var(--agent-cyan);
+    }
+
+    &--green {
+      background-color: var(--agent-green);
+    }
+
+    &--orange {
+      background-color: var(--agent-orange);
+    }
+
+    &--pink {
+      background-color: var(--agent-pink);
+    }
+
+    &--yellow {
+      background-color: var(--agent-yellow);
+    }
+
+    &--red {
+      background-color: var(--agent-red);
+    }
+  }
+
+  &__popover--groups {
+    min-width: 210px;
+    max-width: 270px;
+  }
+
+  &__groups-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 210px;
+    overflow-y: auto;
+  }
+
+  &__group-row {
+    appearance: none;
+    width: 100%;
+    min-height: 34px;
+    padding: 6px 10px 6px 8px;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--ink-2);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    text-align: left;
+    cursor: pointer;
+    transition:
+      background-color var(--dur-short) var(--ease-standard),
+      color var(--dur-short) var(--ease-standard);
+
+    &:hover {
+      background-color: var(--tonal);
+      color: var(--ink);
+    }
+
+    &--selected {
+      background-color: var(--tonal);
+      color: var(--ink);
+      font-weight: 600;
+
+      .prompt-composer__group-row-count {
+        color: var(--ink-2);
+      }
+    }
+  }
+
+  &__group-row-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__group-row-count {
+    flex: none;
+    min-width: 16px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-3);
+  }
+
   &__model-trigger {
     appearance: none;
     max-width: 230px;
@@ -438,6 +570,7 @@
     text-align: left;
     display: flex;
     align-items: center;
+    gap: 6px;
     cursor: pointer;
 
     &:disabled {
@@ -446,10 +579,67 @@
     }
   }
 
+  &__tab-swatch {
+    width: 3px;
+    height: 12px;
+    border-radius: var(--r-pill);
+    flex: none;
+    background-color: var(--agent-blue);
+
+    &--blue {
+      background-color: var(--agent-blue);
+    }
+
+    &--purple {
+      background-color: var(--agent-purple);
+    }
+
+    &--cyan {
+      background-color: var(--agent-cyan);
+    }
+
+    &--green {
+      background-color: var(--agent-green);
+    }
+
+    &--orange {
+      background-color: var(--agent-orange);
+    }
+
+    &--pink {
+      background-color: var(--agent-pink);
+    }
+
+    &--yellow {
+      background-color: var(--agent-yellow);
+    }
+
+    &--red {
+      background-color: var(--agent-red);
+    }
+  }
+
   &__tab-row-title {
+    flex: 1;
+    min-width: 0;
     font-size: 13px;
     line-height: 18px;
     color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__tab-agent {
+    flex: none;
+    max-width: 76px;
+    padding: 1px 6px;
+    border-radius: var(--r-pill);
+    background-color: var(--tonal);
+    color: var(--ink-2);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 15px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

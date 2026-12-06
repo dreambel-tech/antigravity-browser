@@ -188,12 +188,17 @@ export function ConfirmWindow({ initialConfirmation }: ConfirmWindowProps) {
   }
 
   const isOpenTab = confirmation.mode === 'open_tab';
+  const agentLabel = confirmation.agentLabel?.trim() || null;
   const headingText = isOpenTab
     ? t('confirmWindow.openTabTitle')
     : t('confirmWindow.accessTitle');
   const subtitleText = isOpenTab
-    ? t('confirmWindow.openTabSubtitle')
-    : t('confirmWindow.accessSubtitle');
+    ? agentLabel
+      ? t('confirmWindow.openTabAgentSubtitle', { agent: agentLabel })
+      : t('confirmWindow.openTabSubtitle')
+    : agentLabel
+      ? t('confirmWindow.accessAgentSubtitle', { agent: agentLabel })
+      : t('confirmWindow.accessSubtitle');
   const confirmLabel = isOpenTab
     ? t('confirmWindow.openTabAction')
     : t('confirmWindow.accessAction');
@@ -217,7 +222,20 @@ export function ConfirmWindow({ initialConfirmation }: ConfirmWindowProps) {
         role="dialog"
         aria-labelledby="confirm-window-title"
       >
-        <span className="confirm-window__brand">{t('confirmWindow.brand')}</span>
+        <div className="confirm-window__header">
+          <span className="confirm-window__brand">{t('confirmWindow.brand')}</span>
+          {agentLabel ? (
+            <span className="confirm-window__agent-pill">
+              <span
+                className={`confirm-window__agent-swatch confirm-window__agent-swatch--${
+                  confirmation.agentColor ?? 'blue'
+                }`}
+                aria-hidden="true"
+              />
+              <span>{agentLabel}</span>
+            </span>
+          ) : null}
+        </div>
 
         <div className="confirm-window__body">
           <h1 id="confirm-window-title" className="confirm-window__title">

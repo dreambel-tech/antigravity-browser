@@ -1,6 +1,46 @@
 export const STORAGE_TOKEN_KEY = 'antigravityExtensionToken';
 export const STORAGE_MODEL_KEY = 'antigravitySelectedModel';
 export const STORAGE_CHAT_FONT_SIZE_KEY = 'antigravityChatFontSize';
+export const STORAGE_TAB_GROUP_FORMAT_KEY = 'antigravityTabGroupFormat';
+
+export type TabGroupNameFormat = 'antigravity_dot' | 'agy_dot' | 'label_agy';
+
+export type AgentTabGroupColor =
+  | 'blue'
+  | 'purple'
+  | 'cyan'
+  | 'green'
+  | 'orange'
+  | 'pink'
+  | 'yellow'
+  | 'red';
+
+export interface ToolSessionContext {
+  sessionKey: string;
+  label: string | null;
+  color: AgentTabGroupColor;
+  isSoloDefault?: boolean;
+}
+
+export interface AgentSessionSummary {
+  sessionKey: string;
+  label: string | null;
+  color: AgentTabGroupColor;
+  isMultiAgent: boolean;
+  isRunning: boolean;
+  activeTools: string[];
+  tabIds: number[];
+  appConversationId: string | null;
+  appConversationTitle: string | null;
+  updatedAt: string;
+}
+
+export interface ActiveSessionAction {
+  sessionKey: string;
+  label: string | null;
+  color: AgentTabGroupColor;
+  actionLabel: string;
+}
 
 export interface ModelOption {
   id: string;
@@ -12,6 +52,10 @@ export interface SharedTabSummary {
   title: string;
   url: string;
   windowId?: number;
+  groupId?: number;
+  sessionKey?: string | null;
+  agentLabel?: string | null;
+  groupColor?: AgentTabGroupColor;
 }
 
 export interface PendingAccessRequest {
@@ -20,6 +64,9 @@ export interface PendingAccessRequest {
   tabTitle: string;
   tabOrigin: string;
   requestedAt: string;
+  sessionKey?: string | null;
+  agentLabel?: string | null;
+  agentColor?: AgentTabGroupColor;
 }
 
 export interface WindowConfirmationPayload {
@@ -37,6 +84,8 @@ export interface WindowConfirmationPayload {
   hasAntigravityGroup: boolean;
   sharedTabCount: number;
   requestedAt: string;
+  agentLabel?: string | null;
+  agentColor?: AgentTabGroupColor;
 }
 
 export interface ExtensionStatus {
@@ -45,11 +94,19 @@ export interface ExtensionStatus {
   connectionSuperseded?: boolean;
   sharedTabCount: number;
   activeTabShared: boolean;
+  activeTabId?: number | null;
+  activeTabGroupId?: number | null;
+  activeTabSessionKey?: string | null;
+  activeTabGroupColor?: AgentTabGroupColor | null;
+  activeTabGroupLabel?: string | null;
   sharedTabs: SharedTabSummary[];
   groupId: number | null;
   groupIds?: number[];
   activeAction: string | null;
+  activeSessionActions?: ActiveSessionAction[];
   pendingAccessRequest: PendingAccessRequest | null;
+  pendingAccessRequests?: PendingAccessRequest[];
+  tabGroupFormat?: TabGroupNameFormat;
 }
 
 export interface ChatToolStep {
@@ -128,6 +185,9 @@ export interface ExternalAppHandoffAction {
 
 export interface ExternalAppHandoff {
   id: string;
+  sessionKey?: string;
+  agentLabel?: string | null;
+  agentColor?: AgentTabGroupColor;
   appConversationId: string | null;
   appConversationTitle: string | null;
   appRequestPreview: string | null;
@@ -145,8 +205,16 @@ export type SidePanelPortMessage =
   | { type: 'TEXT_SELECTION_UPDATED'; selection: TextSelectionContext | null }
   | { type: 'REGION_CAPTURE_READY'; capture: RegionCaptureAttachment }
   | { type: 'REGION_CAPTURE_STATE'; active: boolean; error?: string }
-  | { type: 'ACCESS_REQUEST_UPDATED'; request: PendingAccessRequest | null }
-  | { type: 'ACTIVE_ACTION_UPDATED'; activeAction: string | null }
+  | {
+      type: 'ACCESS_REQUEST_UPDATED';
+      request: PendingAccessRequest | null;
+      requests?: PendingAccessRequest[];
+    }
+  | {
+      type: 'ACTIVE_ACTION_UPDATED';
+      activeAction: string | null;
+      activeSessionActions?: ActiveSessionAction[];
+    }
   | { type: 'START_NEW_CONVERSATION' };
 
 export type ExtensionRuntimeMessage =
@@ -156,7 +224,8 @@ export type ExtensionRuntimeMessage =
   | { type: 'FOCUS_TAB'; tabId: number }
   | { type: 'UNSHARE_ALL_TABS' }
   | { type: 'OPEN_SIDE_PANEL' }
-  | { type: 'EMERGENCY_STOP' }
+  | { type: 'EMERGENCY_STOP'; sessionKey?: string }
+  | { type: 'SET_TAB_GROUP_FORMAT'; format: TabGroupNameFormat }
   | { type: 'PAIR_WITH_CODE'; code: string }
   | { type: 'UNPAIR' }
   | { type: 'RECONNECT_BRIDGE' }
@@ -170,13 +239,20 @@ export type ExtensionRuntimeMessage =
       windowId: number;
       approved: boolean;
     }
-  | { type: 'OVERLAY_SHOW'; label?: string }
+  | {
+      type: 'OVERLAY_SHOW';
+      label?: string;
+      agentLabel?: string | null;
+      color?: AgentTabGroupColor;
+    }
   | { type: 'OVERLAY_HIDE' }
   | {
       type: 'OVERLAY_ACTION';
       action: 'click' | 'focus' | 'hover';
       x: number;
       y: number;
+      agentLabel?: string | null;
+      color?: AgentTabGroupColor;
     }
   | { type: 'OVERLAY_START_REGION_CAPTURE' }
   | { type: 'OVERLAY_CANCEL_REGION_CAPTURE' }
@@ -185,6 +261,8 @@ export type ExtensionRuntimeMessage =
       type: 'OVERLAY_SHOW_ACCESS_REQUEST';
       requestId: string;
       reason: string | null;
+      agentLabel?: string | null;
+      color?: AgentTabGroupColor;
     }
   | { type: 'OVERLAY_HIDE_ACCESS_REQUEST'; requestId?: string }
   | { type: 'ACCESS_REQUEST_DECISION'; requestId: string; approved: boolean }

@@ -29,6 +29,14 @@ import {
   getHubStatePath,
 } from './shared/constants.mjs';
 import {
+  DEFAULT_SOLO_SESSION_KEY,
+  allocateAgentColor,
+  deriveLabelFromUrl,
+  deriveShortLabelFromTitle,
+  normalizeAgentLabel,
+  slugifySessionLabel,
+} from './shared/sessions.mjs';
+import {
   MAX_IMAGE_CAPTURES_PER_TURN,
   formatPromptWithContext,
   saveImageCaptureAttachment,
@@ -222,6 +230,7 @@ function mapToolErrorStatus(errorCode) {
     case 'USER_TAKEOVER':
       return 409;
     case 'TAB_NOT_IN_GROUP':
+    case 'TAB_OWNED_BY_OTHER_SESSION':
     case 'URL_BLOCKED':
       return 403;
     case 'TIMEOUT':
@@ -319,9 +328,46 @@ export function createBridgeHubServer({
   const CONVERSATION_POOL_CACHE_TTL_MS = 10_000;
   /** @type {{ items: Array<Record<string, unknown>> | null, fetchedAt: number }} */
   let conversationPoolCache = { items: null, fetchedAt: 0 };
+
   /**
-   * @type {{
+   * @typedef {{
+   *   sessionKey: string,
+   *   label: string | null,
+   *   hasExplicitLabel: boolean,
+   *   color: 'blue' | 'purple' | 'cyan' | 'green' | 'orange' | 'pink' | 'yellow' | 'red',
+   *   callerConversationId: string | null,
+   *   metaSessionId: string | null,
+   *   shimInstanceId: string | null,
+   *   appConversationId: string | null,
+   *   appConversationTitle: string | null,
+   *   appRequestPreview: string | null,
+   *   tabIds: Set<number>,
+   *   activeRequests: Map<string, string>,
+   *   createdAt: string,
+   *   updatedAt: string,
+   * }} AgentSessionState
+   */
+
+  /** @type {Map<string, AgentSessionState>} */
+  const agentSessions = new Map();
+  /**
+   * Deterministic Level-2 tab ownership map: `tabId -> owner metadata`.
+   * @type {Map<number, {
+   *   sessionKey: string,
+   *   callerConversationId: string | null,
+   *   metaSessionId: string | null,
+   *   shimInstanceId: string | null,
+   * }>}
+   */
+  const tabOwners = new Map();
+  let nextAgentFallbackNumber = 1;
+
+  /**
+   * @typedef {{
    *   id: string,
+   *   sessionKey: string,
+   *   agentLabel: string | null,
+   *   agentColor: string,
    *   appConversationId: string | null,
    *   appConversationTitle: string | null,
    *   appRequestPreview: string | null,
@@ -333,23 +379,458 @@ export function createBridgeHubServer({
    *   tabTitle: string | null,
    *   completedAt: string,
    *   updatedAt: string,
-   * } | null}
+   * }} ExternalHandoffEntry
    */
-  let latestExternalHandoff = null;
 
-  function getFreshExternalHandoff() {
-    if (!latestExternalHandoff) {
-      return null;
+  /** @type {Map<string, ExternalHandoffEntry>} */
+  const externalHandoffsBySession = new Map();
+
+  function pruneExpiredHandoffs() {
+    const now = Date.now();
+    for (const [key, handoff] of externalHandoffsBySession.entries()) {
+      const updatedMs = Date.parse(handoff.updatedAt);
+      if (!Number.isFinite(updatedMs) || now - updatedMs > handoffTtlMs) {
+        externalHandoffsBySession.delete(key);
+      }
     }
-    const updatedMs = Date.parse(latestExternalHandoff.updatedAt);
-    if (!Number.isFinite(updatedMs) || Date.now() - updatedMs > handoffTtlMs) {
-      latestExternalHandoff = null;
-      return null;
-    }
-    return latestExternalHandoff;
   }
 
-  function recordExternalHandoff({ tool, args, resultData, detectedApp }) {
+  function getFreshExternalHandoffs() {
+    pruneExpiredHandoffs();
+    return [...externalHandoffsBySession.values()].sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt)
+    );
+  }
+
+  function getFreshExternalHandoff() {
+    return getFreshExternalHandoffs()[0] ?? null;
+  }
+
+  function isMultiAgentModeActive() {
+    let activeCount = 0;
+    for (const session of agentSessions.values()) {
+      const hasLiveState =
+        session.tabIds.size > 0 ||
+        session.activeRequests.size > 0 ||
+        externalHandoffsBySession.has(session.sessionKey);
+      if (hasLiveState) {
+        activeCount += 1;
+        if (session.hasExplicitLabel) {
+          return true;
+        }
+      }
+    }
+    return activeCount >= 2;
+  }
+
+  function getEffectiveSessionLabel(session) {
+    if (session.label) {
+      return session.label;
+    }
+    if (session.appConversationTitle) {
+      return deriveShortLabelFromTitle(session.appConversationTitle);
+    }
+    return null;
+  }
+
+  function buildSessionDescriptors() {
+    const multiAgent = isMultiAgentModeActive();
+    const descriptors = [];
+    for (const session of agentSessions.values()) {
+      const hasHandoff = externalHandoffsBySession.has(session.sessionKey);
+      if (
+        session.tabIds.size === 0 &&
+        session.activeRequests.size === 0 &&
+        !hasHandoff
+      ) {
+        continue;
+      }
+      const derivedLabel = getEffectiveSessionLabel(session);
+      const isNamedOrMulti = multiAgent || session.hasExplicitLabel;
+      const effectiveLabel = isNamedOrMulti
+        ? derivedLabel ||
+          (session.sessionKey === DEFAULT_SOLO_SESSION_KEY
+            ? 'Agent 1'
+            : `Agent ${Math.max(1, descriptors.length + 1)}`)
+        : null;
+      descriptors.push({
+        sessionKey: session.sessionKey,
+        label: effectiveLabel,
+        color: isNamedOrMulti ? session.color : 'blue',
+        isMultiAgent: isNamedOrMulti,
+        isRunning: session.activeRequests.size > 0,
+        activeTools: [...session.activeRequests.values()],
+        tabIds: [...session.tabIds],
+        appConversationId: session.appConversationId,
+        appConversationTitle: session.appConversationTitle,
+        updatedAt: session.updatedAt,
+      });
+    }
+    return descriptors.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  function toExtensionSessionPayload(session) {
+    const multiAgent = isMultiAgentModeActive();
+    const isNamedOrMulti = multiAgent || session.hasExplicitLabel;
+    const derivedLabel = getEffectiveSessionLabel(session);
+    return {
+      sessionKey: session.sessionKey,
+      label: isNamedOrMulti ? derivedLabel || 'Agent' : null,
+      color: isNamedOrMulti ? session.color : 'blue',
+      isSoloDefault: !isNamedOrMulti,
+    };
+  }
+
+  let lastSyncedMultiAgentSignature = '';
+  const HOOK_CALLER_TTL_MS = 10_000;
+  /** @type {Array<{ conversationId: string, tool: string, url: string | null, tabId: number | null, title: string | null, at: number }>} */
+  const recentHookCallers = [];
+
+  function pruneHookCallers(now = Date.now()) {
+    for (let i = recentHookCallers.length - 1; i >= 0; i -= 1) {
+      if (now - recentHookCallers[i].at > HOOK_CALLER_TTL_MS) {
+        recentHookCallers.splice(i, 1);
+      }
+    }
+  }
+
+  function recordHookCallerHint({ conversationId, tool, url = null, tabId = null, title = null }) {
+    if (!isValidConversationId(conversationId) || typeof tool !== 'string' || !tool.trim()) {
+      return;
+    }
+    const now = Date.now();
+    pruneHookCallers(now);
+    recentHookCallers.push({
+      conversationId: conversationId.trim(),
+      tool: tool.trim(),
+      url: typeof url === 'string' && url.trim() ? url.trim() : null,
+      tabId: typeof tabId === 'number' && Number.isInteger(tabId) && tabId > 0 ? tabId : null,
+      title: typeof title === 'string' && title.trim() ? title.trim() : null,
+      at: now,
+    });
+    if (recentHookCallers.length > 32) {
+      recentHookCallers.splice(0, recentHookCallers.length - 32);
+    }
+  }
+
+  function consumeHookCallerHint({ tool, args }) {
+    pruneHookCallers();
+    const argUrl = typeof args?.url === 'string' && args.url.trim() ? args.url.trim() : null;
+    const argTabId =
+      typeof args?.tabId === 'number' && Number.isInteger(args.tabId) && args.tabId > 0
+        ? args.tabId
+        : null;
+
+    let matchIdx = -1;
+    for (let i = recentHookCallers.length - 1; i >= 0; i -= 1) {
+      const entry = recentHookCallers[i];
+      if (entry.tool !== tool) {
+        continue;
+      }
+      if (argUrl && entry.url && entry.url === argUrl) {
+        matchIdx = i;
+        break;
+      }
+      if (argTabId !== null && entry.tabId !== null && entry.tabId === argTabId) {
+        matchIdx = i;
+        break;
+      }
+      if (matchIdx === -1 && (!argUrl || !entry.url) && (argTabId === null || entry.tabId === null)) {
+        matchIdx = i;
+      }
+    }
+    if (matchIdx < 0) {
+      return null;
+    }
+    const [matched] = recentHookCallers.splice(matchIdx, 1);
+    return matched;
+  }
+
+  function syncExtensionSessions({ force = false } = {}) {
+    if (!extensionSocket) {
+      return;
+    }
+    const multiAgent = isMultiAgentModeActive();
+    const sessions = [];
+    for (const session of agentSessions.values()) {
+      if (session.tabIds.size === 0) {
+        continue;
+      }
+      const isNamedOrMulti = multiAgent || session.hasExplicitLabel;
+      const derivedLabel = getEffectiveSessionLabel(session);
+      sessions.push({
+        sessionKey: session.sessionKey,
+        label: isNamedOrMulti ? derivedLabel || 'Agent' : null,
+        color: isNamedOrMulti ? session.color : 'blue',
+        isSoloDefault: !isNamedOrMulti,
+        tabIds: [...session.tabIds],
+      });
+    }
+    if (!force && !multiAgent && sessions.length === 0) {
+      return;
+    }
+    const signature = JSON.stringify({ multiAgent, sessions });
+    if (!force && !multiAgent && !lastSyncedMultiAgentSignature) {
+      return;
+    }
+    if (!force && signature === lastSyncedMultiAgentSignature) {
+      return;
+    }
+    lastSyncedMultiAgentSignature = multiAgent ? signature : '';
+    extensionSocket.sendJson({
+      type: 'sync_sessions',
+      multiAgent,
+      sessions,
+    });
+  }
+
+  function broadcastSessionsUpdated() {
+    broadcastToSidepanels({
+      type: 'sessions_updated',
+      sessions: buildSessionDescriptors(),
+    });
+  }
+
+  function cleanupUnusedSession(sessionKey) {
+    const session = agentSessions.get(sessionKey);
+    if (!session) {
+      return;
+    }
+    if (
+      session.tabIds.size === 0 &&
+      session.activeRequests.size === 0 &&
+      !externalHandoffsBySession.has(sessionKey)
+    ) {
+      agentSessions.delete(sessionKey);
+    }
+  }
+
+  function releaseTabOwnership(tabId) {
+    const owner = tabOwners.get(tabId);
+    if (!owner) {
+      return;
+    }
+    tabOwners.delete(tabId);
+    const session = agentSessions.get(owner.sessionKey);
+    if (session) {
+      session.tabIds.delete(tabId);
+      if (
+        session.tabIds.size === 0 &&
+        session.activeRequests.size === 0 &&
+        externalHandoffsBySession.has(owner.sessionKey)
+      ) {
+        externalHandoffsBySession.delete(owner.sessionKey);
+        const remaining = getFreshExternalHandoffs();
+        broadcastToSidepanels({
+          type: 'external_handoff_dismissed',
+          sessionKey: owner.sessionKey,
+          handoffs: remaining,
+          handoff: remaining[0] ?? null,
+        });
+      }
+      cleanupUnusedSession(owner.sessionKey);
+    }
+  }
+
+  function ensureAgentSession({
+    sessionKey,
+    sessionLabel = null,
+    hasExplicitLabel = false,
+    callerConversationId = null,
+    metaSessionId = null,
+    shimInstanceId = null,
+    detectedApp = null,
+  }) {
+    const nowIso = new Date().toISOString();
+    const existing = agentSessions.get(sessionKey);
+    if (existing) {
+      if (sessionLabel && !existing.label) {
+        existing.label = sessionLabel;
+      }
+      if (hasExplicitLabel) {
+        existing.hasExplicitLabel = true;
+        if (sessionLabel) {
+          existing.label = sessionLabel;
+        }
+      }
+      if (callerConversationId && !existing.callerConversationId) {
+        existing.callerConversationId = callerConversationId;
+      }
+      if (metaSessionId && !existing.metaSessionId) {
+        existing.metaSessionId = metaSessionId;
+      }
+      if (shimInstanceId && !existing.shimInstanceId) {
+        existing.shimInstanceId = shimInstanceId;
+      }
+      if (detectedApp?.id) {
+        existing.appConversationId = existing.appConversationId ?? detectedApp.id;
+        existing.appConversationTitle =
+          detectedApp.title ?? existing.appConversationTitle;
+        existing.appRequestPreview =
+          detectedApp.latestUserPrompt ?? existing.appRequestPreview;
+      }
+      if (!existing.hasExplicitLabel && existing.appConversationTitle) {
+        const refreshedLabel = deriveShortLabelFromTitle(existing.appConversationTitle);
+        if (refreshedLabel) {
+          existing.label = refreshedLabel;
+        }
+      }
+      existing.updatedAt = nowIso;
+      return existing;
+    }
+
+    const usedColors = [...agentSessions.values()]
+      .filter(
+        (s) =>
+          s.tabIds.size > 0 ||
+          s.activeRequests.size > 0 ||
+          externalHandoffsBySession.has(s.sessionKey)
+      )
+      .map((s) => s.color);
+    const color = allocateAgentColor(usedColors);
+
+    const derivedFromApp = detectedApp?.title
+      ? deriveShortLabelFromTitle(detectedApp.title)
+      : null;
+    const isFallbackAgent =
+      !sessionLabel &&
+      !derivedFromApp &&
+      sessionKey !== DEFAULT_SOLO_SESSION_KEY &&
+      agentSessions.size > 0;
+    const initialLabel =
+      sessionLabel ??
+      derivedFromApp ??
+      (isFallbackAgent ? `Agent ${++nextAgentFallbackNumber}` : null);
+
+    /** @type {AgentSessionState} */
+    const created = {
+      sessionKey,
+      label: initialLabel,
+      hasExplicitLabel: Boolean(hasExplicitLabel && sessionLabel),
+      color,
+      callerConversationId: callerConversationId ?? null,
+      metaSessionId: metaSessionId ?? null,
+      shimInstanceId: shimInstanceId ?? null,
+      appConversationId: detectedApp?.id ?? null,
+      appConversationTitle: detectedApp?.title ?? null,
+      appRequestPreview: detectedApp?.latestUserPrompt ?? null,
+      tabIds: new Set(),
+      activeRequests: new Map(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    agentSessions.set(sessionKey, created);
+    return created;
+  }
+
+  function resolveSessionIdentity({
+    tool,
+    args,
+    callerConversationId,
+    metaSessionId,
+    sessionLabel,
+    shimInstanceId,
+    detectedApp,
+  }) {
+    const cleanLabel = normalizeAgentLabel(sessionLabel);
+    const explicitKey = cleanLabel
+      ? `session:${slugifySessionLabel(cleanLabel) || cleanLabel}`
+      : metaSessionId
+        ? `meta:${metaSessionId}`
+        : callerConversationId
+          ? `conv:${callerConversationId}`
+          : null;
+
+    const requestedTabId =
+      typeof args?.tabId === 'number' &&
+      Number.isInteger(args.tabId) &&
+      args.tabId > 0
+        ? args.tabId
+        : null;
+
+    if (requestedTabId !== null) {
+      const owner = tabOwners.get(requestedTabId);
+      if (owner) {
+        const hasConflictingExplicitLabel =
+          Boolean(cleanLabel) &&
+          `session:${slugifySessionLabel(cleanLabel) || cleanLabel}` !==
+            owner.sessionKey;
+        const hasConflictingConv =
+          Boolean(callerConversationId) &&
+          Boolean(owner.callerConversationId) &&
+          callerConversationId !== owner.callerConversationId;
+        const hasConflictingMeta =
+          Boolean(metaSessionId) &&
+          Boolean(owner.metaSessionId) &&
+          metaSessionId !== owner.metaSessionId;
+        const hasConflictingShim =
+          Boolean(shimInstanceId) &&
+          Boolean(owner.shimInstanceId) &&
+          shimInstanceId !== owner.shimInstanceId &&
+          !owner.sessionKey.startsWith('session:') &&
+          (!callerConversationId || callerConversationId !== owner.callerConversationId);
+
+        if (
+          hasConflictingExplicitLabel ||
+          hasConflictingConv ||
+          hasConflictingMeta ||
+          hasConflictingShim
+        ) {
+          return { conflict: true, ownerSessionKey: owner.sessionKey };
+        }
+
+        const session = ensureAgentSession({
+          sessionKey: owner.sessionKey,
+          sessionLabel: cleanLabel,
+          hasExplicitLabel: Boolean(cleanLabel),
+          callerConversationId,
+          metaSessionId,
+          shimInstanceId,
+          detectedApp,
+        });
+        return { conflict: false, session };
+      }
+    }
+
+    // Check if an existing un-scoped session already owns tabs from the same shim/conversation.
+    let resolvedKey = explicitKey;
+    if (!resolvedKey && detectedApp?.id) {
+      resolvedKey = `conv:${detectedApp.id}`;
+    }
+    if (!resolvedKey && shimInstanceId) {
+      const otherActiveShims = new Set(
+        [...agentSessions.values()]
+          .filter((s) => s.shimInstanceId && s.shimInstanceId !== shimInstanceId)
+          .map((s) => s.shimInstanceId)
+      );
+      if (otherActiveShims.size > 0) {
+        resolvedKey = `shim:${shimInstanceId}`;
+      }
+    }
+    if (!resolvedKey) {
+      resolvedKey = DEFAULT_SOLO_SESSION_KEY;
+    }
+
+    // If a 2nd session arrives with a different key and the 'default' solo session
+    // already holds tabs/handoffs, migrate nothing forcibly but label cleanly.
+    const session = ensureAgentSession({
+      sessionKey: resolvedKey,
+      sessionLabel: cleanLabel,
+      hasExplicitLabel: Boolean(cleanLabel),
+      callerConversationId,
+      metaSessionId,
+      shimInstanceId,
+      detectedApp,
+    });
+
+    // If callerConversationId matches a previously named session that only had a
+    // tab tool without `session`, inherit cleanly on open_tab/list_tabs too? No,
+    // each explicit `session` label keeps its own session; tabId tools inherit above.
+    void tool;
+    return { conflict: false, session };
+  }
+
+  function recordExternalHandoff({ tool, args, resultData, detectedApp, session }) {
     const nowIso = new Date().toISOString();
     const nowMs = Date.now();
     const actionSummary = formatCompletedBrowserAction(tool, args, resultData);
@@ -382,22 +863,50 @@ export function createBridgeHubServer({
       appTitleCache.set(detectedApp.id, detectedApp.title);
     }
 
-    const existing = getFreshExternalHandoff();
-    const existingUpdatedMs = existing ? Date.parse(existing.updatedAt) : NaN;
+    pruneExpiredHandoffs();
+    const targetSessionKey = session?.sessionKey ?? DEFAULT_SOLO_SESSION_KEY;
+    const existing = externalHandoffsBySession.get(targetSessionKey) ?? null;
+
+    // Preserve backward-compatible burst grouping when an early untagged call
+    // upgrades into a detected App conversation in single-agent mode.
+    let resolvedExisting = existing;
+    if (
+      !resolvedExisting &&
+      targetSessionKey !== DEFAULT_SOLO_SESSION_KEY &&
+      externalHandoffsBySession.size === 1 &&
+      externalHandoffsBySession.has(DEFAULT_SOLO_SESSION_KEY)
+    ) {
+      const soloHandoff = externalHandoffsBySession.get(DEFAULT_SOLO_SESSION_KEY);
+      const soloUpdatedMs = soloHandoff ? Date.parse(soloHandoff.updatedAt) : NaN;
+      const withinBurst =
+        Number.isFinite(soloUpdatedMs) &&
+        nowMs - soloUpdatedMs <= handoffGroupWindowMs;
+      if (withinBurst && soloHandoff && soloHandoff.appConversationId === null) {
+        externalHandoffsBySession.delete(DEFAULT_SOLO_SESSION_KEY);
+        resolvedExisting = { ...soloHandoff, sessionKey: targetSessionKey };
+      }
+    }
+
+    const existingUpdatedMs = resolvedExisting
+      ? Date.parse(resolvedExisting.updatedAt)
+      : NaN;
     const withinBurstWindow =
       Number.isFinite(existingUpdatedMs) &&
       nowMs - existingUpdatedMs <= handoffGroupWindowMs;
     const sameKnownAppConversation =
-      existing !== null &&
-      Boolean(existing.appConversationId) &&
+      resolvedExisting !== null &&
+      Boolean(resolvedExisting.appConversationId) &&
       Boolean(detectedApp?.id) &&
-      existing.appConversationId === detectedApp.id;
+      resolvedExisting.appConversationId === detectedApp.id;
+    const sameSessionKey =
+      resolvedExisting !== null && resolvedExisting.sessionKey === targetSessionKey;
     const sameAppOrUpgrade =
-      existing !== null &&
+      resolvedExisting !== null &&
       (sameKnownAppConversation ||
+        sameSessionKey ||
         (withinBurstWindow &&
-          (existing.appConversationId === (detectedApp?.id ?? null) ||
-            existing.appConversationId === null ||
+          (resolvedExisting.appConversationId === (detectedApp?.id ?? null) ||
+            resolvedExisting.appConversationId === null ||
             detectedApp?.id === null ||
             detectedApp === null)));
 
@@ -409,15 +918,31 @@ export function createBridgeHubServer({
       at: nowIso,
     };
 
-    if (sameAppOrUpgrade && existing) {
-      const existingItems = Array.isArray(existing.actionItems)
-        ? existing.actionItems
-        : existing.actions.map((summary, idx) => ({
-            id: `${existing.id}-item-${idx}`,
+    const agentLabel = session
+      ? session.label ||
+        (session.appConversationTitle
+          ? deriveShortLabelFromTitle(session.appConversationTitle)
+          : null)
+      : null;
+    const agentColor = session?.color ?? 'blue';
+
+    /** @type {ExternalHandoffEntry} */
+    let updatedEntry;
+    if (sameAppOrUpgrade && resolvedExisting) {
+      const existingItems = Array.isArray(resolvedExisting.actionItems)
+        ? resolvedExisting.actionItems
+        : resolvedExisting.actions.map((summary, idx) => ({
+            id: `${resolvedExisting.id}-item-${idx}`,
             summary,
-            tabId: idx === existing.actions.length - 1 ? (existing.tabId ?? null) : null,
-            tabUrl: idx === existing.actions.length - 1 ? (existing.tabUrl ?? null) : null,
-            at: existing.updatedAt,
+            tabId:
+              idx === resolvedExisting.actions.length - 1
+                ? (resolvedExisting.tabId ?? null)
+                : null,
+            tabUrl:
+              idx === resolvedExisting.actions.length - 1
+                ? (resolvedExisting.tabUrl ?? null)
+                : null,
+            at: resolvedExisting.updatedAt,
           }));
       const lastItem = existingItems[existingItems.length - 1];
       const nextItems =
@@ -427,23 +952,30 @@ export function createBridgeHubServer({
           ? existingItems
           : [...existingItems, actionItem].slice(-MAX_HANDOFF_ACTIONS);
       const nextActions = nextItems.map((entry) => entry.summary);
-      latestExternalHandoff = {
-        ...existing,
-        appConversationId: detectedApp?.id ?? existing.appConversationId,
-        appConversationTitle: detectedApp?.title ?? existing.appConversationTitle,
+      updatedEntry = {
+        ...resolvedExisting,
+        sessionKey: targetSessionKey,
+        agentLabel: agentLabel ?? resolvedExisting.agentLabel ?? null,
+        agentColor,
+        appConversationId: detectedApp?.id ?? resolvedExisting.appConversationId,
+        appConversationTitle:
+          detectedApp?.title ?? resolvedExisting.appConversationTitle,
         appRequestPreview:
-          detectedApp?.latestUserPrompt ?? existing.appRequestPreview,
+          detectedApp?.latestUserPrompt ?? resolvedExisting.appRequestPreview,
         actionSummary,
         actions: nextActions,
         actionItems: nextItems,
-        tabId: rawTabId ?? existing.tabId ?? null,
-        tabUrl: rawUrl ?? existing.tabUrl,
-        tabTitle: rawTitle ?? existing.tabTitle,
+        tabId: rawTabId ?? resolvedExisting.tabId ?? null,
+        tabUrl: rawUrl ?? resolvedExisting.tabUrl,
+        tabTitle: rawTitle ?? resolvedExisting.tabTitle,
         updatedAt: nowIso,
       };
     } else {
-      latestExternalHandoff = {
+      updatedEntry = {
         id: crypto.randomUUID(),
+        sessionKey: targetSessionKey,
+        agentLabel,
+        agentColor,
         appConversationId: detectedApp?.id ?? null,
         appConversationTitle: detectedApp?.title ?? null,
         appRequestPreview: detectedApp?.latestUserPrompt ?? null,
@@ -458,9 +990,14 @@ export function createBridgeHubServer({
       };
     }
 
+    externalHandoffsBySession.set(targetSessionKey, updatedEntry);
+    const allHandoffs = getFreshExternalHandoffs();
+
     broadcastToSidepanels({
       type: 'external_handoff',
-      handoff: latestExternalHandoff,
+      handoff: updatedEntry,
+      handoffs: allHandoffs,
+      sessions: buildSessionDescriptors(),
     });
   }
 
@@ -468,7 +1005,7 @@ export function createBridgeHubServer({
     conversationPoolCache = { items: null, fetchedAt: 0 };
   }
 
-  /** @type {Map<string, { resolve: (val: unknown) => void, reject: (err: unknown) => void, timer: ReturnType<typeof setTimeout>, tool: string }>} */
+  /** @type {Map<string, { resolve: (val: unknown) => void, reject: (err: unknown) => void, timer: ReturnType<typeof setTimeout>, tool: string, sessionKey: string, tabId: number | null }>} */
   const pendingRequests = new Map();
   let pingTimer = null;
 
@@ -771,8 +1308,30 @@ export function createBridgeHubServer({
     for (const [requestId, pending] of pendingRequests.entries()) {
       clearTimeout(pending.timer);
       pendingRequests.delete(requestId);
+      const session = agentSessions.get(pending.sessionKey);
+      session?.activeRequests.delete(requestId);
       pending.reject({ error: errorCode, message });
     }
+    broadcastSessionsUpdated();
+  }
+
+  function rejectScopedPending({ sessionKey = null, tabId = null, errorCode, message }) {
+    let rejectedCount = 0;
+    for (const [requestId, pending] of pendingRequests.entries()) {
+      const matchSession = sessionKey && pending.sessionKey === sessionKey;
+      const matchTab = tabId !== null && pending.tabId === tabId;
+      if (!matchSession && !matchTab) {
+        continue;
+      }
+      clearTimeout(pending.timer);
+      pendingRequests.delete(requestId);
+      const session = agentSessions.get(pending.sessionKey);
+      session?.activeRequests.delete(requestId);
+      pending.reject({ error: errorCode, message });
+      rejectedCount += 1;
+    }
+    broadcastSessionsUpdated();
+    return rejectedCount;
   }
 
   function authenticateIpc(req) {
@@ -891,6 +1450,40 @@ export function createBridgeHubServer({
         return;
       }
 
+      if (req.method === 'POST' && requestUrl.pathname === '/ipc/hook-caller') {
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_HTTP_BODY_BYTES);
+        } catch (err) {
+          sendJson(res, err?.statusCode ?? 400, {
+            ok: false,
+            error: 'INVALID_REQUEST',
+            message: err instanceof Error ? err.message : String(err),
+          });
+          return;
+        }
+        const hookConvId =
+          typeof body.conversationId === 'string' ? body.conversationId.trim() : '';
+        const hookTool = typeof body.tool === 'string' ? body.tool.trim() : '';
+        if (!isValidConversationId(hookConvId) || !hookTool) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'INVALID_REQUEST',
+            message: 'Valid conversationId and tool are required.',
+          });
+          return;
+        }
+        recordHookCallerHint({
+          conversationId: hookConvId,
+          tool: hookTool,
+          url: typeof body.url === 'string' ? body.url : null,
+          tabId: typeof body.tabId === 'number' ? body.tabId : null,
+          title: typeof body.title === 'string' ? body.title : null,
+        });
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
       if (req.method === 'POST' && requestUrl.pathname === '/ipc/tool') {
         if (!extensionSocket) {
           sendJson(res, 503, {
@@ -933,13 +1526,80 @@ export function createBridgeHubServer({
         }
 
         const requestId = crypto.randomUUID();
-        const isExternalHandoffCandidate =
-          activeTurn === null && !HANDOFF_IGNORED_TOOLS.has(tool);
-        const callerConversationId =
+        const explicitCallerConversationId =
           typeof body.callerConversationId === 'string' &&
           body.callerConversationId.trim().length > 0
             ? body.callerConversationId.trim()
             : null;
+        const hookHint =
+          !explicitCallerConversationId && body.callerSource !== 'sidepanel'
+            ? consumeHookCallerHint({ tool, args })
+            : null;
+        const callerConversationId =
+          explicitCallerConversationId ?? hookHint?.conversationId ?? null;
+        const hookDetectedApp = hookHint
+          ? {
+              id: hookHint.conversationId,
+              title: hookHint.title ?? null,
+              latestUserPrompt: null,
+            }
+          : null;
+        const metaSessionId =
+          typeof body.metaSessionId === 'string' && body.metaSessionId.trim().length > 0
+            ? body.metaSessionId.trim()
+            : null;
+        const sessionLabel =
+          typeof body.sessionLabel === 'string' && body.sessionLabel.trim().length > 0
+            ? body.sessionLabel.trim()
+            : typeof args.session === 'string' && args.session.trim().length > 0
+              ? args.session.trim()
+              : null;
+        const shimInstanceId =
+          typeof body.shimInstanceId === 'string' && body.shimInstanceId.trim().length > 0
+            ? body.shimInstanceId.trim()
+            : null;
+        const callerSource = body.callerSource === 'sidepanel' ? 'sidepanel' : 'mcp';
+
+        const isFromActiveSidePanelTurn =
+          callerSource === 'sidepanel' ||
+          (callerConversationId !== null &&
+            activeConversationId !== null &&
+            callerConversationId === activeConversationId) ||
+          (activeTurn !== null &&
+            !callerConversationId &&
+            !sessionLabel &&
+            !metaSessionId);
+
+        const isExternalHandoffCandidate =
+          !isFromActiveSidePanelTurn && !HANDOFF_IGNORED_TOOLS.has(tool);
+
+        const initialResolution = resolveSessionIdentity({
+          tool,
+          args,
+          callerConversationId,
+          metaSessionId,
+          sessionLabel,
+          shimInstanceId,
+          detectedApp: hookDetectedApp,
+        });
+
+        if (initialResolution.conflict) {
+          sendJson(res, 403, {
+            ok: false,
+            error: 'TAB_OWNED_BY_OTHER_SESSION',
+            message: `Tab ${String(args.tabId)} belongs to another active agent session (${initialResolution.ownerSessionKey}). Open your own tab with browser_open_tab or list your tabs with browser_list_tabs.`,
+          });
+          return;
+        }
+
+        let activeSession = initialResolution.session;
+        const wasMultiAgent = isMultiAgentModeActive();
+        activeSession.activeRequests.set(requestId, tool);
+        const nowMultiAgent = isMultiAgentModeActive();
+        if (!wasMultiAgent && nowMultiAgent) {
+          syncExtensionSessions();
+        }
+
         let detectAppPromise = null;
         if (isExternalHandoffCandidate) {
           const excludeIds = new Set(
@@ -959,12 +1619,28 @@ export function createBridgeHubServer({
           }).catch(() => null);
         }
 
-        broadcastToSidepanels({ type: 'tool_activity', active: true, tool });
+        const requestedTabId =
+          typeof args?.tabId === 'number' &&
+          Number.isInteger(args.tabId) &&
+          args.tabId > 0
+            ? args.tabId
+            : null;
+        const sessionPayload = toExtensionSessionPayload(activeSession);
+
+        broadcastToSidepanels({
+          type: 'tool_activity',
+          active: true,
+          tool,
+          sessionKey: activeSession.sessionKey,
+        });
+        broadcastSessionsUpdated();
 
         try {
           const result = await new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
               pendingRequests.delete(requestId);
+              activeSession.activeRequests.delete(requestId);
+              broadcastSessionsUpdated();
               if (extensionSocket) {
                 extensionSocket.sendJson({
                   type: 'tool_cancel',
@@ -978,24 +1654,120 @@ export function createBridgeHubServer({
               });
             }, timeoutMs);
 
-            pendingRequests.set(requestId, { resolve, reject, timer, tool });
+            pendingRequests.set(requestId, {
+              resolve,
+              reject,
+              timer,
+              tool,
+              sessionKey: activeSession.sessionKey,
+              tabId: requestedTabId,
+            });
             extensionSocket.sendJson({
               type: 'tool_request',
               requestId,
               tool,
               args,
+              session: sessionPayload,
             });
           });
 
-          broadcastToSidepanels({ type: 'tool_activity', active: false, tool });
-          if (isExternalHandoffCandidate && activeTurn === null) {
-            const detectedApp = detectAppPromise ? await detectAppPromise : null;
+          activeSession.activeRequests.delete(requestId);
+          const detectedApp = detectAppPromise ? await detectAppPromise : null;
+
+          // Upgrade solo default session into detected App conversation when unambiguous.
+          if (
+            detectedApp?.id &&
+            activeSession.sessionKey === DEFAULT_SOLO_SESSION_KEY &&
+            !agentSessions.has(`conv:${detectedApp.id}`)
+          ) {
+            const upgradedKey = `conv:${detectedApp.id}`;
+            agentSessions.delete(DEFAULT_SOLO_SESSION_KEY);
+            activeSession.sessionKey = upgradedKey;
+            activeSession.appConversationId = detectedApp.id;
+            activeSession.appConversationTitle =
+              detectedApp.title ?? activeSession.appConversationTitle;
+            activeSession.appRequestPreview =
+              detectedApp.latestUserPrompt ?? activeSession.appRequestPreview;
+            agentSessions.set(upgradedKey, activeSession);
+            for (const [ownedTabId, ownerMeta] of tabOwners.entries()) {
+              if (ownerMeta.sessionKey === DEFAULT_SOLO_SESSION_KEY) {
+                tabOwners.set(ownedTabId, { ...ownerMeta, sessionKey: upgradedKey });
+              }
+            }
+          } else if (detectedApp?.id) {
+            activeSession.appConversationId =
+              activeSession.appConversationId ?? detectedApp.id;
+            activeSession.appConversationTitle =
+              detectedApp.title ?? activeSession.appConversationTitle;
+            activeSession.appRequestPreview =
+              detectedApp.latestUserPrompt ?? activeSession.appRequestPreview;
+          }
+
+          if (!activeSession.hasExplicitLabel) {
+            const derivedFromTitle = activeSession.appConversationTitle
+              ? deriveShortLabelFromTitle(activeSession.appConversationTitle)
+              : null;
+            if (derivedFromTitle) {
+              activeSession.label = derivedFromTitle;
+            }
+          }
+
+          const resultObj =
+            result?.data && typeof result.data === 'object' && !Array.isArray(result.data)
+              ? result.data
+              : {};
+          const returnedTabId =
+            typeof resultObj.tabId === 'number' &&
+            Number.isInteger(resultObj.tabId) &&
+            resultObj.tabId > 0
+              ? resultObj.tabId
+              : null;
+
+          if (
+            (tool === 'browser_open_tab' || tool === 'browser_request_access') &&
+            returnedTabId !== null
+          ) {
+            tabOwners.set(returnedTabId, {
+              sessionKey: activeSession.sessionKey,
+              callerConversationId,
+              metaSessionId,
+              shimInstanceId,
+            });
+            activeSession.tabIds.add(returnedTabId);
+            if (!activeSession.hasExplicitLabel && !activeSession.label) {
+              const siteFallback = deriveLabelFromUrl(
+                typeof resultObj.url === 'string'
+                  ? resultObj.url
+                  : typeof args?.url === 'string'
+                    ? args.url
+                    : null
+              );
+              if (siteFallback) {
+                activeSession.label = siteFallback;
+              }
+            }
+          } else if (tool === 'browser_close_tab' && requestedTabId !== null) {
+            releaseTabOwnership(requestedTabId);
+          }
+
+          syncExtensionSessions();
+
+          broadcastToSidepanels({
+            type: 'tool_activity',
+            active: false,
+            tool,
+            sessionKey: activeSession.sessionKey,
+          });
+          if (isExternalHandoffCandidate && !isFromActiveSidePanelTurn) {
             recordExternalHandoff({
               tool,
               args,
               resultData: result?.data ?? result,
               detectedApp,
+              session: activeSession,
             });
+          } else {
+            broadcastSessionsUpdated();
           }
           sendJson(res, 200, {
             ok: true,
@@ -1003,7 +1775,15 @@ export function createBridgeHubServer({
             origin: result?.origin ?? null,
           });
         } catch (err) {
-          broadcastToSidepanels({ type: 'tool_activity', active: false, tool });
+          activeSession.activeRequests.delete(requestId);
+          cleanupUnusedSession(activeSession.sessionKey);
+          broadcastToSidepanels({
+            type: 'tool_activity',
+            active: false,
+            tool,
+            sessionKey: activeSession.sessionKey,
+          });
+          broadcastSessionsUpdated();
           const errorCode =
             err && typeof err === 'object' && typeof err.error === 'string'
               ? err.error
@@ -1106,20 +1886,27 @@ export function createBridgeHubServer({
           } else {
             extensionSocket = ws;
           }
+          lastSyncedMultiAgentSignature = '';
           process.stderr.write(`[antigravity-browser-hub] /ws/extension auth_ok (${pairing.extensionId})\n`);
           ws.sendJson({ type: 'auth_ok', extensionId: pairing.extensionId });
+          if ([...agentSessions.values()].some((s) => s.tabIds.size > 0)) {
+            syncExtensionSessions({ force: true });
+          }
           broadcastToSidepanels({ type: 'extension_status', connected: true });
         } else {
           clearIdleRunnerTimer();
           sidepanelSockets.add(ws);
-          const freshHandoff = getFreshExternalHandoff();
+          const freshHandoffs = getFreshExternalHandoffs();
+          const freshHandoff = freshHandoffs[0] ?? null;
           ws.sendJson({
             type: 'auth_ok',
             extensionConnected: Boolean(extensionSocket),
             activeConversationId,
             activeModel: activeModel ?? 'auto',
             chatBusy: Boolean(activeTurn),
+            activeSessions: buildSessionDescriptors(),
             ...(freshHandoff ? { externalHandoff: freshHandoff } : {}),
+            ...(freshHandoffs.length > 0 ? { externalHandoffs: freshHandoffs } : {}),
           });
         }
         return;
@@ -1149,7 +1936,49 @@ export function createBridgeHubServer({
           return;
         }
 
+        if (msg?.type === 'tab_closed' && typeof msg.tabId === 'number') {
+          releaseTabOwnership(msg.tabId);
+          syncExtensionSessions();
+          broadcastSessionsUpdated();
+          return;
+        }
+
+        if (msg?.type === 'tabs_unshared' && Array.isArray(msg.tabIds)) {
+          for (const rawTabId of msg.tabIds) {
+            if (typeof rawTabId === 'number') {
+              releaseTabOwnership(rawTabId);
+            }
+          }
+          syncExtensionSessions();
+          broadcastSessionsUpdated();
+          return;
+        }
+
         if (msg?.type === 'user_takeover') {
+          const takeoverSessionKey =
+            typeof msg.sessionKey === 'string' && msg.sessionKey.trim()
+              ? msg.sessionKey.trim()
+              : null;
+          const takeoverTabId =
+            typeof msg.tabId === 'number' && Number.isInteger(msg.tabId)
+              ? msg.tabId
+              : null;
+
+          if (takeoverSessionKey || takeoverTabId !== null) {
+            rejectScopedPending({
+              sessionKey: takeoverSessionKey,
+              tabId: takeoverTabId,
+              errorCode: 'USER_TAKEOVER',
+              message: 'User stopped automation and took over browser control.',
+            });
+            broadcastToSidepanels({
+              type: 'user_takeover',
+              ...(takeoverSessionKey ? { sessionKey: takeoverSessionKey } : {}),
+              ...(takeoverTabId !== null ? { tabId: takeoverTabId } : {}),
+            });
+            return;
+          }
+
           rejectAllPending(
             'USER_TAKEOVER',
             'User stopped automation and took over browser control.'
@@ -1300,7 +2129,7 @@ export function createBridgeHubServer({
         if (msg?.type === 'new_conversation') {
           const preserveHandoff = msg.preserveHandoff === true;
           if (!preserveHandoff) {
-            latestExternalHandoff = null;
+            externalHandoffsBySession.clear();
           }
           const requestedModel =
             msg.model !== undefined ? normalizeModelId(msg.model) : activeModel;
@@ -1336,15 +2165,59 @@ export function createBridgeHubServer({
         }
 
         if (msg?.type === 'dismiss_external_handoff') {
-          latestExternalHandoff = null;
-          broadcastToSidepanels({ type: 'external_handoff_dismissed' });
+          const targetSessionKey =
+            typeof msg.sessionKey === 'string' && msg.sessionKey.trim()
+              ? msg.sessionKey.trim()
+              : null;
+          if (targetSessionKey) {
+            externalHandoffsBySession.delete(targetSessionKey);
+            cleanupUnusedSession(targetSessionKey);
+            const remaining = getFreshExternalHandoffs();
+            broadcastToSidepanels({
+              type: 'external_handoff_dismissed',
+              sessionKey: targetSessionKey,
+              handoffs: remaining,
+              handoff: remaining[0] ?? null,
+            });
+          } else {
+            externalHandoffsBySession.clear();
+            for (const key of [...agentSessions.keys()]) {
+              cleanupUnusedSession(key);
+            }
+            broadcastToSidepanels({
+              type: 'external_handoff_dismissed',
+              handoffs: [],
+            });
+          }
+          broadcastSessionsUpdated();
           return;
         }
 
         if (msg?.type === 'remove_external_handoff_action') {
-          const current = getFreshExternalHandoff();
+          const requestedSessionKey =
+            typeof msg.sessionKey === 'string' && msg.sessionKey.trim()
+              ? msg.sessionKey.trim()
+              : null;
+          const requestedHandoffId =
+            typeof msg.handoffId === 'string' && msg.handoffId.trim()
+              ? msg.handoffId.trim()
+              : null;
+          pruneExpiredHandoffs();
+          const current = requestedSessionKey
+            ? externalHandoffsBySession.get(requestedSessionKey) ?? null
+            : requestedHandoffId
+              ? [...externalHandoffsBySession.values()].find(
+                  (entry) => entry.id === requestedHandoffId
+                ) ?? null
+              : getFreshExternalHandoff();
           if (!current) {
-            broadcastToSidepanels({ type: 'external_handoff_dismissed' });
+            const remaining = getFreshExternalHandoffs();
+            broadcastToSidepanels({
+              type: 'external_handoff_dismissed',
+              ...(requestedSessionKey ? { sessionKey: requestedSessionKey } : {}),
+              handoffs: remaining,
+              handoff: remaining[0] ?? null,
+            });
             return;
           }
           const currentItems = Array.isArray(current.actionItems)
@@ -1380,13 +2253,21 @@ export function createBridgeHubServer({
           }
 
           if (nextItems.length === 0) {
-            latestExternalHandoff = null;
-            broadcastToSidepanels({ type: 'external_handoff_dismissed' });
+            externalHandoffsBySession.delete(current.sessionKey);
+            cleanupUnusedSession(current.sessionKey);
+            const remaining = getFreshExternalHandoffs();
+            broadcastToSidepanels({
+              type: 'external_handoff_dismissed',
+              sessionKey: current.sessionKey,
+              handoffs: remaining,
+              handoff: remaining[0] ?? null,
+            });
+            broadcastSessionsUpdated();
             return;
           }
 
           const latestRemaining = nextItems[nextItems.length - 1];
-          latestExternalHandoff = {
+          const updatedHandoff = {
             ...current,
             actionSummary: latestRemaining.summary,
             actions: nextItems.map((item) => item.summary),
@@ -1395,9 +2276,13 @@ export function createBridgeHubServer({
             tabUrl: latestRemaining.tabUrl ?? current.tabUrl,
             updatedAt: new Date().toISOString(),
           };
+          externalHandoffsBySession.set(current.sessionKey, updatedHandoff);
+          const allHandoffs = getFreshExternalHandoffs();
           broadcastToSidepanels({
             type: 'external_handoff',
-            handoff: latestExternalHandoff,
+            handoff: updatedHandoff,
+            handoffs: allHandoffs,
+            sessions: buildSessionDescriptors(),
           });
           return;
         }
@@ -1524,7 +2409,27 @@ export function createBridgeHubServer({
               : null;
           const requestedModel = normalizeModelId(msg.model);
           activeModel = requestedModel;
-          latestExternalHandoff = null;
+          const handoffSessionKey =
+            typeof msg.handoffSessionKey === 'string' && msg.handoffSessionKey.trim()
+              ? msg.handoffSessionKey.trim()
+              : typeof handoffContext?.sessionKey === 'string' &&
+                  handoffContext.sessionKey.trim()
+                ? handoffContext.sessionKey.trim()
+                : null;
+          if (handoffSessionKey) {
+            externalHandoffsBySession.delete(handoffSessionKey);
+            cleanupUnusedSession(handoffSessionKey);
+            const remaining = getFreshExternalHandoffs();
+            broadcastToSidepanels({
+              type: 'external_handoff_dismissed',
+              sessionKey: handoffSessionKey,
+              handoffs: remaining,
+              handoff: remaining[0] ?? null,
+            });
+            broadcastSessionsUpdated();
+          } else {
+            externalHandoffsBySession.clear();
+          }
 
           let seededMessages = null;
           let seededTitle = null;
@@ -1662,6 +2567,29 @@ export function createBridgeHubServer({
         }
 
         if (msg?.type === 'emergency_stop') {
+          const targetSessionKey =
+            typeof msg.sessionKey === 'string' && msg.sessionKey.trim()
+              ? msg.sessionKey.trim()
+              : null;
+          if (targetSessionKey) {
+            if (extensionSocket) {
+              extensionSocket.sendJson({
+                type: 'emergency_stop',
+                sessionKey: targetSessionKey,
+              });
+            }
+            rejectScopedPending({
+              sessionKey: targetSessionKey,
+              errorCode: 'USER_TAKEOVER',
+              message: 'User triggered Stop / Take over from Side Panel.',
+            });
+            broadcastToSidepanels({
+              type: 'user_takeover',
+              sessionKey: targetSessionKey,
+            });
+            return;
+          }
+
           if (extensionSocket) {
             extensionSocket.sendJson({ type: 'emergency_stop' });
           }

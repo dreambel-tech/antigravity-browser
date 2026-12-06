@@ -125,9 +125,52 @@
 
   &__access-title {
     margin: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     font-size: 13px;
     font-weight: 600;
     line-height: 18px;
+  }
+
+  &__agent-swatch {
+    width: 3px;
+    height: 11px;
+    border-radius: var(--r-pill);
+    flex: none;
+    background-color: var(--agent-blue);
+
+    &--blue {
+      background-color: var(--agent-blue);
+    }
+
+    &--purple {
+      background-color: var(--agent-purple);
+    }
+
+    &--cyan {
+      background-color: var(--agent-cyan);
+    }
+
+    &--green {
+      background-color: var(--agent-green);
+    }
+
+    &--orange {
+      background-color: var(--agent-orange);
+    }
+
+    &--pink {
+      background-color: var(--agent-pink);
+    }
+
+    &--yellow {
+      background-color: var(--agent-yellow);
+    }
+
+    &--red {
+      background-color: var(--agent-red);
+    }
   }
 
   &__access-meta {

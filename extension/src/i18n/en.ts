@@ -51,6 +51,11 @@ export const en = {
   'settings.decreaseTextSize': 'Decrease chat text size',
   'settings.increaseTextSize': 'Increase chat text size',
   'settings.resetTextSize': 'Reset text size to default',
+  'settings.tabGroupFormat': 'Tab group name',
+  'settings.tabGroupFormatAria': 'Chrome Tab Group name format',
+  'settings.tabGroupFormatAntigravityDot': 'Antigravity • …',
+  'settings.tabGroupFormatAgyDot': 'AGY • …',
+  'settings.tabGroupFormatLabelAgy': '… (AGY)',
   'pairing.title': 'Pair with Local Bridge',
   'pairing.description':
     'Run browser_status in Antigravity to get your 6-character pairing code, then enter it below to bind this extension.',
@@ -135,6 +140,7 @@ export const en = {
   'overlay.stopButtonAriaLabel': 'Stop Antigravity browser control and take over this tab',
   'overlay.captureHint': 'Drag to capture a region · Esc to cancel',
   'accessRequest.title': 'Antigravity requests tab access',
+  'accessRequest.agentTitle': '{agent} requests tab access',
   'accessRequest.subtitle':
     'Share this tab into the Antigravity group so the agent can read or interact with it?',
   'accessRequest.allow': 'Allow & share tab',
@@ -145,12 +151,15 @@ export const en = {
   'confirmWindow.brand': 'Antigravity Browser',
   'confirmWindow.openTabTitle': 'Open in this window?',
   'confirmWindow.openTabSubtitle': 'Antigravity will open this link and its Side Panel here.',
+  'confirmWindow.openTabAgentSubtitle': '{agent} will open this link and its Side Panel here.',
   'confirmWindow.openTabAction': 'Open here',
   'confirmWindow.openTabActionAria':
     'Confirm opening the requested tab in this Chrome window',
   'confirmWindow.accessTitle': 'Share this tab?',
   'confirmWindow.accessSubtitle':
     'Antigravity will share this window’s active tab and open the Side Panel here.',
+  'confirmWindow.accessAgentSubtitle':
+    '{agent} will share this window’s active tab and open the Side Panel here.',
   'confirmWindow.accessAction': 'Share tab',
   'confirmWindow.accessActionAria':
     'Allow Antigravity to share and access this window’s active tab',
@@ -194,6 +203,19 @@ export const en = {
   'handoff.removeContextAria': 'Detach Antigravity App context',
   'handoff.composerPlaceholder': 'Follow up on this…',
   'handoff.openAppFailed': 'Could not switch to the Antigravity desktop App.',
+  'multiAgent.switcherAria': 'Active browser agent sessions',
+  'multiAgent.agentFallback': 'Agent',
+  'multiAgent.agentsRunningCount': '{count} agents active',
+  'multiAgent.stopSession': 'Stop {agent}',
+  'multiAgent.stopSessionAria': 'Stop {agent} browser control',
+  'multiAgent.stopAll': 'Stop all',
+  'multiAgent.stopAllAria': 'Stop all active browser agents',
+  'multiAgent.manualTabBadge': 'Manual',
+  'multiAgent.groupPillAria': 'Active tab group: {group}. Click to switch groups.',
+  'multiAgent.groupsPopoverTitle': 'Tab groups',
+  'multiAgent.singleGroupPopoverTitle': 'Active group',
+  'multiAgent.groupTabCount': '{count} tab(s)',
+  'multiAgent.sharedTabsForGroup': '{group} tabs',
   'popup.quickActions': 'Quick Controls',
 } as const;
 

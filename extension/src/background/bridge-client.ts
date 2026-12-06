@@ -1,11 +1,18 @@
-import { STORAGE_TOKEN_KEY } from '../shared/messages';
+import {
+  type ActiveSessionAction,
+  type AgentTabGroupColor,
+  STORAGE_TOKEN_KEY,
+  type ToolSessionContext,
+} from '../shared/messages';
 import {
   BrowserControlError,
   cancelBrowserToolRequest,
   detachAllDebuggers,
   emergencyStopAll,
   executeBrowserTool,
+  stopSessionControl,
 } from './cdp-controller';
+import { type SyncSessionSpec, syncManagedGroupsWithSessions } from './tab-group';
 
 const HUB_HTTP_URL = 'http://127.0.0.1:18792';
 const HUB_WS_URL = 'ws://127.0.0.1:18792/ws/extension';
@@ -17,21 +24,66 @@ let socket: WebSocket | null = null;
 let bridgeConnected = false;
 let paired = false;
 let connectionSuperseded = false;
-let activeAction: string | null = null;
-let activeActionListener: ((label: string | null) => void) | null = null;
+const activeActionsByRequest = new Map<string, ActiveSessionAction>();
+let activeActionListener:
+  | ((activeAction: string | null, sessionActions: ActiveSessionAction[]) => void)
+  | null = null;
 let connectInFlight: Promise<void> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-function setActiveAction(next: string | null): void {
-  if (activeAction === next) {
-    return;
+function computeActiveSessionActions(): ActiveSessionAction[] {
+  const bySession = new Map<string, ActiveSessionAction>();
+  for (const entry of activeActionsByRequest.values()) {
+    bySession.set(entry.sessionKey, entry);
   }
-  activeAction = next;
-  activeActionListener?.(next);
+  return [...bySession.values()];
+}
+
+function computePrimaryActiveAction(sessionActions: ActiveSessionAction[]): string | null {
+  if (sessionActions.length === 0) {
+    return null;
+  }
+  if (sessionActions.length === 1) {
+    return sessionActions[0].actionLabel;
+  }
+  return `${sessionActions.length} agents active`;
+}
+
+function emitActiveActions(): void {
+  const sessionActions = computeActiveSessionActions();
+  const primary = computePrimaryActiveAction(sessionActions);
+  activeActionListener?.(primary, sessionActions);
+}
+
+function setRequestActiveAction(
+  requestId: string,
+  action: ActiveSessionAction | null
+): void {
+  if (action) {
+    activeActionsByRequest.set(requestId, action);
+  } else {
+    activeActionsByRequest.delete(requestId);
+  }
+  emitActiveActions();
+}
+
+export function clearActiveActionsForSession(sessionKey?: string | null): void {
+  if (!sessionKey) {
+    activeActionsByRequest.clear();
+  } else {
+    for (const [reqId, entry] of activeActionsByRequest.entries()) {
+      if (entry.sessionKey === sessionKey) {
+        activeActionsByRequest.delete(reqId);
+      }
+    }
+  }
+  emitActiveActions();
 }
 
 export function setActiveActionListener(
-  listener: ((label: string | null) => void) | null
+  listener:
+    | ((activeAction: string | null, sessionActions: ActiveSessionAction[]) => void)
+    | null
 ): void {
   activeActionListener = listener;
 }
@@ -74,8 +126,16 @@ export function getBridgeConnectionState(): {
   paired: boolean;
   connectionSuperseded: boolean;
   activeAction: string | null;
+  activeSessionActions: ActiveSessionAction[];
 } {
-  return { bridgeConnected, paired, connectionSuperseded, activeAction };
+  const activeSessionActions = computeActiveSessionActions();
+  return {
+    bridgeConnected,
+    paired,
+    connectionSuperseded,
+    activeAction: computePrimaryActiveAction(activeSessionActions),
+    activeSessionActions,
+  };
 }
 
 export async function refreshPairingState(): Promise<void> {
@@ -107,17 +167,38 @@ export async function unpairBridge(): Promise<void> {
   await clearStoredToken();
   bridgeConnected = false;
   connectionSuperseded = false;
-  setActiveAction(null);
+  clearActiveActionsForSession(null);
   if (socket) {
     socket.close(1000, 'User unpaired');
     socket = null;
   }
 }
 
-export function notifyUserTakeover(): void {
-  setActiveAction(null);
+export function notifyUserTakeover(options?: {
+  tabId?: number;
+  sessionKey?: string | null;
+}): void {
+  clearActiveActionsForSession(options?.sessionKey ?? null);
   if (socket && socket.readyState === WebSocket.OPEN) {
-    socket.send(JSON.stringify({ type: 'user_takeover' }));
+    socket.send(
+      JSON.stringify({
+        type: 'user_takeover',
+        ...(options?.tabId !== undefined ? { tabId: options.tabId } : {}),
+        ...(options?.sessionKey ? { sessionKey: options.sessionKey } : {}),
+      })
+    );
+  }
+}
+
+export function notifyTabClosed(tabId: number): void {
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ type: 'tab_closed', tabId }));
+  }
+}
+
+export function notifyTabsUnshared(tabIds: number[]): void {
+  if (tabIds.length > 0 && socket && socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ type: 'tabs_unshared', tabIds }));
   }
 }
 
@@ -191,14 +272,31 @@ export async function connectToBridge(
           return;
         }
 
+        if (msg.type === 'sync_sessions') {
+          const sessions = Array.isArray(msg.sessions)
+            ? (msg.sessions as SyncSessionSpec[])
+            : [];
+          void syncManagedGroupsWithSessions(sessions, Boolean(msg.multiAgent));
+          return;
+        }
+
         if (msg.type === 'emergency_stop') {
-          setActiveAction(null);
-          void emergencyStopAll();
+          const targetSessionKey =
+            typeof msg.sessionKey === 'string' && msg.sessionKey.trim()
+              ? msg.sessionKey.trim()
+              : null;
+          if (targetSessionKey) {
+            clearActiveActionsForSession(targetSessionKey);
+            void stopSessionControl(targetSessionKey);
+          } else {
+            clearActiveActionsForSession(null);
+            void emergencyStopAll();
+          }
           return;
         }
 
         if (msg.type === 'turn_finished') {
-          setActiveAction(null);
+          clearActiveActionsForSession(null);
           void detachAllDebuggers();
           return;
         }
@@ -209,7 +307,7 @@ export async function connectToBridge(
               ? msg.reason
               : 'TIMEOUT';
           cancelBrowserToolRequest(msg.requestId, reason);
-          setActiveAction(null);
+          setRequestActiveAction(msg.requestId, null);
           return;
         }
 
@@ -224,14 +322,39 @@ export async function connectToBridge(
             typeof msg.args === 'object' && msg.args !== null
               ? (msg.args as Record<string, unknown>)
               : {};
+          const rawSession =
+            typeof msg.session === 'object' && msg.session !== null
+              ? (msg.session as Partial<ToolSessionContext>)
+              : null;
+          const session: ToolSessionContext | null =
+            rawSession && typeof rawSession.sessionKey === 'string'
+              ? {
+                  sessionKey: rawSession.sessionKey,
+                  label:
+                    typeof rawSession.label === 'string' ? rawSession.label : null,
+                  color: (rawSession.color as AgentTabGroupColor) ?? 'blue',
+                  isSoloDefault: Boolean(rawSession.isSoloDefault),
+                }
+              : null;
 
           void executeBrowserTool(
             tool,
             args,
             (label) => {
-              setActiveAction(label);
+              setRequestActiveAction(
+                requestId,
+                label
+                  ? {
+                      sessionKey: session?.sessionKey ?? 'default',
+                      label: session?.isSoloDefault ? null : (session?.label ?? null),
+                      color: session?.isSoloDefault ? 'blue' : (session?.color ?? 'blue'),
+                      actionLabel: label,
+                    }
+                  : null
+              );
             },
-            requestId
+            requestId,
+            session
           )
             .then(({ data, origin }) => {
               if (ws.readyState === WebSocket.OPEN) {
@@ -269,7 +392,7 @@ export async function connectToBridge(
         if (socket === ws) {
           socket = null;
           bridgeConnected = false;
-          setActiveAction(null);
+          clearActiveActionsForSession(null);
         }
         if (event.code === WS_CLOSE_UNAUTHORIZED) {
           connectionSuperseded = false;
@@ -289,7 +412,7 @@ export async function connectToBridge(
       ws.addEventListener('error', () => {
         if (socket === ws) {
           bridgeConnected = false;
-          setActiveAction(null);
+          clearActiveActionsForSession(null);
         }
         scheduleReconnect();
         finish();

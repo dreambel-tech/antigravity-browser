@@ -3,26 +3,37 @@ import {
   type FormEvent,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
 import { Icon } from '../../components/Icon';
 import { t } from '../../i18n';
 import {
+  type AgentTabGroupColor,
   type ConversationFilterSource,
   type ExtensionActionResponse,
   type ExtensionRuntimeMessage,
   type ExtensionStatus,
   type RegionCaptureAttachment,
   STORAGE_CHAT_FONT_SIZE_KEY,
+  STORAGE_TAB_GROUP_FORMAT_KEY,
   type SidePanelPortMessage,
+  type TabGroupNameFormat,
   type TextSelectionContext,
 } from '../../shared/messages';
 import { ConversationDrawer } from '../ConversationDrawer';
 import { MessageStream } from '../MessageStream';
-import { PromptComposer } from '../PromptComposer';
+import { type AgentGroupOption, PromptComposer } from '../PromptComposer';
 import { HISTORY_PAGE_SIZE, useSidePanelBridge } from '../useSidePanelBridge';
 import { HistorySearchBar } from './HistorySearchBar';
+import {
+  type HeldSessionEntry,
+  type LiveSessionSample,
+  computeNextHoldWakeupMs,
+  reconcileHeldSessions,
+  resolveGroupLiveCapsule,
+} from './liveCapsuleHold';
 import './SidePanelApp.scss';
 
 export interface SidePanelAppProps {
@@ -50,6 +61,28 @@ function clampChatFontSize(raw: unknown): number {
     return DEFAULT_CHAT_FONT_SIZE;
   }
   return Math.min(MAX_CHAT_FONT_SIZE, Math.max(MIN_CHAT_FONT_SIZE, Math.round(raw)));
+}
+
+function areHeldMapsEqual(
+  a: ReadonlyMap<string, HeldSessionEntry>,
+  b: ReadonlyMap<string, HeldSessionEntry>
+): boolean {
+  if (a.size !== b.size) return false;
+  for (const [key, entryA] of a.entries()) {
+    const entryB = b.get(key);
+    if (
+      !entryB ||
+      entryA.label !== entryB.label ||
+      entryA.color !== entryB.color ||
+      entryA.actionLabel !== entryB.actionLabel ||
+      entryA.phase !== entryB.phase ||
+      entryA.endedAt !== entryB.endedAt ||
+      entryA.seenWithLiveTab !== entryB.seenWithLiveTab
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function sendExtensionMessage(
@@ -89,6 +122,8 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   const [isForkUnlocked, setIsForkUnlocked] = useState(false);
   const [composerFocusSignal, setComposerFocusSignal] = useState(0);
   const [chatFontSize, setChatFontSize] = useState<number>(DEFAULT_CHAT_FONT_SIZE);
+  const [tabGroupFormat, setTabGroupFormat] =
+    useState<TabGroupNameFormat>('antigravity_dot');
   const [liveSelection, setLiveSelection] = useState<TextSelectionContext | null>(null);
   const [regionCaptures, setRegionCaptures] = useState<RegionCaptureAttachment[]>([]);
   const [isCapturingRegion, setIsCapturingRegion] = useState(false);
@@ -97,6 +132,10 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
     kind: 'pending' | 'success';
     text: string;
   } | null>(null);
+  const [heldSessions, setHeldSessions] = useState<Map<string, HeldSessionEntry>>(
+    () => new Map()
+  );
+  const [holdTick, setHoldTick] = useState(0);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -104,6 +143,11 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   const prevHistorySearchRef = useRef('');
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dismissedSelectionKeyRef = useRef<string | null>(null);
+  const lastCapsuleSnapshotRef = useRef<{
+    label: string;
+    color: AgentTabGroupColor;
+    isHolding: boolean;
+  } | null>(null);
   const chat = useSidePanelBridge(status.paired);
   const { fetchConversations, wsConnected } = chat;
 
@@ -161,6 +205,9 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
     const response = await sendExtensionMessage({ type: 'GET_STATUS' });
     if (response.ok && response.status) {
       setStatus(response.status);
+      if (response.status.tabGroupFormat) {
+        setTabGroupFormat(response.status.tabGroupFormat);
+      }
     }
   }, []);
 
@@ -173,14 +220,22 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
       return;
     }
     void chrome.storage.local
-      .get(STORAGE_CHAT_FONT_SIZE_KEY)
+      .get([STORAGE_CHAT_FONT_SIZE_KEY, STORAGE_TAB_GROUP_FORMAT_KEY])
       .then((stored) => {
         if (stored && STORAGE_CHAT_FONT_SIZE_KEY in stored) {
           setChatFontSize(clampChatFontSize(stored[STORAGE_CHAT_FONT_SIZE_KEY]));
         }
+        const rawFormat = stored?.[STORAGE_TAB_GROUP_FORMAT_KEY];
+        if (
+          rawFormat === 'antigravity_dot' ||
+          rawFormat === 'agy_dot' ||
+          rawFormat === 'label_agy'
+        ) {
+          setTabGroupFormat(rawFormat);
+        }
       })
       .catch(() => {
-        // Keep default font size when storage is unavailable.
+        // Keep defaults when storage is unavailable.
       });
   }, []);
 
@@ -191,6 +246,17 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
       void chrome.storage.local
         .set({ [STORAGE_CHAT_FONT_SIZE_KEY]: clamped })
         .catch(() => {});
+    }
+  }, []);
+
+  const updateTabGroupFormat = useCallback(async (nextFormat: TabGroupNameFormat) => {
+    setTabGroupFormat(nextFormat);
+    const response = await sendExtensionMessage({
+      type: 'SET_TAB_GROUP_FORMAT',
+      format: nextFormat,
+    });
+    if (response.ok && response.status) {
+      setStatus(response.status);
     }
   }, []);
 
@@ -234,11 +300,16 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             setStatus((prev) => ({
               ...prev,
               pendingAccessRequest: msg.request,
+              pendingAccessRequests:
+                msg.requests ?? (msg.request ? [msg.request] : []),
             }));
           } else if (msg.type === 'ACTIVE_ACTION_UPDATED') {
             setStatus((prev) => ({
               ...prev,
               activeAction: msg.activeAction,
+              ...(msg.activeSessionActions !== undefined
+                ? { activeSessionActions: msg.activeSessionActions }
+                : {}),
             }));
             if (msg.activeAction === null) {
               void refreshStatus();
@@ -281,15 +352,31 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   }, []);
 
   useEffect(() => {
-    if (typeof chrome === 'undefined' || !chrome.tabs?.onActivated) {
+    if (typeof chrome === 'undefined') {
       return;
     }
-    const handleTabActivated = () => {
+    const handleBrowserChange = () => {
       void refreshStatus();
     };
-    chrome.tabs.onActivated.addListener(handleTabActivated);
+    const handleTabUpdated = (
+      _tabId: number,
+      changeInfo: chrome.tabs.TabChangeInfo
+    ) => {
+      if (changeInfo.groupId !== undefined || changeInfo.title !== undefined) {
+        void refreshStatus();
+      }
+    };
+    chrome.tabs?.onActivated?.addListener(handleBrowserChange);
+    chrome.tabs?.onRemoved?.addListener(handleBrowserChange);
+    chrome.tabs?.onUpdated?.addListener(handleTabUpdated);
+    chrome.tabGroups?.onRemoved?.addListener(handleBrowserChange);
+    chrome.tabGroups?.onUpdated?.addListener(handleBrowserChange);
     return () => {
-      chrome.tabs.onActivated.removeListener(handleTabActivated);
+      chrome.tabs?.onActivated?.removeListener(handleBrowserChange);
+      chrome.tabs?.onRemoved?.removeListener(handleBrowserChange);
+      chrome.tabs?.onUpdated?.removeListener(handleTabUpdated);
+      chrome.tabGroups?.onRemoved?.removeListener(handleBrowserChange);
+      chrome.tabGroups?.onUpdated?.removeListener(handleBrowserChange);
     };
   }, [refreshStatus]);
 
@@ -500,11 +587,26 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
     }
   };
 
-  const handleEmergencyStop = async () => {
-    chat.abortTurn();
+  const handleEmergencyStop = async (sessionKey?: string) => {
+    setHeldSessions((prev) => {
+      if (prev.size === 0) return prev;
+      if (!sessionKey) {
+        return new Map();
+      }
+      if (!prev.has(sessionKey)) {
+        return prev;
+      }
+      const next = new Map(prev);
+      next.delete(sessionKey);
+      return next;
+    });
+    chat.abortTurn(sessionKey);
     setIsBusy(true);
     try {
-      const response = await sendExtensionMessage({ type: 'EMERGENCY_STOP' });
+      const response = await sendExtensionMessage({
+        type: 'EMERGENCY_STOP',
+        ...(sessionKey ? { sessionKey } : {}),
+      });
       if (response.ok && response.status) {
         setStatus(response.status);
       }
@@ -630,15 +732,367 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
     }
   };
 
-  const activeCapsuleLabel =
-    status.activeAction ||
-    (chat.activeTool
-      ? t('sidePanel.toolRunning', { tool: chat.activeTool.name })
-      : null);
+  const activeSessionActions = status.activeSessionActions ?? [];
+
+  const pendingAccessRequests =
+    status.pendingAccessRequests && status.pendingAccessRequests.length > 0
+      ? status.pendingAccessRequests
+      : status.pendingAccessRequest
+        ? [status.pendingAccessRequest]
+        : [];
 
   const isConnected = status.bridgeConnected && chat.wsConnected;
   const canDeleteActiveChat =
     Boolean(chat.activeConversationId) && !chat.isReadOnly && !isHistoryOpen;
+
+  // Map live tabIds -> canonical Hub sessionKey so extension reloads or solo->conv upgrades
+  // never split one Chrome Tab Group into two mismatched keys (`group:<id>` vs `conv:<id>`).
+  const tabIdToSessionKey = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const sess of chat.activeSessions) {
+      for (const tid of sess.tabIds) {
+        map.set(tid, sess.sessionKey);
+      }
+    }
+    for (const h of chat.externalHandoffs) {
+      const hKey = h.sessionKey ?? 'default';
+      if (typeof h.tabId === 'number' && !map.has(h.tabId)) {
+        map.set(h.tabId, hKey);
+      }
+      if (Array.isArray(h.actionItems)) {
+        for (const item of h.actionItems) {
+          if (typeof item.tabId === 'number' && !map.has(item.tabId)) {
+            map.set(item.tabId, hKey);
+          }
+        }
+      }
+    }
+    return map;
+  }, [chat.activeSessions, chat.externalHandoffs]);
+
+  const resolveTabSessionKey = useCallback(
+    (tab: {
+      id: number;
+      sessionKey?: string | null;
+      groupId?: number | null;
+    }): string => {
+      const hubKey = tabIdToSessionKey.get(tab.id);
+      if (hubKey) {
+        return hubKey;
+      }
+      if (tab.sessionKey) {
+        return tab.sessionKey;
+      }
+      if (typeof tab.groupId === 'number' && tab.groupId >= 0) {
+        return `group:${tab.groupId}`;
+      }
+      return 'default';
+    },
+    [tabIdToSessionKey]
+  );
+
+  const liveTabSessionKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const tab of status.sharedTabs) {
+      keys.add(resolveTabSessionKey(tab));
+    }
+    return keys;
+  }, [status.sharedTabs, resolveTabSessionKey]);
+
+  const liveSessionSamples = useMemo((): LiveSessionSample[] => {
+    const byKey = new Map<string, LiveSessionSample>();
+    for (const act of activeSessionActions) {
+      byKey.set(act.sessionKey, {
+        sessionKey: act.sessionKey,
+        label: act.label ?? null,
+        color: act.color ?? 'blue',
+        actionLabel: act.actionLabel,
+      });
+    }
+    for (const sess of chat.activeSessions) {
+      if (sess.isRunning && !byKey.has(sess.sessionKey)) {
+        byKey.set(sess.sessionKey, {
+          sessionKey: sess.sessionKey,
+          label:
+            sess.label ||
+            sess.appConversationTitle ||
+            null,
+          color: sess.color ?? 'blue',
+          actionLabel: status.activeAction || t('overlay.agentActiveInTab'),
+        });
+      }
+    }
+    return [...byKey.values()];
+  }, [activeSessionActions, chat.activeSessions, status.activeAction]);
+
+  useEffect(() => {
+    const now = Date.now();
+    setHeldSessions((prev) => {
+      const next = reconcileHeldSessions(prev, liveSessionSamples, {
+        now,
+        isConnected,
+        liveTabSessionKeys,
+      });
+      return areHeldMapsEqual(prev, next) ? prev : next;
+    });
+  }, [liveSessionSamples, isConnected, liveTabSessionKeys, holdTick]);
+
+  useEffect(() => {
+    const delayMs = computeNextHoldWakeupMs(heldSessions, Date.now());
+    if (delayMs === null) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setHoldTick((n) => n + 1);
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [heldSessions]);
+
+  // Build live agent groups strictly from currently open shared tabs or actively running actions
+  // so closed Chrome Tab Groups never linger as ghost groups.
+  const activeTabGroupKey = status.activeTabShared
+    ? (typeof status.activeTabId === 'number'
+        ? tabIdToSessionKey.get(status.activeTabId) ?? null
+        : null) ??
+      status.activeTabSessionKey ??
+      (status.activeTabGroupId !== null && status.activeTabGroupId !== undefined
+        ? `group:${status.activeTabGroupId}`
+        : null)
+    : null;
+
+  const groupMap = new Map<string, AgentGroupOption>();
+  for (const tab of status.sharedTabs) {
+    const key = resolveTabSessionKey(tab);
+    const existing = groupMap.get(key);
+    if (existing) {
+      existing.tabCount += 1;
+      if (existing.firstTabId === null) {
+        existing.firstTabId = tab.id;
+      }
+      if (!existing.label || existing.label === 'Antigravity') {
+        if (tab.agentLabel) {
+          existing.label = tab.agentLabel;
+        }
+      }
+    } else {
+      groupMap.set(key, {
+        sessionKey: key,
+        label: tab.agentLabel || 'Antigravity',
+        color: tab.groupColor ?? 'blue',
+        tabCount: 1,
+        firstTabId: tab.id,
+        appConversationId: null,
+        hasHandoff: false,
+        isRunning: false,
+      });
+    }
+  }
+
+  for (const sess of chat.activeSessions) {
+    const existing = groupMap.get(sess.sessionKey);
+    if (existing) {
+      const cleanLabel = sess.label || sess.appConversationTitle;
+      if (cleanLabel) {
+        existing.label = cleanLabel;
+      }
+      if (sess.color) {
+        existing.color = sess.color;
+      }
+      if (sess.appConversationId) {
+        existing.appConversationId = sess.appConversationId;
+      }
+      if (sess.isRunning) {
+        existing.isRunning = true;
+      }
+    } else if (sess.isRunning) {
+      groupMap.set(sess.sessionKey, {
+        sessionKey: sess.sessionKey,
+        label:
+          sess.label ||
+          sess.appConversationTitle ||
+          t('multiAgent.agentFallback'),
+        color: sess.color ?? 'blue',
+        tabCount: 0,
+        firstTabId: sess.tabIds[0] ?? null,
+        appConversationId: sess.appConversationId ?? null,
+        hasHandoff: false,
+        isRunning: true,
+      });
+    }
+  }
+
+  for (const h of chat.externalHandoffs) {
+    const key = h.sessionKey ?? 'default';
+    const existing = groupMap.get(key);
+    if (existing) {
+      existing.hasHandoff = true;
+      if (h.agentLabel) {
+        existing.label = h.agentLabel;
+      } else if (
+        existing.label === 'Antigravity' &&
+        h.appConversationTitle
+      ) {
+        existing.label = h.appConversationTitle;
+      }
+      if (h.agentColor) {
+        existing.color = h.agentColor;
+      }
+      if (h.appConversationId) {
+        existing.appConversationId = h.appConversationId;
+      }
+    }
+  }
+
+  for (const act of activeSessionActions) {
+    const existing = groupMap.get(act.sessionKey);
+    if (existing) {
+      existing.isRunning = true;
+      if (act.label) {
+        existing.label = act.label;
+      }
+      if (act.color) {
+        existing.color = act.color;
+      }
+    } else {
+      groupMap.set(act.sessionKey, {
+        sessionKey: act.sessionKey,
+        label: act.label || t('multiAgent.agentFallback'),
+        color: act.color ?? 'blue',
+        tabCount: 0,
+        firstTabId: null,
+        appConversationId: null,
+        hasHandoff: false,
+        isRunning: true,
+      });
+    }
+  }
+
+  for (const [key, held] of heldSessions.entries()) {
+    const existing = groupMap.get(key);
+    if (existing) {
+      existing.isRunning = true;
+      if (held.label && existing.label === 'Antigravity') {
+        existing.label = held.label;
+      }
+    }
+  }
+
+  const agentGroups = [...groupMap.values()];
+
+  const activeGroupMatch = activeTabGroupKey
+    ? groupMap.get(activeTabGroupKey) ?? null
+    : null;
+  const activeGroupMatchConvId = activeGroupMatch?.appConversationId ?? null;
+
+  const lastActiveTabGroupKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      activeTabGroupKey &&
+      activeGroupMatch &&
+      activeTabGroupKey !== lastActiveTabGroupKeyRef.current
+    ) {
+      lastActiveTabGroupKeyRef.current = activeTabGroupKey;
+      chat.selectSession(activeTabGroupKey);
+      if (
+        chat.isReadOnly &&
+        chat.activeConversationId &&
+        activeGroupMatchConvId &&
+        activeGroupMatchConvId !== chat.activeConversationId
+      ) {
+        chat.selectConversation(activeGroupMatchConvId, 'app');
+      }
+    } else if (!activeTabGroupKey) {
+      lastActiveTabGroupKeyRef.current = null;
+    }
+  }, [
+    activeTabGroupKey,
+    Boolean(activeGroupMatch),
+    activeGroupMatchConvId,
+    chat.isReadOnly,
+    chat.activeConversationId,
+    chat.selectConversation,
+    chat.selectSession,
+  ]);
+
+  const effectiveSelectedGroupKey =
+    chat.selectedSessionKey && groupMap.has(chat.selectedSessionKey)
+      ? chat.selectedSessionKey
+      : activeTabGroupKey && groupMap.has(activeTabGroupKey)
+        ? activeTabGroupKey
+        : agentGroups[0]?.sessionKey ?? null;
+
+  const scopedLiveSessionKey =
+    (status.activeTabShared && activeTabGroupKey) || chat.selectedSessionKey
+      ? effectiveSelectedGroupKey
+      : null;
+
+  const liveCapsule = resolveGroupLiveCapsule(heldSessions, {
+    scopedSessionKey: scopedLiveSessionKey,
+    isStreaming: chat.isStreaming,
+    fallbackToolLabel: chat.activeTool
+      ? t('sidePanel.toolRunning', { tool: chat.activeTool.name })
+      : null,
+    holdingFallbackLabel: t('overlay.agentActiveInTab'),
+    formatMultiAgentsLabel: (count) =>
+      t('multiAgent.agentsRunningCount', { count }),
+  });
+
+  if (liveCapsule.visible && liveCapsule.label) {
+    lastCapsuleSnapshotRef.current = {
+      label: liveCapsule.label,
+      color: liveCapsule.color,
+      isHolding: liveCapsule.isHolding,
+    };
+  }
+  const renderedCapsule =
+    liveCapsule.visible && liveCapsule.label
+      ? {
+          label: liveCapsule.label,
+          color: liveCapsule.color,
+          isHolding: liveCapsule.isHolding,
+        }
+      : lastCapsuleSnapshotRef.current;
+
+  // Contextual tabs pill:
+  // - Inside a managed group -> count & list ONLY the tabs of the current Chrome tab's group.
+  // - Outside any managed group -> count & list ALL shared tabs across all groups.
+  const contextualTabs =
+    status.activeTabShared && activeTabGroupKey
+      ? status.sharedTabs.filter(
+          (tab) =>
+            resolveTabSessionKey(tab) === activeTabGroupKey ||
+            (status.activeTabGroupId !== null &&
+              status.activeTabGroupId !== undefined &&
+              tab.groupId === status.activeTabGroupId)
+        )
+      : status.sharedTabs;
+
+  const activeGroupForTabs = activeGroupMatch;
+  const contextualTabsTitle =
+    status.activeTabShared && activeGroupForTabs
+      ? t('multiAgent.sharedTabsForGroup', { group: activeGroupForTabs.label })
+      : null;
+
+  const handleSelectGroup = useCallback(
+    (group: AgentGroupOption) => {
+      setIsMenuOpen(false);
+      closeHistory();
+      chat.selectSession(group.sessionKey);
+      if (
+        group.appConversationId &&
+        (chat.activeConversationId !== null || !group.hasHandoff)
+      ) {
+        chat.selectConversation(group.appConversationId, 'app');
+      }
+    },
+    [
+      closeHistory,
+      chat.activeConversationId,
+      chat.selectConversation,
+      chat.selectSession,
+    ]
+  );
+
   const activeComposerHandoff =
     !isHistoryOpen &&
     !chat.isReadOnly &&
@@ -751,6 +1205,48 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
                       >
                         <Icon name="add" size={15} />
                       </button>
+                    </div>
+                  </div>
+                  <div
+                    className="side-panel-app__menu-setting side-panel-app__menu-setting--stacked"
+                    role="group"
+                    aria-label={t('settings.tabGroupFormatAria')}
+                  >
+                    <span className="side-panel-app__menu-item-left">
+                      <Icon name="tab_group" size={17} />
+                      <span>{t('settings.tabGroupFormat')}</span>
+                    </span>
+                    <div className="side-panel-app__format-group">
+                      {(
+                        [
+                          {
+                            id: 'antigravity_dot',
+                            label: t('settings.tabGroupFormatAntigravityDot'),
+                          },
+                          {
+                            id: 'agy_dot',
+                            label: t('settings.tabGroupFormatAgyDot'),
+                          },
+                          {
+                            id: 'label_agy',
+                            label: t('settings.tabGroupFormatLabelAgy'),
+                          },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`side-panel-app__format-btn${
+                            tabGroupFormat === opt.id
+                              ? ' side-panel-app__format-btn--active'
+                              : ''
+                          }`}
+                          aria-pressed={tabGroupFormat === opt.id}
+                          onClick={() => void updateTabGroupFormat(opt.id)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
                     </div>
                   </div>
                   <div className="side-panel-app__menu-divider" />
@@ -884,147 +1380,167 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
         </section>
       ) : (
         <section className="side-panel-app__workspace">
-          {isHistoryOpen ? (
-            <ConversationDrawer
-              conversations={chat.conversations}
-              loadedFilter={chat.conversationsFilter}
-              totalCount={chat.conversationsTotal}
-              hasMore={chat.conversationsHasMore}
-              isLoading={chat.isLoadingConversations}
-              isLoadingMore={chat.isLoadingMoreConversations}
-              hasLoadedOnce={chat.hasLoadedConversations}
-              lastAppendedIndex={chat.lastAppendedIndex}
-              filter={historyFilter}
-              searchQuery={historySearch}
-              activeConversationId={chat.activeConversationId}
-              canDelete={chat.wsConnected}
-              onFilterChange={setHistoryFilter}
-              onClearSearch={() => {
-                setHistorySearch('');
-                searchInputRef.current?.focus();
-              }}
-              onFocusSearch={() => searchInputRef.current?.focus()}
-              onLoadMore={() => {
-                chat.fetchConversations({
-                  source: historyFilter,
-                  query: historySearch,
-                  offset: chat.conversations.length,
-                  limit: HISTORY_PAGE_SIZE,
-                  append: true,
-                  refresh: false,
-                });
-              }}
-              onSelect={(id, source) => {
-                chat.selectConversation(id, source);
-                closeHistory();
-              }}
-              onDelete={(ids) => {
-                chat.deleteConversations(ids);
-              }}
-              onClose={closeHistory}
-            />
-          ) : (
-            <MessageStream
-              conversationId={chat.activeConversationId}
-              messages={chat.messages}
-              externalHandoff={chat.externalHandoff}
-              sharedTabs={status.sharedTabs}
-              isStreaming={chat.isStreaming}
-              isConnected={isConnected}
-              onReconnect={() => void handleReconnect()}
-              onOpenLocalFile={(filePath, reveal) => {
-                if (!chat.openLocalFile(filePath, reveal)) {
-                  void navigator.clipboard?.writeText?.(filePath).catch(() => {});
-                }
-              }}
-              onOpenHandoffInExtension={(conversationId) => {
-                closeHistory();
-                chat.selectConversation(conversationId, 'app');
-              }}
-              onOpenHandoffInApp={(conversationId) => {
-                chat.openAppConversation(conversationId);
-              }}
-              onStartNewChatFromHandoff={() => {
-                setIsMenuOpen(false);
-                closeHistory();
-                chat.startNewConversation();
-                setComposerFocusSignal((n) => n + 1);
-              }}
-              onDismissHandoff={() => {
-                chat.dismissExternalHandoff();
-              }}
-              onRemoveHandoffAction={(actionId, index) => {
-                chat.removeExternalHandoffAction(actionId, index);
-              }}
-              onFocusTab={(tabId) => void handleFocusTab(tabId)}
-            />
-          )}
-
-          {status.pendingAccessRequest ? (
-            <section
-              className="side-panel-app__access-banner"
-              role="alertdialog"
-              aria-label={t('accessRequest.title')}
-            >
-              <div className="side-panel-app__access-copy">
-                <strong className="side-panel-app__access-title">
-                  {t('accessRequest.title')}
-                </strong>
-                <span className="side-panel-app__access-meta">
-                  {status.pendingAccessRequest.tabTitle} ·{' '}
-                  {status.pendingAccessRequest.tabOrigin}
-                </span>
-                {status.pendingAccessRequest.reason ? (
-                  <p className="side-panel-app__access-reason">
-                    {status.pendingAccessRequest.reason}
-                  </p>
-                ) : null}
-              </div>
-              <div className="side-panel-app__access-actions">
-                <button
-                  type="button"
-                  className="side-panel-app__access-btn side-panel-app__access-btn--deny"
-                  aria-label={t('accessRequest.denyAria')}
-                  disabled={isBusy}
-                  onClick={() =>
-                    void handleResolveAccessRequest(
-                      status.pendingAccessRequest!.requestId,
-                      false
-                    )
+          <div className="side-panel-app__stage">
+            {isHistoryOpen ? (
+              <ConversationDrawer
+                conversations={chat.conversations}
+                loadedFilter={chat.conversationsFilter}
+                totalCount={chat.conversationsTotal}
+                hasMore={chat.conversationsHasMore}
+                isLoading={chat.isLoadingConversations}
+                isLoadingMore={chat.isLoadingMoreConversations}
+                hasLoadedOnce={chat.hasLoadedConversations}
+                lastAppendedIndex={chat.lastAppendedIndex}
+                filter={historyFilter}
+                searchQuery={historySearch}
+                activeConversationId={chat.activeConversationId}
+                canDelete={chat.wsConnected}
+                onFilterChange={setHistoryFilter}
+                onClearSearch={() => {
+                  setHistorySearch('');
+                  searchInputRef.current?.focus();
+                }}
+                onFocusSearch={() => searchInputRef.current?.focus()}
+                onLoadMore={() => {
+                  chat.fetchConversations({
+                    source: historyFilter,
+                    query: historySearch,
+                    offset: chat.conversations.length,
+                    limit: HISTORY_PAGE_SIZE,
+                    append: true,
+                    refresh: false,
+                  });
+                }}
+                onSelect={(id, source) => {
+                  chat.selectConversation(id, source);
+                  closeHistory();
+                }}
+                onDelete={(ids) => {
+                  chat.deleteConversations(ids);
+                }}
+                onClose={closeHistory}
+              />
+            ) : (
+              <MessageStream
+                conversationId={chat.activeConversationId}
+                messages={chat.messages}
+                externalHandoff={chat.externalHandoff}
+                externalHandoffs={chat.externalHandoffs}
+                activeSessions={chat.activeSessions}
+                sharedTabs={status.sharedTabs}
+                isStreaming={chat.isStreaming}
+                isConnected={isConnected}
+                onReconnect={() => void handleReconnect()}
+                onOpenLocalFile={(filePath, reveal) => {
+                  if (!chat.openLocalFile(filePath, reveal)) {
+                    void navigator.clipboard?.writeText?.(filePath).catch(() => {});
                   }
-                >
-                  {t('accessRequest.deny')}
-                </button>
-                <button
-                  type="button"
-                  className="side-panel-app__access-btn side-panel-app__access-btn--allow"
-                  aria-label={t('accessRequest.allowAria')}
-                  disabled={isBusy}
-                  onClick={() =>
-                    void handleResolveAccessRequest(
-                      status.pendingAccessRequest!.requestId,
-                      true
-                    )
-                  }
-                >
-                  {t('accessRequest.allow')}
-                </button>
-              </div>
-            </section>
-          ) : null}
+                }}
+                onOpenHandoffInExtension={(conversationId) => {
+                  closeHistory();
+                  chat.selectConversation(conversationId, 'app');
+                }}
+                onOpenHandoffInApp={(conversationId) => {
+                  chat.openAppConversation(conversationId);
+                }}
+                onStartNewChatFromHandoff={() => {
+                  setIsMenuOpen(false);
+                  closeHistory();
+                  chat.startNewConversation();
+                  setComposerFocusSignal((n) => n + 1);
+                }}
+                onDismissHandoff={(sessionKey) => {
+                  chat.dismissExternalHandoff(sessionKey);
+                }}
+                onRemoveHandoffAction={(actionId, index, sessionKey) => {
+                  chat.removeExternalHandoffAction(actionId, index, sessionKey);
+                }}
+                onFocusTab={(tabId) => void handleFocusTab(tabId)}
+              />
+            )}
 
-          {status.activeAction && !chat.isStreaming ? (
-            <div className="side-panel-app__live-capsule">
-              <div className="en-lit en-lit--blue">
-                <span className="en-lit__glow" aria-hidden="true">
-                  <i />
-                </span>
-                <span className="en-capsule en-rim" role="status">
-                  {status.activeAction}
-                </span>
+            {renderedCapsule ? (
+              <div
+                className={`side-panel-app__live-capsule${
+                  liveCapsule.visible && !isHistoryOpen
+                    ? ' side-panel-app__live-capsule--visible'
+                    : ''
+                }${
+                  renderedCapsule.isHolding
+                    ? ' side-panel-app__live-capsule--holding'
+                    : ''
+                }`}
+                aria-hidden={!liveCapsule.visible || isHistoryOpen}
+              >
+                <div className={`en-lit en-lit--${renderedCapsule.color}`}>
+                  <span className="en-lit__glow" aria-hidden="true">
+                    <i />
+                  </span>
+                  <span className="en-capsule en-rim" role="status">
+                    {renderedCapsule.label}
+                  </span>
+                </div>
               </div>
-            </div>
-          ) : null}
+            ) : null}
+          </div>
+
+          {pendingAccessRequests.map((req) => {
+            const accessTitle = req.agentLabel
+              ? t('accessRequest.agentTitle', { agent: req.agentLabel })
+              : t('accessRequest.title');
+            return (
+              <section
+                key={req.requestId}
+                className="side-panel-app__access-banner"
+                role="alertdialog"
+                aria-label={accessTitle}
+              >
+                <div className="side-panel-app__access-copy">
+                  <strong className="side-panel-app__access-title">
+                    {req.agentLabel ? (
+                      <span
+                        className={`side-panel-app__agent-swatch side-panel-app__agent-swatch--${
+                          req.agentColor ?? 'blue'
+                        }`}
+                        aria-hidden="true"
+                      />
+                    ) : null}
+                    <span>{accessTitle}</span>
+                  </strong>
+                  <span className="side-panel-app__access-meta">
+                    {req.tabTitle} · {req.tabOrigin}
+                  </span>
+                  {req.reason ? (
+                    <p className="side-panel-app__access-reason">{req.reason}</p>
+                  ) : null}
+                </div>
+                <div className="side-panel-app__access-actions">
+                  <button
+                    type="button"
+                    className="side-panel-app__access-btn side-panel-app__access-btn--deny"
+                    aria-label={t('accessRequest.denyAria')}
+                    disabled={isBusy}
+                    onClick={() =>
+                      void handleResolveAccessRequest(req.requestId, false)
+                    }
+                  >
+                    {t('accessRequest.deny')}
+                  </button>
+                  <button
+                    type="button"
+                    className="side-panel-app__access-btn side-panel-app__access-btn--allow"
+                    aria-label={t('accessRequest.allowAria')}
+                    disabled={isBusy}
+                    onClick={() =>
+                      void handleResolveAccessRequest(req.requestId, true)
+                    }
+                  >
+                    {t('accessRequest.allow')}
+                  </button>
+                </div>
+              </section>
+            );
+          })}
 
           {bridgeNotice ? (
             <div
@@ -1085,12 +1601,16 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             disabled={!chat.wsConnected && !chat.isStreaming}
             isConnected={isConnected}
             isStreaming={chat.isStreaming}
-            isAgentActive={Boolean(activeCapsuleLabel)}
+            isAgentActive={liveCapsule.visible}
             isReadOnly={chat.isReadOnly}
             isForkUnlocked={isForkUnlocked}
             isBusy={isBusy}
             activeTabShared={status.activeTabShared}
-            sharedTabs={status.sharedTabs}
+            sharedTabs={contextualTabs}
+            tabsTitle={contextualTabsTitle}
+            agentGroups={agentGroups}
+            selectedGroupKey={effectiveSelectedGroupKey}
+            onSelectGroup={handleSelectGroup}
             textSelection={liveSelection}
             regionCaptures={regionCaptures}
             handoffContext={activeComposerHandoff}
@@ -1107,14 +1627,33 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             onToggleActiveTabShare={() => void handleToggleActiveTabShare()}
             onFocusTab={(tabId) => void handleFocusTab(tabId)}
             onUnshareTab={(tabId) => void handleUnshareTab(tabId)}
-            onUnshareAllTabs={() => void handleUnshareAllTabs()}
+            onUnshareAllTabs={() => {
+              if (
+                status.activeTabShared &&
+                contextualTabs.length < status.sharedTabs.length
+              ) {
+                void Promise.all(
+                  contextualTabs.map((tab) => handleUnshareTab(tab.id))
+                );
+                return;
+              }
+              void handleUnshareAllTabs();
+            }}
             onDismissSelection={handleDismissSelection}
-            onDismissHandoffContext={() => chat.dismissExternalHandoff()}
+            onDismissHandoffContext={() =>
+              chat.dismissExternalHandoff(activeComposerHandoff?.sessionKey)
+            }
             onRemoveCapture={handleRemoveCapture}
             onStartRegionCapture={() => void handleStartRegionCapture()}
             onSelectQuickPrompt={(prompt) => void handleSendPrompt(prompt)}
             onSubmit={(prompt) => void handleSendPrompt(prompt)}
-            onStop={() => void handleEmergencyStop()}
+            onStop={() => {
+              if (!chat.isStreaming && liveCapsule.targetSessionKey) {
+                void handleEmergencyStop(liveCapsule.targetSessionKey);
+                return;
+              }
+              void handleEmergencyStop();
+            }}
           />
         </section>
       )}

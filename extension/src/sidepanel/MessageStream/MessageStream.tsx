@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from '../../components/Icon';
 import { t } from '../../i18n';
 import type {
+  AgentSessionSummary,
   ChatMessage,
   ChatToolStep,
   ExternalAppHandoff,
@@ -15,6 +16,8 @@ export interface MessageStreamProps {
   conversationId?: string | null;
   messages: ChatMessage[];
   externalHandoff?: ExternalAppHandoff | null;
+  externalHandoffs?: ExternalAppHandoff[];
+  activeSessions?: AgentSessionSummary[];
   sharedTabs?: SharedTabSummary[];
   isStreaming: boolean;
   isConnected: boolean;
@@ -23,8 +26,12 @@ export interface MessageStreamProps {
   onOpenHandoffInExtension?: (conversationId: string) => void;
   onOpenHandoffInApp?: (conversationId: string | null) => void;
   onStartNewChatFromHandoff?: () => void;
-  onDismissHandoff?: () => void;
-  onRemoveHandoffAction?: (actionId: string, index: number) => void;
+  onDismissHandoff?: (sessionKey?: string) => void;
+  onRemoveHandoffAction?: (
+    actionId: string,
+    index: number,
+    sessionKey?: string
+  ) => void;
   onFocusTab?: (tabId: number) => void;
 }
 
@@ -80,6 +87,8 @@ export function MessageStream({
   conversationId = null,
   messages,
   externalHandoff = null,
+  externalHandoffs = [],
+  activeSessions = [],
   sharedTabs = [],
   isStreaming,
   isConnected,
@@ -162,6 +171,9 @@ export function MessageStream({
     }));
   };
 
+  const hasMultiAgentBadge =
+    externalHandoffs.length >= 2 || activeSessions.length >= 2;
+
   return (
     <section
       ref={containerRef}
@@ -207,6 +219,7 @@ export function MessageStream({
             handoff={externalHandoff}
             variant="hero"
             sharedTabs={sharedTabs}
+            showAgentBadge={hasMultiAgentBadge}
             onOpenInExtension={onOpenHandoffInExtension}
             onOpenInApp={onOpenHandoffInApp}
             onStartNewChat={onStartNewChatFromHandoff}
@@ -233,6 +246,7 @@ export function MessageStream({
               handoff={externalHandoff}
               variant="compact"
               sharedTabs={sharedTabs}
+              showAgentBadge={hasMultiAgentBadge}
               onOpenInExtension={onOpenHandoffInExtension}
               onOpenInApp={onOpenHandoffInApp}
               onDismiss={onDismissHandoff}
