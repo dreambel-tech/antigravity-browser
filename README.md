@@ -2,16 +2,30 @@
 
 > **Unofficial, community-maintained plugin** by [GuenoleK](https://github.com/GuenoleK) ([Dreambel Tech](https://github.com/dreambel-tech)). Not affiliated with, endorsed by, or sponsored by Google LLC.
 
-Connect [Google Antigravity](https://antigravity.google) safely to your everyday Chromium browser (Chrome, Brave, Edge, Arc, Vivaldi) with dedicated **Antigravity Tab Group** isolation, a closed Shadow DOM visual overlay with instant **Stop / Take over** control, and a live streaming **Side Panel** chat powered by headless `agy`.
+Connect [Google Antigravity](https://antigravity.google) safely to your everyday Chromium browser (Chrome, Brave, Edge, Arc, Vivaldi) with dedicated **Antigravity Tab Group** isolation, multi-window confirmation, a closed Shadow DOM visual overlay with instant **Stop / Take over** control, and a live streaming **Side Panel** chat powered by warm headless `agy`.
 
 > Uses the `browser-community` plugin ID so it will never collide with any built-in or future official Antigravity Browser plugin.
 
 ## Key Capabilities
 
-- **Antigravity Tab Group Isolation**: Every tab opened or shared by you lives inside a dedicated `Antigravity` Chrome Tab Group (`chrome.tabGroups`). Unshared tabs fail closed with `TAB_NOT_IN_GROUP`.
-- **In-Page Visual Indicator & Instant Takeover**: Controlled tabs render a closed Shadow DOM overlay with a `1.5px` bottom-edge spectral/blue hairline glow, a compact status pill, and a tonal circular **Stop / Take over** button that detaches `chrome.debugger`, cancels in-flight MCP calls (`USER_TAKEOVER`), and aborts any active Side Panel `agy` turn simultaneously.
-- **Side Panel Streaming Chat (`agy` stream-json)**: Open Chrome's Side Panel to chat across multiple warm turns using `agy --input-format stream-json --output-format stream-json`, share the active tab in one click, inspect color-coded tool badges, and resume saved Side Panel conversations.
-- **Read-Only App Trajectory Viewer**: Browse recent Antigravity App trajectories directly in the Side Panel history drawer, clearly badged **Read-only** (CLI and App conversation stores are separate).
+- **Antigravity Tab Group Isolation & Active-Tab Access Requests**: Every tab opened or shared by you lives inside a dedicated `Antigravity` Chrome Tab Group (`chrome.tabGroups`) aggregated across windows. Unshared tabs fail closed with `TAB_NOT_IN_GROUP`, and `browser_request_access` prompts you in Chromium with an explicit **Allow / Deny** flow before sharing an active tab.
+- **Multi-Window Confirmation (`confirm.html`)**: When multiple Chrome windows are open without an unambiguous `Antigravity` group, `browser_open_tab` and `browser_request_access` open lightweight confirmation tabs so you choose the exact target window—automatically opening the Side Panel there and closing remaining confirmation tabs.
+- **In-Page Visual Indicator, Cursor Feedback & Instant Takeover**: Controlled tabs render a closed Shadow DOM overlay with an animated viewport border, live cursor/action feedback, and instant **Stop / Take over** controls (also available in the Extension Popup and live `Agent active in tab` Side Panel capsule) that immediately detach `chrome.debugger`, cancel in-flight MCP calls (`USER_TAKEOVER`), and abort any active Side Panel `agy` turn.
+- **Live Streaming Side Panel Chat (`agy` stream-json)**:
+  - **Warm `agy` Pre-Warming**: Pre-warms `agy --input-format stream-json --output-format stream-json` for fast multi-turn responses and supports one-click **Restart bridge**.
+  - **Model & Effort Selector**: Pick available models (queried via bounded `agy models` with safe fallback to `Auto`) and reasoning effort directly from the composer.
+  - **Live Text Selection & Visual Region Capture**: Highlight text on a page to attach live quote context, or drag-select any screen region to attach cropped visual context to your prompt.
+  - **Unified Conversation History & Contextual App Handoff**: Search and filter Side Panel chats and read-only Antigravity App trajectories (with explicit fork-in-panel confirmation), continue seamlessly when Antigravity App triggers Chrome Use via an inline handoff card (**View in extension** / **Open in App**), and click safe local file links directly from responses.
+
+## Preview
+
+<!-- Add 2-3 screenshots or short GIFs in docs/media/ before tagging v0.1.0:
+![Side Panel streaming chat with live selection and region capture](docs/media/side-panel.png)
+![In-page Antigravity Tab Group isolation and Stop / Take over overlay](docs/media/tab-group-overlay.png)
+![Multi-window confirmation prompt in Light and Dark mode](docs/media/confirm-window.png)
+-->
+
+_Screenshots and demo GIFs coming with the `v0.1.0` release._
 
 ## Architecture
 
@@ -24,7 +38,7 @@ agy CLI (Side Panel) ─(stdio)─▶ scripts/mcp-server.mjs (Shim #2)┘       
                                                                                                     └─ scripts/agy-runner.mjs (stream-json)
 ```
 
-All runtime scripts in `scripts/` use **Node.js v22 built-ins only** (zero third-party `npm` dependencies required at plugin install time).
+All runtime scripts in `scripts/` use **Node.js 22+ built-ins only** (zero third-party `npm` dependencies required at plugin install time).
 
 ## Install & Setup
 
@@ -34,18 +48,20 @@ All runtime scripts in `scripts/` use **Node.js v22 built-ins only** (zero third
 agy plugin install https://github.com/dreambel-tech/antigravity-browser
 ```
 
-### 2. Build & Load the Chromium MV3 Extension
+### 2. Load the Chromium MV3 Extension
+
+Either download and unzip the pre-built `antigravity-browser-extension-v*.zip` from [GitHub Releases](https://github.com/dreambel-tech/antigravity-browser/releases), or build locally:
 
 ```bash
 cd extension
-npm install
+npm ci
 npm run build
 ```
 
 Then in Chromium (`chrome://extensions`, `brave://extensions`, `edge://extensions`):
 
 1. Enable **Developer mode**.
-2. Click **Load unpacked** and select `antigravity-browser/extension/dist`.
+2. Click **Load unpacked** and select `extension/dist` (or the unzipped release folder).
 3. Click the extension toolbar icon (or open the Side Panel), run `browser_status` in Antigravity to get your 6-character pairing code, and enter it to pair.
 
 ### 3. Scoped CLI Permissions (Recommended for Side Panel Chat)
@@ -66,26 +82,29 @@ Never pass `--dangerously-skip-permissions`. To allow headless `agy` Side Panel 
 
 | Permission | Purpose |
 | --- | --- |
-| `sidePanel` | Hosts the embedded streaming chat and conversation history UI |
-| `tabGroups`, `tabs` | Creates/queries the isolated `Antigravity` Chrome Tab Group |
+| `sidePanel` | Hosts the embedded streaming chat, handoff card, and unified conversation history UI |
+| `tabGroups`, `tabs` | Creates and queries the isolated `Antigravity` Chrome Tab Group across open windows |
 | `debugger` | Drives CDP `1.3` AXTree snapshots, input dispatch, screenshots, console, and network inspection strictly on grouped tabs |
-| `scripting`, `activeTab` | Injects the closed Shadow DOM visual overlay into controlled tabs |
-| `storage`, `alarms` | Persists the extension pairing token locally and runs a 1-minute bridge reconnect watchdog |
-| `host_permissions` (`127.0.0.1:18792`, `http://*/*`, `https://*/*`) | Communicates with the local Bridge Hub and enables CDP/overlay attachment exclusively on HTTP(S) tabs shared into the `Antigravity` group (`TAB_NOT_IN_GROUP` + `isUrlAllowed` reject everything else) |
+| `scripting`, `activeTab` | Injects the closed Shadow DOM visual overlay, selection tracker, and region-capture selector into controlled/active tabs |
+| `storage`, `alarms` | Persists the extension pairing token and preferences locally and runs a 1-minute bridge reconnect watchdog |
+| `host_permissions` (`<all_urls>`, `http://127.0.0.1:18792/*`) | `<all_urls>` is required by Chromium MV3 for `chrome.tabs.captureVisibleTab` (Side Panel visual region capture) and attaching CDP/overlays on arbitrary user-selected HTTP(S) tabs; `127.0.0.1:18792` connects to the local Bridge Hub. Every MCP command still fails closed unless the tab is inside the `Antigravity` group (`TAB_NOT_IN_GROUP`) and passes `isUrlAllowed` (HTTP/HTTPS only, protected domains blocked). |
 
 ## Included MCP Tools (`browser-community_mcp`)
 
-| Category | Tools |
+| Category | Tools (18) |
 | --- | --- |
 | **Connection & Tabs** | `browser_status`, `browser_list_tabs`, `browser_request_access`, `browser_open_tab`, `browser_close_tab`, `browser_navigate` |
 | **Inspection** | `browser_snapshot` (AXTree + `[eN]` refs), `browser_screenshot`, `browser_console_logs`, `browser_network_requests`, `browser_evaluate` |
 | **Interaction** | `browser_click` (`ref` or `x, y`), `browser_hover`, `browser_type`, `browser_press_key`, `browser_select`, `browser_scroll`, `browser_wait` |
 
-## Testing
+## Development & Testing
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for contributor & agent conventions and [DESIGN.md](./DESIGN.md) for the extension design system.
 
 ```bash
 node --test tests/*.test.mjs
-cd extension && npm run typecheck && npm run build
+npm --prefix extension run typecheck
+npm --prefix extension run build
 agy plugin validate .
 ```
 
@@ -97,7 +116,7 @@ agy plugin validate .
 
 ## Security
 
-See [SECURITY.md](./SECURITY.md) for loopback binding, extension origin pinning, Tab Group isolation, Side Panel WebSocket security, blocked schemes/domains, prompt-injection boundaries, and vulnerability reporting.
+See [SECURITY.md](./SECURITY.md) for loopback binding, extension origin pinning, `<all_urls>` & Tab Group isolation, multi-window confirmation, local file & attachment handling, prompt-injection boundaries, and vulnerability reporting.
 
 ## License & Legal Disclaimer
 

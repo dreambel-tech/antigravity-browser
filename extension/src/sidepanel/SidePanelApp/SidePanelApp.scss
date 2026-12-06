@@ -565,11 +565,11 @@
     }
 
     &--allow {
-      background-color: var(--blue-600);
-      color: #ffffff;
+      background-color: var(--ink);
+      color: var(--canvas);
 
       &:hover:not(:disabled) {
-        background-color: var(--blue-700);
+        opacity: 0.88;
       }
     }
   }
