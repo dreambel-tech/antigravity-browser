@@ -1,10 +1,11 @@
 ---
 name: browser
 description: >-
-  Inspect and automate tabs inside the dedicated Antigravity Tab Group in the
-  user's real Chromium browser via browser-community_mcp. Use whenever the user
-  asks to inspect a live webpage, interact with an authenticated browser tab,
-  take screenshots, or check console and network diagnostics in Chromium.
+  Control and automate tabs in the user's real, authenticated Chromium/Chrome
+  browser via browser-community_mcp ("Chrome use", browser extension, active
+  Chrome tab, or Antigravity Tab Group). Prefer this over the built-in webview
+  browser whenever the user asks for Chrome use, to act in their own Chrome
+  browser or logged-in tabs, take screenshots, or inspect console/network logs.
 ---
 
 # Browser (Community)
