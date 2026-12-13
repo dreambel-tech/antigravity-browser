@@ -36,6 +36,7 @@ const EXPECTED_TOOL_NAMES = [
   'browser_request_access',
   'browser_open_tab',
   'browser_close_tab',
+  'browser_release_tab',
   'browser_navigate',
   'browser_snapshot',
   'browser_screenshot',
@@ -81,8 +82,8 @@ test('JSON manifests have no UTF-8 BOM and valid plugin metadata', () => {
   assert.equal(manifest.side_panel.default_path, 'sidepanel.html');
 });
 
-test('MCP_TOOLS exposes all 18 expected tool schemas and timeout scaling', () => {
-  assert.equal(MCP_TOOLS.length, 18);
+test('MCP_TOOLS exposes all 19 expected tool schemas and timeout scaling', () => {
+  assert.equal(MCP_TOOLS.length, 19);
   const actualNames = MCP_TOOLS.map((tool) => tool.name);
   assert.deepEqual(actualNames, EXPECTED_TOOL_NAMES);
 
@@ -93,7 +94,14 @@ test('MCP_TOOLS exposes all 18 expected tool schemas and timeout scaling', () =>
 
   const openTabTool = MCP_TOOLS.find((t) => t.name === 'browser_open_tab');
   assert.ok(openTabTool.inputSchema.properties.active);
+  assert.equal(openTabTool.inputSchema.properties.keepOpen?.type, 'boolean');
   assert.ok(openTabTool.inputSchema.properties.windowId);
+
+  const releaseTabTool = MCP_TOOLS.find((t) => t.name === 'browser_release_tab');
+  assert.deepEqual(releaseTabTool.inputSchema.required, ['tabId']);
+  assert.equal(releaseTabTool.inputSchema.properties.ungroup?.type, 'boolean');
+  assert.equal(releaseTabTool.inputSchema.properties.focus?.type, 'boolean');
+  assert.equal(releaseTabTool.inputSchema.properties.reason?.type, 'string');
 
   const requestAccessTool = MCP_TOOLS.find(
     (t) => t.name === 'browser_request_access'
@@ -221,7 +229,7 @@ test('MCP handleRpcMessage and Bridge Hub HTTP /health work cleanly', async () =
     assert.deepEqual(sent.at(-1).result, {});
 
     await handleRpcMessage({ jsonrpc: '2.0', id: 3, method: 'tools/list' }, { send });
-    assert.equal(sent.at(-1).result.tools.length, 18);
+    assert.equal(sent.at(-1).result.tools.length, 19);
 
     await handleRpcMessage(
       { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'browser_status', arguments: {} } },

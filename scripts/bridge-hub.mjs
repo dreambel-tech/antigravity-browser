@@ -362,6 +362,10 @@ export function createBridgeHubServer({
    *   callerConversationId: string | null,
    *   metaSessionId: string | null,
    *   shimInstanceId: string | null,
+   *   openedByAgent: boolean,
+   *   keepOpen: boolean,
+   *   url: string | null,
+   *   title: string | null,
    * }>}
    */
   const tabOwners = new Map();
@@ -1498,6 +1502,121 @@ export function createBridgeHubServer({
         return;
       }
 
+      if (req.method === 'POST' && requestUrl.pathname === '/ipc/session-stop') {
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_HTTP_BODY_BYTES);
+        } catch (err) {
+          sendJson(res, err?.statusCode ?? 400, {
+            ok: false,
+            error: 'INVALID_REQUEST',
+            message: err instanceof Error ? err.message : String(err),
+          });
+          return;
+        }
+
+        const conversationId =
+          typeof body.conversationId === 'string' ? body.conversationId.trim() : '';
+        if (!isValidConversationId(conversationId)) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'INVALID_REQUEST',
+            message: 'Valid conversationId is required.',
+          });
+          return;
+        }
+
+        const matchedSessionsMap = new Map();
+        const directSession = agentSessions.get(`conv:${conversationId}`);
+        if (directSession) {
+          matchedSessionsMap.set(directSession.sessionKey, directSession);
+        }
+        for (const session of agentSessions.values()) {
+          if (
+            session.callerConversationId === conversationId ||
+            session.appConversationId === conversationId
+          ) {
+            matchedSessionsMap.set(session.sessionKey, session);
+          }
+        }
+        const matchedSessions = [...matchedSessionsMap.values()];
+        const matchedKeys = new Set(matchedSessions.map((s) => s.sessionKey));
+
+        const remainingTempTabs = [];
+        const userSharedTabIds = [];
+        const allSessionTabIds = [];
+
+        for (const [ownedTabId, owner] of tabOwners.entries()) {
+          const matchesSession =
+            matchedKeys.has(owner.sessionKey) ||
+            owner.callerConversationId === conversationId;
+          if (!matchesSession) {
+            continue;
+          }
+          allSessionTabIds.push(ownedTabId);
+          if (owner.openedByAgent === true) {
+            if (!owner.keepOpen) {
+              remainingTempTabs.push({
+                tabId: ownedTabId,
+                url: owner.url ?? null,
+                title: owner.title ?? null,
+              });
+            }
+          } else {
+            userSharedTabIds.push(ownedTabId);
+          }
+        }
+
+        const isSidePanelConversation =
+          activeConversationId !== null && conversationId === activeConversationId;
+        const terminationReason =
+          typeof body.terminationReason === 'string'
+            ? body.terminationReason.trim()
+            : '';
+        const continuationActive = body.continuationActive === true;
+        const shouldPromptCleanup =
+          terminationReason === 'NO_TOOL_CALL' &&
+          !continuationActive &&
+          remainingTempTabs.length > 0;
+
+        let ungroupedCount = 0;
+        if (!shouldPromptCleanup) {
+          const ungroupTabIds = isSidePanelConversation ? [] : userSharedTabIds;
+          const primarySessionKey = matchedSessions[0]?.sessionKey ?? null;
+          if (
+            extensionSocket &&
+            (allSessionTabIds.length > 0 || ungroupTabIds.length > 0)
+          ) {
+            extensionSocket.sendJson({
+              type: 'session_stop',
+              ...(primarySessionKey ? { sessionKey: primarySessionKey } : {}),
+              detachTabIds: allSessionTabIds,
+              ungroupTabIds,
+            });
+          }
+          for (const tid of ungroupTabIds) {
+            releaseTabOwnership(tid);
+          }
+          ungroupedCount = ungroupTabIds.length;
+          for (const session of matchedSessions) {
+            if (session.tabIds.size === 0 && session.activeRequests.size === 0) {
+              cleanupUnusedSession(session.sessionKey);
+            }
+          }
+          syncExtensionSessions();
+          broadcastSessionsUpdated();
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          found: matchedSessions.length > 0 || allSessionTabIds.length > 0,
+          shouldPromptCleanup,
+          remainingTempTabs,
+          ungroupedCount,
+        });
+        return;
+      }
+
       if (req.method === 'POST' && requestUrl.pathname === '/ipc/tool') {
         if (!extensionSocket) {
           sendJson(res, 503, {
@@ -1688,6 +1807,7 @@ export function createBridgeHubServer({
           activeSession.activeRequests.delete(requestId);
           const detectedApp = detectAppPromise ? await detectAppPromise : null;
 
+          let sessionKeyUpgraded = false;
           // Upgrade solo default session into detected App conversation when unambiguous.
           if (
             detectedApp?.id &&
@@ -1708,6 +1828,14 @@ export function createBridgeHubServer({
                 tabOwners.set(ownedTabId, { ...ownerMeta, sessionKey: upgradedKey });
               }
             }
+            if (!agentSessions.has(DEFAULT_SOLO_SESSION_KEY)) {
+              for (const grp of chromeManagedGroups) {
+                if (grp.sessionKey === DEFAULT_SOLO_SESSION_KEY) {
+                  grp.sessionKey = upgradedKey;
+                }
+              }
+            }
+            sessionKeyUpgraded = true;
           } else if (detectedApp?.id) {
             activeSession.appConversationId =
               activeSession.appConversationId ?? detectedApp.id;
@@ -1736,35 +1864,70 @@ export function createBridgeHubServer({
             resultObj.tabId > 0
               ? resultObj.tabId
               : null;
+          const resultUrl =
+            typeof resultObj.url === 'string' && resultObj.url.trim()
+              ? resultObj.url.trim().slice(0, 512)
+              : typeof args?.url === 'string' && args.url.trim()
+                ? args.url.trim().slice(0, 512)
+                : null;
+          const resultTitle =
+            typeof resultObj.title === 'string' && resultObj.title.trim()
+              ? resultObj.title.replace(/\s+/g, ' ').trim().slice(0, 120)
+              : null;
 
           if (
             (tool === 'browser_open_tab' || tool === 'browser_request_access') &&
             returnedTabId !== null
           ) {
+            const openedByAgent = tool === 'browser_open_tab';
+            const keepOpen = openedByAgent
+              ? Boolean(args?.active || args?.keepOpen)
+              : true;
             tabOwners.set(returnedTabId, {
               sessionKey: activeSession.sessionKey,
               callerConversationId,
               metaSessionId,
               shimInstanceId,
+              openedByAgent,
+              keepOpen,
+              url: resultUrl,
+              title: resultTitle,
             });
             activeSession.tabIds.add(returnedTabId);
             if (!activeSession.hasExplicitLabel && !activeSession.label) {
-              const siteFallback = deriveLabelFromUrl(
-                typeof resultObj.url === 'string'
-                  ? resultObj.url
-                  : typeof args?.url === 'string'
-                    ? args.url
-                    : null
-              );
+              const siteFallback = deriveLabelFromUrl(resultUrl);
               if (siteFallback) {
                 activeSession.label = siteFallback;
               }
             }
           } else if (tool === 'browser_close_tab' && requestedTabId !== null) {
             releaseTabOwnership(requestedTabId);
+          } else if (tool === 'browser_release_tab' && requestedTabId !== null) {
+            if (args?.ungroup !== false) {
+              releaseTabOwnership(requestedTabId);
+            } else {
+              const existingOwner = tabOwners.get(requestedTabId);
+              if (existingOwner) {
+                tabOwners.set(requestedTabId, {
+                  ...existingOwner,
+                  keepOpen: true,
+                  ...(resultUrl ? { url: resultUrl } : {}),
+                  ...(resultTitle ? { title: resultTitle } : {}),
+                });
+              }
+            }
+          } else if (requestedTabId !== null && (resultUrl || resultTitle)) {
+            const existingOwner = tabOwners.get(requestedTabId);
+            if (existingOwner) {
+              tabOwners.set(requestedTabId, {
+                ...existingOwner,
+                ...(resultUrl ? { url: resultUrl } : {}),
+                ...(resultTitle ? { title: resultTitle } : {}),
+              });
+            }
           }
 
-          syncExtensionSessions();
+          syncExtensionSessions({ force: sessionKeyUpgraded });
 
           broadcastToSidepanels({
             type: 'tool_activity',
@@ -1772,7 +1935,15 @@ export function createBridgeHubServer({
             tool,
             sessionKey: activeSession.sessionKey,
           });
-          if (isExternalHandoffCandidate && !isFromActiveSidePanelTurn) {
+          const skipClosedLastTabHandoff =
+            (tool === 'browser_close_tab' ||
+              (tool === 'browser_release_tab' && args?.ungroup !== false)) &&
+            activeSession.tabIds.size === 0;
+          if (
+            isExternalHandoffCandidate &&
+            !isFromActiveSidePanelTurn &&
+            !skipClosedLastTabHandoff
+          ) {
             recordExternalHandoff({
               tool,
               args,

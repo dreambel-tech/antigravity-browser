@@ -2,6 +2,8 @@ export const STORAGE_TOKEN_KEY = 'antigravityExtensionToken';
 export const STORAGE_MODEL_KEY = 'antigravitySelectedModel';
 export const STORAGE_CHAT_FONT_SIZE_KEY = 'antigravityChatFontSize';
 export const STORAGE_TAB_GROUP_FORMAT_KEY = 'antigravityTabGroupFormat';
+export const STORAGE_MUTE_GROUP_TABS_KEY = 'antigravityMuteGroupTabs';
+export const STORAGE_COLLAPSE_NEW_GROUPS_KEY = 'antigravityCollapseNewGroups';
 
 export type TabGroupNameFormat = 'antigravity_dot' | 'agy_dot' | 'label_agy';
 
@@ -107,6 +109,8 @@ export interface ExtensionStatus {
   pendingAccessRequest: PendingAccessRequest | null;
   pendingAccessRequests?: PendingAccessRequest[];
   tabGroupFormat?: TabGroupNameFormat;
+  muteGroupTabs?: boolean;
+  collapseNewGroups?: boolean;
 }
 
 export interface ChatToolStep {
@@ -226,6 +230,8 @@ export type ExtensionRuntimeMessage =
   | { type: 'OPEN_SIDE_PANEL' }
   | { type: 'EMERGENCY_STOP'; sessionKey?: string }
   | { type: 'SET_TAB_GROUP_FORMAT'; format: TabGroupNameFormat }
+  | { type: 'SET_MUTE_GROUP_TABS'; enabled: boolean }
+  | { type: 'SET_COLLAPSE_NEW_GROUPS'; enabled: boolean }
   | { type: 'PAIR_WITH_CODE'; code: string }
   | { type: 'UNPAIR' }
   | { type: 'RECONNECT_BRIDGE' }

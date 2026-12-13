@@ -17,6 +17,8 @@ import {
   type ExtensionStatus,
   type RegionCaptureAttachment,
   STORAGE_CHAT_FONT_SIZE_KEY,
+  STORAGE_COLLAPSE_NEW_GROUPS_KEY,
+  STORAGE_MUTE_GROUP_TABS_KEY,
   STORAGE_TAB_GROUP_FORMAT_KEY,
   type SidePanelPortMessage,
   type TabGroupNameFormat,
@@ -27,6 +29,7 @@ import { MessageStream } from '../MessageStream';
 import { type AgentGroupOption, PromptComposer } from '../PromptComposer';
 import { HISTORY_PAGE_SIZE, useSidePanelBridge } from '../useSidePanelBridge';
 import { HistorySearchBar } from './HistorySearchBar';
+import { SettingsView } from '../SettingsView';
 import {
   type HeldSessionEntry,
   type LiveSessionSample,
@@ -118,12 +121,15 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   const [historyFilter, setHistoryFilter] =
     useState<ConversationFilterSource>('all');
   const [isMenuOpen, setIsMenuOpen] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
   const [isForkUnlocked, setIsForkUnlocked] = useState(false);
   const [composerFocusSignal, setComposerFocusSignal] = useState(0);
   const [chatFontSize, setChatFontSize] = useState<number>(DEFAULT_CHAT_FONT_SIZE);
   const [tabGroupFormat, setTabGroupFormat] =
     useState<TabGroupNameFormat>('antigravity_dot');
+  const [muteGroupTabs, setMuteGroupTabs] = useState<boolean>(true);
+  const [collapseNewGroups, setCollapseNewGroups] = useState<boolean>(true);
   const [liveSelection, setLiveSelection] = useState<TextSelectionContext | null>(null);
   const [regionCaptures, setRegionCaptures] = useState<RegionCaptureAttachment[]>([]);
   const [isCapturingRegion, setIsCapturingRegion] = useState(false);
@@ -208,6 +214,12 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
       if (response.status.tabGroupFormat) {
         setTabGroupFormat(response.status.tabGroupFormat);
       }
+      if (typeof response.status.muteGroupTabs === 'boolean') {
+        setMuteGroupTabs(response.status.muteGroupTabs);
+      }
+      if (typeof response.status.collapseNewGroups === 'boolean') {
+        setCollapseNewGroups(response.status.collapseNewGroups);
+      }
     }
   }, []);
 
@@ -220,7 +232,12 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
       return;
     }
     void chrome.storage.local
-      .get([STORAGE_CHAT_FONT_SIZE_KEY, STORAGE_TAB_GROUP_FORMAT_KEY])
+      .get([
+        STORAGE_CHAT_FONT_SIZE_KEY,
+        STORAGE_TAB_GROUP_FORMAT_KEY,
+        STORAGE_MUTE_GROUP_TABS_KEY,
+        STORAGE_COLLAPSE_NEW_GROUPS_KEY,
+      ])
       .then((stored) => {
         if (stored && STORAGE_CHAT_FONT_SIZE_KEY in stored) {
           setChatFontSize(clampChatFontSize(stored[STORAGE_CHAT_FONT_SIZE_KEY]));
@@ -232,6 +249,20 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
           rawFormat === 'label_agy'
         ) {
           setTabGroupFormat(rawFormat);
+        }
+        if (
+          stored &&
+          STORAGE_MUTE_GROUP_TABS_KEY in stored &&
+          typeof stored[STORAGE_MUTE_GROUP_TABS_KEY] === 'boolean'
+        ) {
+          setMuteGroupTabs(stored[STORAGE_MUTE_GROUP_TABS_KEY]);
+        }
+        if (
+          stored &&
+          STORAGE_COLLAPSE_NEW_GROUPS_KEY in stored &&
+          typeof stored[STORAGE_COLLAPSE_NEW_GROUPS_KEY] === 'boolean'
+        ) {
+          setCollapseNewGroups(stored[STORAGE_COLLAPSE_NEW_GROUPS_KEY]);
         }
       })
       .catch(() => {
@@ -254,6 +285,28 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
     const response = await sendExtensionMessage({
       type: 'SET_TAB_GROUP_FORMAT',
       format: nextFormat,
+    });
+    if (response.ok && response.status) {
+      setStatus(response.status);
+    }
+  }, []);
+
+  const updateMuteGroupTabs = useCallback(async (nextEnabled: boolean) => {
+    setMuteGroupTabs(nextEnabled);
+    const response = await sendExtensionMessage({
+      type: 'SET_MUTE_GROUP_TABS',
+      enabled: nextEnabled,
+    });
+    if (response.ok && response.status) {
+      setStatus(response.status);
+    }
+  }, []);
+
+  const updateCollapseNewGroups = useCallback(async (nextEnabled: boolean) => {
+    setCollapseNewGroups(nextEnabled);
+    const response = await sendExtensionMessage({
+      type: 'SET_COLLAPSE_NEW_GROUPS',
+      enabled: nextEnabled,
     });
     if (response.ok && response.status) {
       setStatus(response.status);
@@ -642,6 +695,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
       if (response.ok && response.status) {
         setStatus(response.status);
         closeHistory();
+        setIsSettingsOpen(false);
         setIsMenuOpen(false);
       }
     } finally {
@@ -741,9 +795,17 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
         ? [status.pendingAccessRequest]
         : [];
 
+  const extensionVersion =
+    typeof chrome !== 'undefined' && chrome.runtime?.getManifest
+      ? chrome.runtime.getManifest().version
+      : '0.3.1';
   const isConnected = status.bridgeConnected && chat.wsConnected;
   const canDeleteActiveChat =
-    Boolean(chat.activeConversationId) && !chat.isReadOnly && !isHistoryOpen;
+    Boolean(chat.activeConversationId) &&
+    chat.messages.length > 0 &&
+    !chat.isReadOnly &&
+    !isHistoryOpen &&
+    !isSettingsOpen;
 
   // Map live tabIds -> canonical Hub sessionKey so extension reloads or solo->conv upgrades
   // never split one Chrome Tab Group into two mismatched keys (`group:<id>` vs `conv:<id>`).
@@ -1106,7 +1168,7 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
       className="side-panel-app"
       style={{ '--chat-font-size': `${chatFontSize}px` } as CSSProperties}
     >
-      {status.paired ? (
+      {status.paired && !isSettingsOpen ? (
         <header
           className={`side-panel-app__topbar${
             isHistoryOpen ? ' side-panel-app__topbar--history' : ''
@@ -1172,84 +1234,6 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
 
               {isMenuOpen ? (
                 <div className="side-panel-app__menu-popover" role="menu">
-                  <div className="side-panel-app__menu-setting" role="group" aria-label={t('settings.textSize')}>
-                    <span className="side-panel-app__menu-item-left">
-                      <Icon name="format_size" size={17} />
-                      <span>{t('settings.textSize')}</span>
-                    </span>
-                    <div className="side-panel-app__size-stepper">
-                      <button
-                        type="button"
-                        className="side-panel-app__size-btn"
-                        aria-label={t('settings.decreaseTextSize')}
-                        disabled={chatFontSize <= MIN_CHAT_FONT_SIZE}
-                        onClick={() => updateChatFontSize(chatFontSize - 1)}
-                      >
-                        <Icon name="remove" size={15} />
-                      </button>
-                      <button
-                        type="button"
-                        className="side-panel-app__size-value"
-                        title={t('settings.resetTextSize')}
-                        disabled={chatFontSize === DEFAULT_CHAT_FONT_SIZE}
-                        onClick={() => updateChatFontSize(DEFAULT_CHAT_FONT_SIZE)}
-                      >
-                        {chatFontSize}px
-                      </button>
-                      <button
-                        type="button"
-                        className="side-panel-app__size-btn"
-                        aria-label={t('settings.increaseTextSize')}
-                        disabled={chatFontSize >= MAX_CHAT_FONT_SIZE}
-                        onClick={() => updateChatFontSize(chatFontSize + 1)}
-                      >
-                        <Icon name="add" size={15} />
-                      </button>
-                    </div>
-                  </div>
-                  <div
-                    className="side-panel-app__menu-setting side-panel-app__menu-setting--stacked"
-                    role="group"
-                    aria-label={t('settings.tabGroupFormatAria')}
-                  >
-                    <span className="side-panel-app__menu-item-left">
-                      <Icon name="tab_group" size={17} />
-                      <span>{t('settings.tabGroupFormat')}</span>
-                    </span>
-                    <div className="side-panel-app__format-group">
-                      {(
-                        [
-                          {
-                            id: 'antigravity_dot',
-                            label: t('settings.tabGroupFormatAntigravityDot'),
-                          },
-                          {
-                            id: 'agy_dot',
-                            label: t('settings.tabGroupFormatAgyDot'),
-                          },
-                          {
-                            id: 'label_agy',
-                            label: t('settings.tabGroupFormatLabelAgy'),
-                          },
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          className={`side-panel-app__format-btn${
-                            tabGroupFormat === opt.id
-                              ? ' side-panel-app__format-btn--active'
-                              : ''
-                          }`}
-                          aria-pressed={tabGroupFormat === opt.id}
-                          onClick={() => void updateTabGroupFormat(opt.id)}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div className="side-panel-app__menu-divider" />
                   <button
                     type="button"
                     className="side-panel-app__menu-item"
@@ -1277,62 +1261,71 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
                       <span>{t('actions.restartBridge')}</span>
                     </span>
                   </button>
-                  <div className="side-panel-app__menu-divider" />
-                  {canDeleteActiveChat ? (
-                    confirmDeleteActive ? (
-                      <div
-                        className="side-panel-app__menu-confirm"
-                        role="group"
-                        aria-label={t('actions.confirmDeleteChat')}
-                      >
-                        <span className="side-panel-app__menu-confirm-label">
-                          {t('actions.confirmDeletePrompt')}
-                        </span>
-                        <div className="side-panel-app__menu-confirm-actions">
-                          <button
-                            type="button"
-                            className="side-panel-app__menu-confirm-btn"
-                            onClick={() => setConfirmDeleteActive(false)}
-                          >
-                            {t('actions.cancel')}
-                          </button>
-                          <button
-                            type="button"
-                            className="side-panel-app__menu-confirm-btn side-panel-app__menu-confirm-btn--danger"
-                            disabled={isBusy || !chat.wsConnected}
-                            onClick={handleDeleteActiveChat}
-                          >
-                            {t('actions.delete')}
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        className="side-panel-app__menu-item side-panel-app__menu-item--danger"
-                        role="menuitem"
-                        disabled={isBusy || !chat.wsConnected}
-                        onClick={() => setConfirmDeleteActive(true)}
-                      >
-                        <span className="side-panel-app__menu-item-left">
-                          <Icon name="delete" size={17} />
-                          <span>{t('actions.deleteChat')}</span>
-                        </span>
-                      </button>
-                    )
+                  {!canDeleteActiveChat ? (
+                    <div className="side-panel-app__menu-divider" />
                   ) : null}
                   <button
                     type="button"
-                    className="side-panel-app__menu-item side-panel-app__menu-item--danger"
+                    className="side-panel-app__menu-item"
                     role="menuitem"
-                    disabled={isBusy}
-                    onClick={() => void handleUnpair()}
+                    onClick={() => {
+                      setIsMenuOpen(false);
+                      closeHistory();
+                      setIsSettingsOpen(true);
+                    }}
                   >
                     <span className="side-panel-app__menu-item-left">
-                      <Icon name="link_off" size={17} />
-                      <span>{t('pairing.unpair')}</span>
+                      <Icon name="settings" size={17} />
+                      <span>{t('actions.settings')}</span>
                     </span>
+                    <Icon name="chevron_right" size={16} />
                   </button>
+                  {canDeleteActiveChat ? (
+                    <>
+                      <div className="side-panel-app__menu-divider" />
+                      {confirmDeleteActive ? (
+                        <div
+                          className="side-panel-app__menu-confirm"
+                          role="group"
+                          aria-label={t('actions.confirmDeleteChat')}
+                        >
+                          <span className="side-panel-app__menu-confirm-label">
+                            {t('actions.confirmDeletePrompt')}
+                          </span>
+                          <div className="side-panel-app__menu-confirm-actions">
+                            <button
+                              type="button"
+                              className="side-panel-app__menu-confirm-btn"
+                              onClick={() => setConfirmDeleteActive(false)}
+                            >
+                              {t('actions.cancel')}
+                            </button>
+                            <button
+                              type="button"
+                              className="side-panel-app__menu-confirm-btn side-panel-app__menu-confirm-btn--danger"
+                              disabled={isBusy || !chat.wsConnected}
+                              onClick={handleDeleteActiveChat}
+                            >
+                              {t('actions.delete')}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="side-panel-app__menu-item side-panel-app__menu-item--danger"
+                          role="menuitem"
+                          disabled={isBusy || !chat.wsConnected}
+                          onClick={() => setConfirmDeleteActive(true)}
+                        >
+                          <span className="side-panel-app__menu-item-left">
+                            <Icon name="delete" size={17} />
+                            <span>{t('actions.deleteChat')}</span>
+                          </span>
+                        </button>
+                      )}
+                    </>
+                  ) : null}
                 </div>
               ) : null}
             </div>
@@ -1378,6 +1371,27 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
             ) : null}
           </article>
         </section>
+      ) : isSettingsOpen ? (
+        <SettingsView
+          version={extensionVersion}
+          chatFontSize={chatFontSize}
+          minFontSize={MIN_CHAT_FONT_SIZE}
+          maxFontSize={MAX_CHAT_FONT_SIZE}
+          defaultFontSize={DEFAULT_CHAT_FONT_SIZE}
+          tabGroupFormat={tabGroupFormat}
+          muteGroupTabs={muteGroupTabs}
+          collapseNewGroups={collapseNewGroups}
+          isConnected={isConnected}
+          isWsConnected={chat.wsConnected}
+          isBusy={isBusy}
+          onChangeFontSize={updateChatFontSize}
+          onChangeTabGroupFormat={(next) => void updateTabGroupFormat(next)}
+          onChangeMuteGroupTabs={(next) => void updateMuteGroupTabs(next)}
+          onChangeCollapseNewGroups={(next) => void updateCollapseNewGroups(next)}
+          onRestartBridge={() => void handleRestartBridge()}
+          onUnpair={() => void handleUnpair()}
+          onClose={() => setIsSettingsOpen(false)}
+        />
       ) : (
         <section className="side-panel-app__workspace">
           <div className="side-panel-app__stage">

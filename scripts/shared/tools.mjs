@@ -1,5 +1,5 @@
 /**
- * MCP tool schemas for browser-community_mcp (18 tools).
+ * MCP tool schemas for browser-community_mcp (19 tools).
  * Zero third-party dependencies.
  */
 
@@ -69,7 +69,7 @@ export const MCP_TOOLS = [
   {
     name: 'browser_open_tab',
     description:
-      'Open a new http/https URL in a background tab automatically placed inside this session’s isolated Antigravity Tab Group without stealing focus by default, and wait for initial load. When multiple Chromium windows are open without an unambiguous target group, asks the user in Chromium to confirm the target window first.',
+      'Open a new http/https URL in a background tab automatically placed inside this session’s isolated Antigravity Tab Group without stealing focus by default, and wait for initial load. When multiple Chromium windows are open without an unambiguous target group, asks the user in Chromium to confirm the target window first. Close temporary background tabs with browser_close_tab once finished unless intentionally kept open.',
     inputSchema: {
       type: 'object',
       required: ['url'],
@@ -82,6 +82,11 @@ export const MCP_TOOLS = [
           type: 'boolean',
           description:
             'Focus the newly created tab immediately when true (default false so the user is not interrupted).',
+        },
+        keepOpen: {
+          type: 'boolean',
+          description:
+            'Keep this tab open for the user after the task finishes (e.g., user asked to open the page, or a draft/login needs user action). Defaults to true when active is true, false for background tabs.',
         },
         windowId: {
           type: 'integer',
@@ -114,6 +119,38 @@ export const MCP_TOOLS = [
         tabId: {
           type: 'integer',
           description: 'Chromium tab ID belonging to the Antigravity group.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_release_tab',
+    description:
+      'Release agent control over a shared tab without closing it: detaches the debugger, hides the in-page overlay, optionally ungroups it from the Antigravity Tab Group (default true), and marks it intentionally kept open for the user (e.g., CAPTCHA, login/2FA, pre-filled draft, or user-shared tab from browser_request_access).',
+    inputSchema: {
+      type: 'object',
+      required: ['tabId'],
+      properties: {
+        tabId: {
+          type: 'integer',
+          description: 'Chromium tab ID belonging to the Antigravity group.',
+        },
+        ungroup: {
+          type: 'boolean',
+          description:
+            'Remove the tab from the Antigravity Tab Group without closing it (default true). Set false to keep it grouped while marking it kept open for the user.',
+        },
+        focus: {
+          type: 'boolean',
+          description:
+            'Focus the tab and its window so the user can interact with it immediately (default false).',
+        },
+        reason: {
+          type: 'string',
+          maxLength: 200,
+          description:
+            'Optional short explanation of why the tab is being left open for the user.',
         },
       },
       additionalProperties: false,

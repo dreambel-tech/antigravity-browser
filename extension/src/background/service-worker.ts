@@ -36,18 +36,26 @@ import {
   stopSessionControl,
 } from './cdp-controller';
 import {
+  applyGroupMutePolicy,
   clearManagedGroup,
   clearTabOwner,
   ensureAntigravityTabGroup,
   findAntigravityGroups,
   getAntigravitySharedTabs,
+  getCollapseNewGroups,
   getManagedGroupMeta,
+  getMuteGroupTabs,
   getSessionTabIds,
   getTabGroupFormat,
   getTabOwner,
   isManagedTabGroupTitle,
   isTabInAntigravityGroup,
+  normalizeCollapseNewGroups,
+  normalizeMuteGroupTabs,
   normalizeTabGroupFormat,
+  restoreTabMuteIfExtensionMuted,
+  setCollapseNewGroups,
+  setMuteGroupTabs,
   setTabGroupFormat,
   syncManagedGroupColor,
   unshareAllTabs,
@@ -1050,6 +1058,10 @@ function isRuntimeMessage(value: unknown): value is ExtensionRuntimeMessage {
       return true;
     case 'SET_TAB_GROUP_FORMAT':
       return typeof candidate.format === 'string';
+    case 'SET_MUTE_GROUP_TABS':
+      return typeof (candidate as { enabled?: unknown }).enabled === 'boolean';
+    case 'SET_COLLAPSE_NEW_GROUPS':
+      return typeof (candidate as { enabled?: unknown }).enabled === 'boolean';
     case 'RESOLVE_ACCESS_REQUEST':
     case 'ACCESS_REQUEST_DECISION':
       return (
@@ -1098,10 +1110,18 @@ export async function getExtensionStatus(): Promise<ExtensionStatus> {
     await connectToBridge();
     bridge = getBridgeConnectionState();
   }
-  const [{ groups, tabs: sharedTabsRaw }, activeTab, tabGroupFormat] = await Promise.all([
+  const [
+    { groups, tabs: sharedTabsRaw },
+    activeTab,
+    tabGroupFormat,
+    muteGroupTabs,
+    collapseNewGroups,
+  ] = await Promise.all([
     getAntigravitySharedTabs(),
     queryActiveTab(),
     getTabGroupFormat(),
+    getMuteGroupTabs(),
+    getCollapseNewGroups(),
   ]);
 
   const groupsById = new Map(groups.map((group) => [group.id, group]));
@@ -1200,6 +1220,8 @@ export async function getExtensionStatus(): Promise<ExtensionStatus> {
     pendingAccessRequest: pendingAccessRequests[0] ?? null,
     pendingAccessRequests,
     tabGroupFormat,
+    muteGroupTabs,
+    collapseNewGroups,
   };
 }
 
@@ -1336,12 +1358,27 @@ chrome.tabs.onActivated.addListener(() => {
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (
-    changeInfo.groupId === chrome.tabGroups?.TAB_GROUP_ID_NONE &&
-    getTabOwner(tabId)
+  if (changeInfo.groupId === chrome.tabGroups?.TAB_GROUP_ID_NONE) {
+    if (getTabOwner(tabId)) {
+      clearTabOwner(tabId);
+      notifyTabsUnshared([tabId]);
+    }
+    void restoreTabMuteIfExtensionMuted(tabId);
+  } else if (
+    typeof changeInfo.groupId === 'number' &&
+    changeInfo.groupId !== chrome.tabGroups?.TAB_GROUP_ID_NONE
   ) {
-    clearTabOwner(tabId);
-    notifyTabsUnshared([tabId]);
+    if (getManagedGroupMeta(changeInfo.groupId)) {
+      void applyGroupMutePolicy(tabId);
+    } else {
+      void isTabInAntigravityGroup(tabId).then((inGrp) => {
+        if (inGrp) {
+          void applyGroupMutePolicy(tabId);
+        } else {
+          void restoreTabMuteIfExtensionMuted(tabId);
+        }
+      });
+    }
   }
   if (
     activeSidePanelPorts.size > 0 &&
@@ -1502,6 +1539,12 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
         return { ok: true, status: await handleEmergencyStop(rawMessage.sessionKey) };
       case 'SET_TAB_GROUP_FORMAT':
         await setTabGroupFormat(normalizeTabGroupFormat(rawMessage.format));
+        return { ok: true, status: await getExtensionStatus() };
+      case 'SET_MUTE_GROUP_TABS':
+        await setMuteGroupTabs(normalizeMuteGroupTabs(rawMessage.enabled));
+        return { ok: true, status: await getExtensionStatus() };
+      case 'SET_COLLAPSE_NEW_GROUPS':
+        await setCollapseNewGroups(normalizeCollapseNewGroups(rawMessage.enabled));
         return { ok: true, status: await getExtensionStatus() };
       case 'PAIR_WITH_CODE':
         await pairWithCode(rawMessage.code);

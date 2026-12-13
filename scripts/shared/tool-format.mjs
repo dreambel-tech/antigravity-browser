@@ -57,6 +57,8 @@ export function formatCompletedBrowserAction(tool, argsObj = {}, resultData = nu
           : 'Shared browser tab';
     case 'browser_close_tab':
       return 'Closed tab';
+    case 'browser_release_tab':
+      return host ? `Left tab open on ${host}` : 'Released tab for user';
     case 'browser_snapshot':
       return host ? `Read ${host}` : 'Read page structure';
     case 'browser_screenshot':
@@ -118,6 +120,8 @@ export function formatBrowserToolLabel(name, argsObj) {
     }
     case 'browser_close_tab':
       return 'Closing tab';
+    case 'browser_release_tab':
+      return 'Releasing tab';
     case 'browser_navigate': {
       const host = tryHost(args.url);
       return host ? `Navigating to ${host}` : 'Navigating';

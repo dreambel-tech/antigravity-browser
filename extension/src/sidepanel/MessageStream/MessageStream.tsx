@@ -151,6 +151,10 @@ export function MessageStream({
   }, [conversationId, messages, isStreaming]);
 
   useEffect(() => {
+    setExpandedSteps({});
+  }, [conversationId]);
+
+  useEffect(() => {
     if (!isStreaming) {
       setElapsedSeconds(0);
       return;
@@ -170,6 +174,47 @@ export function MessageStream({
       [messageId]: !prev[messageId],
     }));
   };
+
+  const renderStepsList = (
+    messageId: string,
+    steps: ChatToolStep[],
+    isLive: boolean
+  ) => (
+    <ul className="message-stream__steps">
+      {steps.map((step, stepIdx) => {
+        const isStepRunning = step.status === 'running' && isLive;
+        const stepModifier =
+          step.status === 'running' && !isLive ? 'stopped' : step.status;
+        const iconName =
+          step.status === 'done'
+            ? 'check'
+            : step.status === 'error'
+              ? 'error'
+              : isLive
+                ? 'progress_activity'
+                : 'more_horiz';
+        return (
+          <li
+            key={`${messageId}-step-${stepIdx}`}
+            className={`message-stream__step message-stream__step--${stepModifier}`}
+          >
+            <span className="message-stream__step-icon" aria-hidden="true">
+              <Icon
+                name={iconName}
+                size={15}
+                className={
+                  isStepRunning ? 'message-stream__spinner' : undefined
+                }
+              />
+            </span>
+            <span className="message-stream__step-label">
+              {getStepDisplayText(step)}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
 
   const hasMultiAgentBadge =
     externalHandoffs.length >= 2 || activeSessions.length >= 2;
@@ -303,44 +348,67 @@ export function MessageStream({
                   <div className="message-stream__assistant-block">
                     {isActiveStream ? (
                       <div className="message-stream__activity" role="status">
-                        <div className="message-stream__activity-live">
-                          <span className="message-stream__pending">
-                            {t('sidePanel.workingElapsed', {
-                              label: getActiveStepLabel(steps),
-                              duration: formatDuration(elapsedSeconds, 0),
-                            })}
-                          </span>
-                        </div>
-
                         {steps.length > 0 ? (
-                          <ul className="message-stream__steps">
-                            {steps.map((step, stepIdx) => (
-                              <li
-                                key={`${message.id}-step-${stepIdx}`}
-                                className={`message-stream__step message-stream__step--${step.status}`}
-                              >
-                                <span
-                                  className="message-stream__step-icon"
-                                  aria-hidden="true"
-                                >
-                                  <Icon
-                                    name={
-                                      step.status === 'done'
-                                        ? 'check'
-                                        : step.status === 'error'
-                                          ? 'error'
-                                          : 'progress_activity'
-                                    }
-                                    size={15}
-                                  />
-                                </span>
-                                <span className="message-stream__step-label">
-                                  {getStepDisplayText(step)}
-                                </span>
-                              </li>
-                            ))}
-                          </ul>
-                        ) : null}
+                          <button
+                            type="button"
+                            className="message-stream__activity-toggle message-stream__activity-toggle--live"
+                            aria-expanded={isExpanded}
+                            aria-label={t('sidePanel.toggleLiveStepsAria')}
+                            onClick={() => toggleSteps(message.id)}
+                          >
+                            <span
+                              className="message-stream__live-loader"
+                              aria-hidden="true"
+                            >
+                              <Icon
+                                name="progress_activity"
+                                size={15}
+                                className="message-stream__spinner"
+                              />
+                            </span>
+                            <span className="message-stream__pending">
+                              {t('sidePanel.workingElapsed', {
+                                label: getActiveStepLabel(steps),
+                                duration: formatDuration(elapsedSeconds, 0),
+                              })}
+                            </span>
+                            <span className="message-stream__step-count">
+                              {steps.length}
+                            </span>
+                            <Icon
+                              name="chevron_right"
+                              size={16}
+                              className={`message-stream__chevron${
+                                isExpanded
+                                  ? ' message-stream__chevron--open'
+                                  : ''
+                              }`}
+                            />
+                          </button>
+                        ) : (
+                          <div className="message-stream__activity-live">
+                            <span
+                              className="message-stream__live-loader"
+                              aria-hidden="true"
+                            >
+                              <Icon
+                                name="progress_activity"
+                                size={15}
+                                className="message-stream__spinner"
+                              />
+                            </span>
+                            <span className="message-stream__pending">
+                              {t('sidePanel.workingElapsed', {
+                                label: getActiveStepLabel(steps),
+                                duration: formatDuration(elapsedSeconds, 0),
+                              })}
+                            </span>
+                          </div>
+                        )}
+
+                        {isExpanded && steps.length > 0
+                          ? renderStepsList(message.id, steps, true)
+                          : null}
                       </div>
                     ) : hasStepsOrDuration ? (
                       <div className="message-stream__activity">
@@ -370,35 +438,9 @@ export function MessageStream({
                           ) : null}
                         </button>
 
-                        {isExpanded && steps.length > 0 ? (
-                          <ul className="message-stream__steps">
-                            {steps.map((step, stepIdx) => (
-                              <li
-                                key={`${message.id}-step-${stepIdx}`}
-                                className={`message-stream__step message-stream__step--${step.status}`}
-                              >
-                                <span
-                                  className="message-stream__step-icon"
-                                  aria-hidden="true"
-                                >
-                                  <Icon
-                                    name={
-                                      step.status === 'done'
-                                        ? 'check'
-                                        : step.status === 'error'
-                                          ? 'error'
-                                          : 'progress_activity'
-                                    }
-                                    size={15}
-                                  />
-                                </span>
-                                <span className="message-stream__step-label">
-                                  {getStepDisplayText(step)}
-                                </span>
-                              </li>
-                            ))}
-                          </ul>
-                        ) : null}
+                        {isExpanded && steps.length > 0
+                          ? renderStepsList(message.id, steps, false)
+                          : null}
                       </div>
                     ) : null}
 

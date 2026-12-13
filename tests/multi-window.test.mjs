@@ -555,3 +555,472 @@ test('pickDistinctGroupColor and ensureAntigravityTabGroup avoid duplicate color
     globalThis.chrome = prevChrome;
   }
 });
+
+test('ensureAntigravityTabGroup preserves solo sessionKey and serializes parallel tabs into one group', async () => {
+  const prevChrome = globalThis.chrome;
+  const mockTabs = [
+    { id: 101, windowId: 1, groupId: -1, title: 'Instagram', url: 'https://www.instagram.com/' },
+    { id: 102, windowId: 1, groupId: -1, title: 'TikTok', url: 'https://www.tiktok.com/' },
+    { id: 103, windowId: 1, groupId: -1, title: 'YouTube', url: 'https://www.youtube.com/' },
+    { id: 201, windowId: 1, groupId: -1, title: 'Alpha', url: 'https://alpha.example.com/' },
+    { id: 202, windowId: 1, groupId: -1, title: 'Beta', url: 'https://beta.example.com/' },
+  ];
+  const mockGroups = [];
+  let nextGroupId = 700;
+
+  globalThis.chrome = {
+    storage: {
+      local: { async get() { return {}; }, async set() {} },
+      session: { async get() { return {}; }, async set() {} },
+    },
+    tabGroups: {
+      TAB_GROUP_ID_NONE: -1,
+      async query(info) {
+        return mockGroups.filter((g) => info.windowId === undefined || g.windowId === info.windowId);
+      },
+      async get(gid) {
+        const g = mockGroups.find((x) => x.id === gid);
+        if (!g) throw new Error(`Missing group ${gid}`);
+        return g;
+      },
+      async update(gid, props) {
+        const g = mockGroups.find((x) => x.id === gid);
+        if (props.title !== undefined) g.title = props.title;
+        if (props.color !== undefined) g.color = props.color;
+        return g;
+      },
+    },
+    tabs: {
+      async get(tid) {
+        const t = mockTabs.find((x) => x.id === tid);
+        if (!t) throw new Error(`Missing tab ${tid}`);
+        return { ...t };
+      },
+      async group({ tabIds, groupId, createProperties }) {
+        await new Promise((r) => setTimeout(r, 15));
+        let gid = groupId;
+        if (gid === undefined) {
+          gid = nextGroupId++;
+          mockGroups.push({
+            id: gid,
+            windowId: createProperties?.windowId ?? 1,
+            title: '',
+            color: 'grey',
+          });
+        }
+        for (const tid of tabIds) {
+          const t = mockTabs.find((x) => x.id === tid);
+          if (t) t.groupId = gid;
+        }
+        return gid;
+      },
+    },
+  };
+
+  try {
+    const tabGroup = await loadTabGroupModule();
+    await tabGroup.setTabGroupFormat('antigravity_dot');
+
+    // 1. Solo session preserves conv:b8ec093e key while keeping blue 'Antigravity' appearance
+    const soloCtx = {
+      sessionKey: 'conv:b8ec093e',
+      label: null,
+      color: 'blue',
+      isSoloDefault: true,
+    };
+    const [g1, g2, g3] = await Promise.all([
+      tabGroup.ensureAntigravityTabGroup(101, soloCtx, { assignOwner: true }),
+      tabGroup.ensureAntigravityTabGroup(102, soloCtx, { assignOwner: true }),
+      tabGroup.ensureAntigravityTabGroup(103, soloCtx, { assignOwner: true }),
+    ]);
+
+    assert.equal(g1, g2);
+    assert.equal(g2, g3);
+    assert.equal(mockGroups.length, 1);
+    assert.equal(mockGroups[0].title, 'Antigravity');
+    assert.equal(mockGroups[0].color, 'blue');
+
+    const snapshot = await tabGroup.getManagedGroupsSnapshot();
+    assert.deepEqual(snapshot, [
+      { groupId: g1, sessionKey: 'conv:b8ec093e', color: 'blue' },
+    ]);
+
+    // 2. Subsequent call promoted to isSoloDefault: false still reuses the exact same group
+    const promotedCtx = {
+      sessionKey: 'conv:b8ec093e',
+      label: 'Creator Stats',
+      color: 'blue',
+      isSoloDefault: false,
+    };
+    const gReused = await tabGroup.ensureAntigravityTabGroup(102, promotedCtx, {
+      assignOwner: true,
+    });
+    assert.equal(gReused, g1);
+    assert.equal(mockGroups.length, 1);
+    assert.equal(mockGroups[0].title, 'Antigravity • Creator Stats');
+
+    // 3. Two parallel calls for different sessions in the same window get distinct colors
+    const [alphaGroupId, betaGroupId] = await Promise.all([
+      tabGroup.ensureAntigravityTabGroup(
+        201,
+        { sessionKey: 'session:alpha', label: 'Alpha', color: 'blue', isSoloDefault: false },
+        { assignOwner: true }
+      ),
+      tabGroup.ensureAntigravityTabGroup(
+        202,
+        { sessionKey: 'session:beta', label: 'Beta', color: 'blue', isSoloDefault: false },
+        { assignOwner: true }
+      ),
+    ]);
+    assert.notEqual(alphaGroupId, betaGroupId);
+    const alphaColor = mockGroups.find((g) => g.id === alphaGroupId).color;
+    const betaColor = mockGroups.find((g) => g.id === betaGroupId).color;
+    assert.notEqual(alphaColor, betaColor);
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
+});
+
+test('auto-mute policy mutes Antigravity group tabs by default, preserves user manual mutes, and toggles cleanly', async () => {
+  const prevChrome = globalThis.chrome;
+  const storageLocal = {};
+  const mockGroups = [];
+  let nextGroupId = 900;
+  const mockTabs = [
+    {
+      id: 1,
+      windowId: 1,
+      groupId: -1,
+      title: 'TikTok',
+      url: 'https://www.tiktok.com/',
+      mutedInfo: { muted: false },
+    },
+    {
+      id: 2,
+      windowId: 1,
+      groupId: -1,
+      title: 'Already Muted By User',
+      url: 'https://www.youtube.com/',
+      mutedInfo: { muted: true, reason: 'user' },
+    },
+    {
+      id: 3,
+      windowId: 1,
+      groupId: -1,
+      title: 'Instagram',
+      url: 'https://www.instagram.com/',
+      mutedInfo: { muted: false },
+    },
+  ];
+
+  globalThis.chrome = {
+    runtime: { id: 'test-ext-id' },
+    storage: {
+      local: {
+        async get(keys) {
+          if (Array.isArray(keys)) {
+            const out = {};
+            for (const k of keys) {
+              if (k in storageLocal) out[k] = storageLocal[k];
+            }
+            return out;
+          }
+          if (typeof keys === 'string') {
+            return keys in storageLocal ? { [keys]: storageLocal[keys] } : {};
+          }
+          return { ...storageLocal };
+        },
+        async set(obj) {
+          Object.assign(storageLocal, obj);
+        },
+      },
+      session: { async get() { return {}; }, async set() {} },
+    },
+    tabGroups: {
+      TAB_GROUP_ID_NONE: -1,
+      async query(info) {
+        return mockGroups.filter((g) => info.windowId === undefined || g.windowId === info.windowId);
+      },
+      async get(gid) {
+        const g = mockGroups.find((x) => x.id === gid);
+        if (!g) throw new Error(`Missing group ${gid}`);
+        return g;
+      },
+      async update(gid, props) {
+        const g = mockGroups.find((x) => x.id === gid);
+        if (props.title !== undefined) g.title = props.title;
+        if (props.color !== undefined) g.color = props.color;
+        return g;
+      },
+    },
+    tabs: {
+      async get(tid) {
+        const t = mockTabs.find((x) => x.id === tid);
+        if (!t) throw new Error(`Missing tab ${tid}`);
+        return { ...t, mutedInfo: { ...t.mutedInfo } };
+      },
+      async query(info) {
+        return mockTabs.filter((t) => info.groupId === undefined || t.groupId === info.groupId);
+      },
+      async update(tid, props) {
+        const t = mockTabs.find((x) => x.id === tid);
+        if (!t) throw new Error(`Missing tab ${tid}`);
+        if (typeof props.muted === 'boolean') {
+          t.mutedInfo = props.muted
+            ? { muted: true, reason: 'extension', extensionId: 'test-ext-id' }
+            : { muted: false, reason: 'extension', extensionId: 'test-ext-id' };
+        }
+        return { ...t, mutedInfo: { ...t.mutedInfo } };
+      },
+      async group({ tabIds, groupId, createProperties }) {
+        let gid = groupId;
+        if (gid === undefined) {
+          gid = nextGroupId++;
+          mockGroups.push({
+            id: gid,
+            windowId: createProperties?.windowId ?? 1,
+            title: '',
+            color: 'grey',
+          });
+        }
+        for (const tid of tabIds) {
+          const t = mockTabs.find((x) => x.id === tid);
+          if (t) t.groupId = gid;
+        }
+        return gid;
+      },
+      async ungroup(tabIds) {
+        const list = Array.isArray(tabIds) ? tabIds : [tabIds];
+        for (const tid of list) {
+          const t = mockTabs.find((x) => x.id === tid);
+          if (t) t.groupId = -1;
+        }
+      },
+    },
+  };
+
+  try {
+    const tabGroup = await loadTabGroupModule();
+    await tabGroup.setMuteGroupTabs(true);
+    assert.equal(await tabGroup.getMuteGroupTabs(), true);
+
+    const ctx = {
+      sessionKey: 'conv:mute-test',
+      label: null,
+      color: 'blue',
+      isSoloDefault: true,
+    };
+
+    // 1. Adding tab 1 mutes it (reason: 'extension'); tab 2 keeps user's manual mute
+    await tabGroup.ensureAntigravityTabGroup(1, ctx, { assignOwner: true });
+    await tabGroup.ensureAntigravityTabGroup(2, ctx, { assignOwner: true });
+    assert.deepEqual(mockTabs[0].mutedInfo, {
+      muted: true,
+      reason: 'extension',
+      extensionId: 'test-ext-id',
+    });
+    assert.deepEqual(mockTabs[1].mutedInfo, {
+      muted: true,
+      reason: 'user',
+    });
+
+    // 2. Unsharing tab 1 restores audio; unsharing tab 2 preserves user's manual mute
+    await tabGroup.unshareTab(1);
+    await tabGroup.unshareTab(2);
+    assert.equal(mockTabs[0].mutedInfo.muted, false);
+    assert.equal(mockTabs[1].mutedInfo.muted, true);
+    assert.equal(mockTabs[1].mutedInfo.reason, 'user');
+
+    // Re-add tab 1 and tab 2 to group
+    await tabGroup.ensureAntigravityTabGroup(1, ctx, { assignOwner: true });
+    await tabGroup.ensureAntigravityTabGroup(2, ctx, { assignOwner: true });
+    assert.equal(mockTabs[0].mutedInfo.muted, true);
+
+    // 3. Disabling setting persists false, unmutes extension-muted tab 1, leaves user-muted tab 2 muted, and does not mute new tab 3
+    assert.equal(await tabGroup.setMuteGroupTabs(false), false);
+    assert.equal(storageLocal.antigravityMuteGroupTabs, false);
+    assert.equal(mockTabs[0].mutedInfo.muted, false);
+    assert.equal(mockTabs[1].mutedInfo.muted, true);
+
+    await tabGroup.ensureAntigravityTabGroup(3, ctx, { assignOwner: true });
+    assert.equal(mockTabs[2].mutedInfo.muted, false);
+
+    // 4. Re-enabling setting persists true and immediately mutes grouped tabs 1 and 3
+    assert.equal(await tabGroup.setMuteGroupTabs(true), true);
+    assert.equal(storageLocal.antigravityMuteGroupTabs, true);
+    assert.equal(mockTabs[0].mutedInfo.muted, true);
+    assert.equal(mockTabs[1].mutedInfo.muted, true);
+    assert.equal(mockTabs[2].mutedInfo.muted, true);
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
+});
+
+test('collapse-new-groups policy collapses new agent groups by default, preserves user expansion, never collapses active tabs, and toggles cleanly', async () => {
+  const prevChrome = globalThis.chrome;
+  const storageLocal = {};
+  const mockGroups = [];
+  let nextGroupId = 1100;
+  const mockTabs = [
+    { id: 1, windowId: 1, groupId: -1, active: false, title: 'Agent Bg 1', url: 'https://a.example/' },
+    { id: 2, windowId: 1, groupId: -1, active: false, title: 'Agent Bg 2', url: 'https://b.example/' },
+    { id: 3, windowId: 1, groupId: -1, active: false, title: 'Agent Bg 3', url: 'https://c.example/' },
+    { id: 4, windowId: 1, groupId: -1, active: true, title: 'User Active Tab', url: 'https://d.example/' },
+    { id: 5, windowId: 1, groupId: -1, active: false, title: 'Expanded Agent Tab', url: 'https://e.example/' },
+    { id: 6, windowId: 1, groupId: -1, active: false, title: 'Collapsed Again Tab', url: 'https://f.example/' },
+  ];
+
+  globalThis.chrome = {
+    storage: {
+      local: {
+        async get(keys) {
+          if (Array.isArray(keys)) {
+            const out = {};
+            for (const k of keys) {
+              if (k in storageLocal) out[k] = storageLocal[k];
+            }
+            return out;
+          }
+          if (typeof keys === 'string') {
+            return keys in storageLocal ? { [keys]: storageLocal[keys] } : {};
+          }
+          return { ...storageLocal };
+        },
+        async set(obj) {
+          Object.assign(storageLocal, obj);
+        },
+      },
+      session: { async get() { return {}; }, async set() {} },
+    },
+    tabGroups: {
+      TAB_GROUP_ID_NONE: -1,
+      async query(info) {
+        return mockGroups
+          .filter((g) => info.windowId === undefined || g.windowId === info.windowId)
+          .map((g) => ({ ...g }));
+      },
+      async get(gid) {
+        const g = mockGroups.find((x) => x.id === gid);
+        if (!g) throw new Error(`Missing group ${gid}`);
+        return { ...g };
+      },
+      async update(gid, props) {
+        const g = mockGroups.find((x) => x.id === gid);
+        if (props.title !== undefined) g.title = props.title;
+        if (props.color !== undefined) g.color = props.color;
+        if (props.collapsed !== undefined) g.collapsed = props.collapsed;
+        return { ...g };
+      },
+    },
+    tabs: {
+      async get(tid) {
+        const t = mockTabs.find((x) => x.id === tid);
+        if (!t) throw new Error(`Missing tab ${tid}`);
+        return { ...t };
+      },
+      async update() {},
+      async group({ tabIds, groupId, createProperties }) {
+        let gid = groupId;
+        if (gid === undefined) {
+          gid = nextGroupId++;
+          mockGroups.push({
+            id: gid,
+            windowId: createProperties?.windowId ?? 1,
+            title: '',
+            color: 'grey',
+            collapsed: false,
+          });
+        } else {
+          // Simulate Chromium expanding a collapsed group when chrome.tabs.group adds a tab.
+          const existing = mockGroups.find((x) => x.id === gid);
+          if (existing) existing.collapsed = false;
+        }
+        for (const tid of tabIds) {
+          const t = mockTabs.find((x) => x.id === tid);
+          if (t) t.groupId = gid;
+        }
+        return gid;
+      },
+    },
+  };
+
+  try {
+    const tabGroup = await loadTabGroupModule();
+    assert.equal(await tabGroup.getCollapseNewGroups(), true);
+
+    const agentA = {
+      sessionKey: 'session:agent-a',
+      label: 'Research',
+      color: 'blue',
+      isSoloDefault: false,
+    };
+
+    // 1. New background agent group starts collapsed by default
+    const groupAId = await tabGroup.ensureAntigravityTabGroup(1, agentA, {
+      assignOwner: true,
+      collapseIfNew: true,
+    });
+    const groupA = mockGroups.find((g) => g.id === groupAId);
+    assert.equal(groupA.collapsed, true);
+
+    // 2. Adding a second background tab into a collapsed group preserves collapsed state
+    await tabGroup.ensureAntigravityTabGroup(2, agentA, {
+      assignOwner: true,
+      collapseIfNew: true,
+    });
+    assert.equal(groupA.collapsed, true);
+
+    // 3. If the user manually expands the group, adding another background tab keeps it expanded
+    groupA.collapsed = false;
+    await tabGroup.ensureAntigravityTabGroup(3, agentA, {
+      assignOwner: true,
+      collapseIfNew: true,
+    });
+    assert.equal(groupA.collapsed, false);
+
+    // 4. Active tabs (e.g. manual Share active tab or focused open_tab) never collapse their group
+    const activeGroupId = await tabGroup.ensureAntigravityTabGroup(
+      4,
+      {
+        sessionKey: 'session:active',
+        label: 'Active',
+        color: 'green',
+        isSoloDefault: false,
+      },
+      { assignOwner: true, collapseIfNew: true }
+    );
+    assert.equal(mockGroups.find((g) => g.id === activeGroupId).collapsed, false);
+
+    // 5. Disabling the setting persists false and creates new agent groups expanded
+    assert.equal(await tabGroup.setCollapseNewGroups(false), false);
+    assert.equal(storageLocal.antigravityCollapseNewGroups, false);
+    const expandedGroupId = await tabGroup.ensureAntigravityTabGroup(
+      5,
+      {
+        sessionKey: 'session:agent-b',
+        label: 'Docs',
+        color: 'purple',
+        isSoloDefault: false,
+      },
+      { assignOwner: true, collapseIfNew: true }
+    );
+    assert.equal(mockGroups.find((g) => g.id === expandedGroupId).collapsed, false);
+
+    // 6. Re-enabling the setting persists true and collapses newly created agent groups again
+    assert.equal(await tabGroup.setCollapseNewGroups(true), true);
+    assert.equal(storageLocal.antigravityCollapseNewGroups, true);
+    const collapsedAgainId = await tabGroup.ensureAntigravityTabGroup(
+      6,
+      {
+        sessionKey: 'session:agent-c',
+        label: 'Review',
+        color: 'orange',
+        isSoloDefault: false,
+      },
+      { assignOwner: true, collapseIfNew: true }
+    );
+    assert.equal(mockGroups.find((g) => g.id === collapsedAgainId).collapsed, true);
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
+});

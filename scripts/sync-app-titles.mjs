@@ -173,7 +173,25 @@ function readHookStdinJson(timeoutMs = 200) {
   });
 }
 
-function extractBrowserHookCall(payload) {
+function unwrapJsonString(raw) {
+  if (typeof raw !== 'string') {
+    return '';
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'string') {
+        return parsed.trim();
+      }
+    } catch {
+      // Keep trimmed raw string.
+    }
+  }
+  return trimmed;
+}
+
+export function extractBrowserHookCall(payload) {
   if (!payload || typeof payload !== 'object') {
     return null;
   }
@@ -192,14 +210,23 @@ function extractBrowserHookCall(payload) {
   let browserTool = null;
   let browserArgs = args;
   if (toolName === 'call_mcp_tool') {
-    if (args.ServerName !== 'browser-community_mcp') {
+    if (unwrapJsonString(args.ServerName) !== 'browser-community_mcp') {
       return null;
     }
-    browserTool = typeof args.ToolName === 'string' ? args.ToolName.trim() : null;
-    browserArgs =
-      args.Arguments && typeof args.Arguments === 'object' && !Array.isArray(args.Arguments)
-        ? args.Arguments
-        : {};
+    browserTool = unwrapJsonString(args.ToolName) || null;
+    if (args.Arguments && typeof args.Arguments === 'object' && !Array.isArray(args.Arguments)) {
+      browserArgs = args.Arguments;
+    } else if (typeof args.Arguments === 'string' && args.Arguments.trim()) {
+      try {
+        const parsed = JSON.parse(args.Arguments);
+        browserArgs =
+          parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      } catch {
+        browserArgs = {};
+      }
+    } else {
+      browserArgs = {};
+    }
   } else if (toolName.startsWith('browser_')) {
     browserTool = toolName;
   } else {
@@ -220,6 +247,57 @@ function extractBrowserHookCall(payload) {
         ? browserArgs.tabId
         : null,
   };
+}
+
+export async function notifyBridgeHubSessionStop({
+  hubFilePath = getHubStatePath(),
+  conversationId,
+  terminationReason = '',
+  continuationActive = false,
+  fullyIdle = true,
+  fetchImpl = globalThis.fetch,
+}) {
+  const cleanConvId =
+    typeof conversationId === 'string' ? conversationId.trim() : '';
+  if (!cleanConvId || !VALID_ID_RE.test(cleanConvId) || typeof fetchImpl !== 'function') {
+    return null;
+  }
+  try {
+    if (!fs.existsSync(hubFilePath)) {
+      return null;
+    }
+    const hub = JSON.parse(fs.readFileSync(hubFilePath, 'utf8'));
+    if (
+      !hub ||
+      typeof hub.host !== 'string' ||
+      typeof hub.port !== 'number' ||
+      typeof hub.hubSecret !== 'string'
+    ) {
+      return null;
+    }
+    const response = await fetchImpl(`http://${hub.host}:${hub.port}/ipc/session-stop`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Antigravity-Hub-Secret': hub.hubSecret,
+      },
+      body: JSON.stringify({
+        conversationId: cleanConvId,
+        terminationReason:
+          typeof terminationReason === 'string' ? terminationReason.trim() : '',
+        continuationActive: continuationActive === true,
+        fullyIdle: fullyIdle !== false,
+      }),
+      signal: AbortSignal.timeout(1000),
+    });
+    if (!response?.ok) {
+      return null;
+    }
+    const data = await response.json();
+    return data && typeof data === 'object' ? data : null;
+  } catch {
+    return null;
+  }
 }
 
 async function notifyBridgeHubCaller({
@@ -309,9 +387,48 @@ if (isMain) {
           title: cachedTitle,
         });
       }
+    } else if (hookName === 'stop') {
+      await syncAppTitles({
+        minIntervalMs: 10_000,
+      });
+      const stopConvId =
+        typeof stdinPayload?.conversationId === 'string' &&
+        VALID_ID_RE.test(stdinPayload.conversationId.trim())
+          ? stdinPayload.conversationId.trim()
+          : null;
+      if (stopConvId) {
+        const stopRes = await notifyBridgeHubSessionStop({
+          conversationId: stopConvId,
+          terminationReason:
+            typeof stdinPayload?.terminationReason === 'string'
+              ? stdinPayload.terminationReason.trim()
+              : '',
+          continuationActive: stdinPayload?.continuationActive === true,
+          fullyIdle: stdinPayload?.fullyIdle !== false,
+        });
+        if (
+          stopRes?.shouldPromptCleanup === true &&
+          Array.isArray(stopRes.remainingTempTabs) &&
+          stopRes.remainingTempTabs.length > 0
+        ) {
+          const tabLines = stopRes.remainingTempTabs
+            .map((tab) => {
+              const desc = tab.url || tab.title || 'untitled tab';
+              return `- tabId ${tab.tabId}: ${desc}`;
+            })
+            .join('\n');
+          const reason = [
+            'You still have temporary background browser tab(s) open in your Antigravity Tab Group:',
+            tabLines,
+            'Close finished tabs with browser_close_tab now. If a tab genuinely requires user action (CAPTCHA, login/2FA, pre-filled draft, or a page the user asked to keep open), leave it open and call browser_release_tab on it instead, then finish.',
+          ].join('\n');
+          process.stdout.write(`${JSON.stringify({ decision: 'continue', reason })}\n`);
+          process.exit(0);
+        }
+      }
     } else {
       await syncAppTitles({
-        minIntervalMs: hookName === 'stop' ? 10_000 : 0,
+        minIntervalMs: 0,
       });
     }
   } catch {

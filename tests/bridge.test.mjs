@@ -21,6 +21,10 @@ import {
 import { ensureBridgeHub, handleRpcMessage } from '../scripts/mcp-server.mjs';
 import { detectActiveAppConversation } from '../scripts/shared/conversations.mjs';
 import { computeAcceptKey, upgradeToWebSocket } from '../scripts/shared/ws-server.mjs';
+import {
+  extractBrowserHookCall,
+  notifyBridgeHubSessionStop,
+} from '../scripts/sync-app-titles.mjs';
 
 const VALID_EXT_ORIGIN = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const OTHER_EXT_ORIGIN = 'chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
@@ -2907,6 +2911,8 @@ test('multi-agent shared MCP shim isolates tabs by sessionKey, inherits tabId, r
     port: 0,
     stateDir,
     appBrainDir: brainDir,
+    lsAddress: null,
+    csrfToken: null,
     pingIntervalMs: 0,
     runnerFactory: ({ conversationId }) => new MockChatRunner({ conversationId }),
   });
@@ -3344,11 +3350,13 @@ test('extension bridge-client honors ~700ms grace period and /health probe after
     export async function detachAllDebuggers() {}
     export async function emergencyStopAll() {}
     export async function executeBrowserTool() { return { data: null, origin: null }; }
+    export async function releaseTabControl() {}
     export async function stopSessionControl() {}
   `);
   const noopTabGroupUrl = transpile(`
     export async function syncManagedGroupsWithSessions() {}
     export async function getManagedGroupsSnapshot() { return []; }
+    export async function unshareTab() {}
   `);
 
   const bridgeClientSrc = await fs.promises.readFile(
@@ -3647,6 +3655,386 @@ test('Bridge Hub avoids color collision with pre-existing Chrome Tab Groups repo
     assert.equal(handoff.sessions[0].sessionKey, 'session:docs');
     assert.equal(handoff.sessions[0].color, 'purple');
     assert.equal(handoff.handoff.agentColor, 'purple');
+
+    spWs.close();
+    extWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('single App agent keeps solo mode across managed_groups_sync, upgrades default->conv cleanly, and avoids ghost handoffs on close/release', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-solo-sync-state-'));
+  const brainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-solo-sync-brain-'));
+  const convId = 'b8ec093e-b696-4b9a-8862-9202d49afdf3';
+  const transcriptDir = path.join(brainDir, convId, '.system_generated', 'logs');
+  fs.mkdirSync(transcriptDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(transcriptDir, 'transcript.jsonl'),
+    `${JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>Check social metrics</USER_REQUEST>' })}\n`,
+    'utf8'
+  );
+
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    appBrainDir: brainDir,
+    lsAddress: null,
+    csrfToken: null,
+    pingIntervalMs: 0,
+    runnerFactory: ({ conversationId }) => new MockChatRunner({ conversationId }),
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: { Origin: VALID_EXT_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const extWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/extension',
+      origin: VALID_EXT_ORIGIN,
+    });
+    extWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(extWs, (m) => m.type === 'auth_ok');
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+
+    const invokeIpcTool = (tool, args) =>
+      fetch(`${baseUrl}/ipc/tool`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Antigravity-Hub-Secret': hub.getHubSecret(),
+        },
+        body: JSON.stringify({ tool, args }),
+      });
+
+    // 1. PreToolUse hook attributes convId, agent opens Tab 1
+    await fetch(`${baseUrl}/ipc/hook-caller`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Antigravity-Hub-Secret': hub.getHubSecret(),
+      },
+      body: JSON.stringify({
+        conversationId: convId,
+        tool: 'browser_open_tab',
+        url: 'https://www.instagram.com/guenolekikabou/',
+        title: 'Social Metrics',
+      }),
+    });
+
+    const p1 = invokeIpcTool('browser_open_tab', {
+      url: 'https://www.instagram.com/guenolekikabou/',
+      active: false,
+    });
+    const req1 = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    assert.equal(req1.session.sessionKey, `conv:${convId}`);
+    assert.equal(req1.session.isSoloDefault, true);
+
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: req1.requestId,
+      ok: true,
+      origin: 'https://www.instagram.com',
+      data: { tabId: 101, url: 'https://www.instagram.com/guenolekikabou/', title: 'Instagram' },
+    });
+    assert.equal((await p1).status, 200);
+    await nextJsonFrame(spWs, (m) => m.type === 'external_handoff');
+
+    // Extension syncs back the real conv:<id> group key -> Hub must stay in solo mode!
+    extWs.sendJson({
+      type: 'managed_groups_sync',
+      groups: [{ groupId: 500, sessionKey: `conv:${convId}`, color: 'blue' }],
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    // 2. Agent opens Tab 2 and Tab 3 in parallel -> both keep same conv:<id> & isSoloDefault: true
+    await fetch(`${baseUrl}/ipc/hook-caller`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Antigravity-Hub-Secret': hub.getHubSecret(),
+      },
+      body: JSON.stringify({
+        conversationId: convId,
+        tool: 'browser_open_tab',
+        url: 'https://www.tiktok.com/@guenolekikabou',
+        title: 'Social Metrics',
+      }),
+    });
+    const p2 = invokeIpcTool('browser_open_tab', {
+      url: 'https://www.tiktok.com/@guenolekikabou',
+      active: false,
+    });
+    const req2 = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    assert.equal(req2.session.sessionKey, `conv:${convId}`);
+    assert.equal(req2.session.isSoloDefault, true);
+
+    await fetch(`${baseUrl}/ipc/hook-caller`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Antigravity-Hub-Secret': hub.getHubSecret(),
+      },
+      body: JSON.stringify({
+        conversationId: convId,
+        tool: 'browser_open_tab',
+        url: 'https://www.youtube.com/@GuenoleKikabou/shorts',
+        title: 'Social Metrics',
+      }),
+    });
+    const p3 = invokeIpcTool('browser_open_tab', {
+      url: 'https://www.youtube.com/@GuenoleKikabou/shorts',
+      active: false,
+    });
+    const req3 = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    assert.equal(req3.session.sessionKey, `conv:${convId}`);
+    assert.equal(req3.session.isSoloDefault, true);
+
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: req2.requestId,
+      ok: true,
+      origin: 'https://www.tiktok.com',
+      data: { tabId: 102, url: 'https://www.tiktok.com/@guenolekikabou', title: 'TikTok' },
+    });
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: req3.requestId,
+      ok: true,
+      origin: 'https://www.youtube.com',
+      data: { tabId: 103, url: 'https://www.youtube.com/@GuenoleKikabou/shorts', title: 'YouTube' },
+    });
+    assert.equal((await p2).status, 200);
+    assert.equal((await p3).status, 200);
+
+    // 3. Closing Tab 1 and releasing Tab 2 (ungroup: true) and closing Tab 3 -> NO ghost handoff!
+    for (const [tool, tabId] of [
+      ['browser_close_tab', 101],
+      ['browser_release_tab', 102],
+      ['browser_close_tab', 103],
+    ]) {
+      const p = invokeIpcTool(tool, { tabId });
+      const req = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+      extWs.sendJson({
+        type: 'tool_response',
+        requestId: req.requestId,
+        ok: true,
+        origin: 'https://example.com',
+        data: tool === 'browser_close_tab' ? { closedTabId: tabId } : { releasedTabId: tabId, ungrouped: true },
+      });
+      assert.equal((await p).status, 200);
+    }
+
+    const dismissed = await nextJsonFrame(
+      spWs,
+      (m) => m.type === 'external_handoff_dismissed' && m.sessionKey === `conv:${convId}`
+    );
+    assert.equal(dismissed.handoffs.length, 0);
+
+    let ghostArrived = false;
+    await Promise.race([
+      nextJsonFrame(spWs, (m) => m.type === 'external_handoff', 150).then(() => {
+        ghostArrived = true;
+      }),
+      new Promise((r) => setTimeout(r, 120)),
+    ]);
+    assert.equal(ghostArrived, false, 'Closing/releasing last tab must not recreate a ghost handoff');
+
+    // 4. Solo 'default' -> 'conv:<id>' upgrade updates chromeManagedGroups and pushes sync_sessions
+    extWs.sendJson({
+      type: 'managed_groups_sync',
+      groups: [{ groupId: 600, sessionKey: 'default', color: 'blue' }],
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    const upgradeOpen = invokeIpcTool('browser_open_tab', {
+      url: 'https://example.com/upgrade',
+      active: false,
+    });
+    const upgradeReq = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+    assert.equal(upgradeReq.session.sessionKey, 'default');
+    extWs.sendJson({
+      type: 'tool_response',
+      requestId: upgradeReq.requestId,
+      ok: true,
+      origin: 'https://example.com',
+      data: { tabId: 201, url: 'https://example.com/upgrade', title: 'Upgrade' },
+    });
+    assert.equal((await upgradeOpen).status, 200);
+
+    const upgradeSync = await nextJsonFrame(extWs, (m) => m.type === 'sync_sessions');
+    assert.equal(upgradeSync.multiAgent, false);
+    assert.equal(upgradeSync.sessions[0].sessionKey, `conv:${convId}`);
+
+    spWs.close();
+    extWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(brainDir, { recursive: true, force: true });
+  }
+});
+
+test('/ipc/session-stop prompts once for leftover background tabs, respects keepOpen/active/request_access, and ungroups shared tabs on completion', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-stop-hook-state-'));
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    pingIntervalMs: 0,
+    runnerFactory: ({ conversationId }) => new MockChatRunner({ conversationId }),
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+  const convAppId = 'conv-app-cleanup-01';
+  const convSidePanelId = 'conv-sidepanel-mock';
+
+  try {
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: { Origin: VALID_EXT_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: hub.getPairingCode() }),
+    });
+    const pairData = await pairRes.json();
+
+    const extWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/extension',
+      origin: VALID_EXT_ORIGIN,
+    });
+    extWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(extWs, (m) => m.type === 'auth_ok');
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+
+    const hubFilePath = path.join(stateDir, 'hub.json');
+    const callToolWithConv = async (convId, tool, args, responseData) => {
+      await fetch(`${baseUrl}/ipc/hook-caller`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Antigravity-Hub-Secret': hub.getHubSecret(),
+        },
+        body: JSON.stringify({ conversationId: convId, tool, ...(args.url ? { url: args.url } : {}), ...(args.tabId ? { tabId: args.tabId } : {}) }),
+      });
+      const p = fetch(`${baseUrl}/ipc/tool`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Antigravity-Hub-Secret': hub.getHubSecret(),
+        },
+        body: JSON.stringify({ tool, args }),
+      });
+      const req = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+      extWs.sendJson({
+        type: 'tool_response',
+        requestId: req.requestId,
+        ok: true,
+        origin: 'https://example.com',
+        data: responseData,
+      });
+      assert.equal((await p).status, 200);
+    };
+
+    // Open 1 background temp tab, 1 active tab, 1 keepOpen tab, 1 grouped-released tab, and 1 user-shared tab
+    await callToolWithConv(convAppId, 'browser_open_tab', { url: 'https://temp.example.com', active: false }, { tabId: 301, url: 'https://temp.example.com', title: 'Temp' });
+    await callToolWithConv(convAppId, 'browser_open_tab', { url: 'https://fg.example.com', active: true }, { tabId: 302, url: 'https://fg.example.com', title: 'Foreground' });
+    await callToolWithConv(convAppId, 'browser_open_tab', { url: 'https://keep.example.com', active: false, keepOpen: true }, { tabId: 303, url: 'https://keep.example.com', title: 'Keep' });
+    await callToolWithConv(convAppId, 'browser_open_tab', { url: 'https://captcha.example.com', active: false }, { tabId: 304, url: 'https://captcha.example.com', title: 'Captcha' });
+    await callToolWithConv(convAppId, 'browser_release_tab', { tabId: 304, ungroup: false }, { releasedTabId: 304, ungrouped: false, url: 'https://captcha.example.com', title: 'Captcha' });
+    await callToolWithConv(convAppId, 'browser_request_access', { reason: 'Inspect active tab' }, { approved: true, tabId: 305, url: 'https://shared.example.com', title: 'Shared' });
+
+    // 1. First Stop (NO_TOOL_CALL, continuationActive: false) -> shouldPromptCleanup lists ONLY tab 301!
+    const stop1 = await notifyBridgeHubSessionStop({
+      hubFilePath,
+      conversationId: convAppId,
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: false,
+      fullyIdle: true,
+    });
+    assert.equal(stop1.shouldPromptCleanup, true);
+    assert.deepEqual(
+      stop1.remainingTempTabs.map((t) => t.tabId),
+      [301]
+    );
+
+    // 2. Second Stop (continuationActive: true) -> never loops; sends session_stop detaching all & ungrouping user-shared 305
+    const stop2 = await notifyBridgeHubSessionStop({
+      hubFilePath,
+      conversationId: convAppId,
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: true,
+      fullyIdle: true,
+    });
+    assert.equal(stop2.shouldPromptCleanup, false);
+    assert.equal(stop2.ungroupedCount, 1);
+
+    const extStopMsg = await nextJsonFrame(extWs, (m) => m.type === 'session_stop');
+    assert.deepEqual(extStopMsg.detachTabIds.sort((a, b) => a - b), [301, 302, 303, 304, 305]);
+    assert.deepEqual(extStopMsg.ungroupTabIds, [305]);
+
+    // 3. Side Panel active conversation preserves user-shared tabs on session_stop
+    spWs.sendJson({ type: 'chat_send', content: 'Side panel turn' });
+    await nextJsonFrame(spWs, (m) => m.type === 'chat_result');
+    await callToolWithConv(convSidePanelId, 'browser_request_access', { reason: 'Side panel tab' }, { approved: true, tabId: 401, url: 'https://sp.example.com', title: 'SP' });
+
+    const stopSp = await notifyBridgeHubSessionStop({
+      hubFilePath,
+      conversationId: convSidePanelId,
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: false,
+      fullyIdle: true,
+    });
+    assert.equal(stopSp.shouldPromptCleanup, false);
+    assert.equal(stopSp.ungroupedCount, 0);
+    const spStopMsg = await nextJsonFrame(extWs, (m) => m.type === 'session_stop');
+    assert.deepEqual(spStopMsg.detachTabIds, [401]);
+    assert.deepEqual(spStopMsg.ungroupTabIds, []);
+
+    // 4. extractBrowserHookCall handles JSON-stringified Arguments & quoted ServerName/ToolName
+    const parsedHook = extractBrowserHookCall({
+      conversationId: convAppId,
+      toolCall: {
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: '"browser-community_mcp"',
+          ToolName: '"browser_open_tab"',
+          Arguments: JSON.stringify({ url: 'https://example.org/test', active: false }),
+        },
+      },
+    });
+    assert.deepEqual(parsedHook, {
+      conversationId: convAppId,
+      tool: 'browser_open_tab',
+      url: 'https://example.org/test',
+      tabId: null,
+    });
 
     spWs.close();
     extWs.close();

@@ -98,9 +98,9 @@ Never pass `--dangerously-skip-permissions`. To allow headless `agy` Side Panel 
 
 ## Included MCP Tools (`browser-community_mcp`)
 
-| Category | Tools (18) |
+| Category | Tools (19) |
 | --- | --- |
-| **Connection & Tabs** | `browser_status`, `browser_list_tabs`, `browser_request_access`, `browser_open_tab`, `browser_close_tab`, `browser_navigate` |
+| **Connection & Tabs** | `browser_status`, `browser_list_tabs`, `browser_request_access`, `browser_open_tab`, `browser_close_tab`, `browser_release_tab`, `browser_navigate` |
 | **Inspection** | `browser_snapshot` (noise-filtered AXTree + `[eN]` refs + `(scrollable)` markers), `browser_screenshot`, `browser_console_logs`, `browser_network_requests`, `browser_evaluate` |
 | **Interaction** | `browser_click` (`ref` or `x, y`), `browser_hover`, `browser_type`, `browser_press_key`, `browser_select`, `browser_scroll` (viewport or `ref` container), `browser_wait` |
 

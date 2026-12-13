@@ -28,6 +28,8 @@ import {
   getSessionTabIds,
   getTabOwner,
   isTabInAntigravityGroup,
+  restoreTabMuteIfExtensionMuted,
+  unshareTab,
 } from './tab-group';
 
 const MAX_LOG_ENTRIES = 200;
@@ -1473,6 +1475,7 @@ export async function executeBrowserTool(
       setTabId(created.id);
       const groupId = await ensureAntigravityTabGroup(created.id, session, {
         assignOwner: true,
+        collapseIfNew: !active,
       });
 
       let loaded = false;
@@ -1528,6 +1531,48 @@ export async function executeBrowserTool(
       clearTabState(tabId);
       targetTabForOverlay = null;
       return { data: { closedTabId: tabId }, origin };
+    }
+
+    if (tool === 'browser_release_tab') {
+      const tab = await assertTabIsolated(tabId, session);
+      let origin: string | null = null;
+      if (tab.url) {
+        try {
+          origin = new URL(tab.url).origin;
+        } catch {
+          origin = null;
+        }
+      }
+      await releaseTabControl(tabId);
+      const shouldUngroup = args.ungroup !== false;
+      const shouldFocus = Boolean(args.focus);
+      const rawReason =
+        typeof args.reason === 'string'
+          ? args.reason.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200)
+          : '';
+      if (shouldFocus) {
+        if (tab.windowId !== undefined) {
+          await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+        }
+        await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+      }
+      if (shouldUngroup) {
+        await unshareTab(tabId);
+      } else if (shouldFocus) {
+        await restoreTabMuteIfExtensionMuted(tabId);
+      }
+      targetTabForOverlay = null;
+      return {
+        data: {
+          releasedTabId: tabId,
+          ungrouped: shouldUngroup,
+          focused: shouldFocus,
+          url: tab.url ?? '',
+          title: tab.title ?? '',
+          ...(rawReason ? { reason: rawReason } : {}),
+        },
+        origin,
+      };
     }
 
     if (tool === 'browser_navigate') {

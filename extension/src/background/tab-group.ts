@@ -6,6 +6,8 @@ import type {
 
 export const TAB_GROUP_TITLE = 'Antigravity';
 const STORAGE_FORMAT_KEY = 'antigravityTabGroupFormat';
+const STORAGE_MUTE_GROUP_TABS_KEY = 'antigravityMuteGroupTabs';
+const STORAGE_COLLAPSE_NEW_GROUPS_KEY = 'antigravityCollapseNewGroups';
 const SESSION_GROUPS_KEY = 'antigravityManagedGroupsV1';
 const SESSION_OWNERS_KEY = 'antigravityTabOwnersV1';
 
@@ -87,15 +89,49 @@ export function pickDistinctGroupColor(
 }
 
 let currentFormat: TabGroupNameFormat = 'antigravity_dot';
+let currentMuteGroupTabs = true;
+let currentCollapseNewGroups = true;
 let stateHydrated = false;
 const managedGroups = new Map<number, ManagedGroupMeta>();
 const tabOwners = new Map<number, TabOwnerMeta>();
+const windowGroupLocks = new Map<number, Promise<void>>();
+let syncGroupsQueue: Promise<void> = Promise.resolve();
+
+async function withWindowGroupLock<T>(
+  windowId: number,
+  fn: () => Promise<T>
+): Promise<T> {
+  const prev = windowGroupLocks.get(windowId) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => current);
+  windowGroupLocks.set(windowId, tail);
+  try {
+    await prev;
+    return await fn();
+  } finally {
+    release();
+    if (windowGroupLocks.get(windowId) === tail) {
+      windowGroupLocks.delete(windowId);
+    }
+  }
+}
 
 export function normalizeTabGroupFormat(raw: unknown): TabGroupNameFormat {
   if (raw === 'agy_dot' || raw === 'label_agy' || raw === 'antigravity_dot') {
     return raw;
   }
   return 'antigravity_dot';
+}
+
+export function normalizeMuteGroupTabs(raw: unknown): boolean {
+  return typeof raw === 'boolean' ? raw : true;
+}
+
+export function normalizeCollapseNewGroups(raw: unknown): boolean {
+  return typeof raw === 'boolean' ? raw : true;
 }
 
 function sanitizeLabel(raw: string | null | undefined): string | null {
@@ -156,9 +192,23 @@ async function hydrateStateOnce(): Promise<void> {
     return;
   }
   try {
-    const localData = await chrome.storage?.local?.get?.(STORAGE_FORMAT_KEY);
+    const localData = await chrome.storage?.local?.get?.([
+      STORAGE_FORMAT_KEY,
+      STORAGE_MUTE_GROUP_TABS_KEY,
+      STORAGE_COLLAPSE_NEW_GROUPS_KEY,
+    ]);
     if (localData && STORAGE_FORMAT_KEY in localData) {
       currentFormat = normalizeTabGroupFormat(localData[STORAGE_FORMAT_KEY]);
+    }
+    if (localData && STORAGE_MUTE_GROUP_TABS_KEY in localData) {
+      currentMuteGroupTabs = normalizeMuteGroupTabs(
+        localData[STORAGE_MUTE_GROUP_TABS_KEY]
+      );
+    }
+    if (localData && STORAGE_COLLAPSE_NEW_GROUPS_KEY in localData) {
+      currentCollapseNewGroups = normalizeCollapseNewGroups(
+        localData[STORAGE_COLLAPSE_NEW_GROUPS_KEY]
+      );
     }
   } catch {
     // Ignore storage unavailability in tests/restricted contexts.
@@ -262,6 +312,92 @@ export async function setTabGroupFormat(
       }
     })
   );
+  return normalized;
+}
+
+/**
+ * Mutes a tab if the user setting is enabled and the tab is not already muted.
+ */
+export async function applyGroupMutePolicy(tabId: number): Promise<void> {
+  await hydrateStateOnce();
+  if (!currentMuteGroupTabs || typeof chrome === 'undefined') {
+    return;
+  }
+  const tab = await chrome.tabs?.get?.(tabId).catch(() => null);
+  if (!tab || tab.mutedInfo?.muted) {
+    return;
+  }
+  await chrome.tabs?.update?.(tabId, { muted: true }).catch(() => {});
+}
+
+/**
+ * Restores audio on a tab only if it was muted by this extension (preserving manual user mutes).
+ */
+export async function restoreTabMuteIfExtensionMuted(tabId: number): Promise<void> {
+  if (typeof chrome === 'undefined') {
+    return;
+  }
+  const tab = await chrome.tabs?.get?.(tabId).catch(() => null);
+  if (!tab?.mutedInfo?.muted || tab.mutedInfo.reason !== 'extension') {
+    return;
+  }
+  const selfId =
+    typeof chrome.runtime?.id === 'string' && chrome.runtime.id.length > 0
+      ? chrome.runtime.id
+      : null;
+  if (selfId && tab.mutedInfo.extensionId && tab.mutedInfo.extensionId !== selfId) {
+    return;
+  }
+  await chrome.tabs?.update?.(tabId, { muted: false }).catch(() => {});
+}
+
+export async function getMuteGroupTabs(): Promise<boolean> {
+  await hydrateStateOnce();
+  return currentMuteGroupTabs;
+}
+
+export async function setMuteGroupTabs(enabled: boolean): Promise<boolean> {
+  await hydrateStateOnce();
+  const normalized = normalizeMuteGroupTabs(enabled);
+  currentMuteGroupTabs = normalized;
+  if (typeof chrome !== 'undefined' && chrome.storage?.local?.set) {
+    await chrome.storage.local
+      .set({ [STORAGE_MUTE_GROUP_TABS_KEY]: normalized })
+      .catch(() => {});
+  }
+  if (typeof chrome !== 'undefined' && typeof chrome.tabs?.query === 'function') {
+    const { tabs } = await getAntigravitySharedTabs().catch(() => ({
+      groups: [],
+      tabs: [],
+    }));
+    await Promise.all(
+      tabs.map((tab) => {
+        if (typeof tab.id !== 'number') {
+          return Promise.resolve();
+        }
+        return normalized
+          ? applyGroupMutePolicy(tab.id)
+          : restoreTabMuteIfExtensionMuted(tab.id);
+      })
+    );
+  }
+  return normalized;
+}
+
+export async function getCollapseNewGroups(): Promise<boolean> {
+  await hydrateStateOnce();
+  return currentCollapseNewGroups;
+}
+
+export async function setCollapseNewGroups(enabled: boolean): Promise<boolean> {
+  await hydrateStateOnce();
+  const normalized = normalizeCollapseNewGroups(enabled);
+  currentCollapseNewGroups = normalized;
+  if (typeof chrome !== 'undefined' && chrome.storage?.local?.set) {
+    await chrome.storage.local
+      .set({ [STORAGE_COLLAPSE_NEW_GROUPS_KEY]: normalized })
+      .catch(() => {});
+  }
   return normalized;
 }
 
@@ -403,78 +539,94 @@ export function getSessionTabIds(sessionKey: string): number[] {
 export async function ensureAntigravityTabGroup(
   tabId: number,
   session?: ToolSessionContext | null,
-  options: { assignOwner?: boolean } = {}
+  options: { assignOwner?: boolean; collapseIfNew?: boolean } = {}
 ): Promise<number> {
   await hydrateStateOnce();
+  await syncGroupsQueue.catch(() => {});
   const tab = await chrome.tabs.get(tabId);
 
-  const isSolo = !session || session.isSoloDefault;
-  const sessionKey = isSolo ? 'default' : session.sessionKey;
-  const label = isSolo ? null : sanitizeLabel(session.label);
-  const desiredColor: AgentTabGroupColor = isSolo
-    ? 'blue'
-    : VALID_COLORS.has(session.color)
-      ? session.color
-      : 'blue';
-  const targetTitle = isSolo
-    ? TAB_GROUP_TITLE
-    : formatAgentTabGroupTitle(label, currentFormat);
+  return withWindowGroupLock(tab.windowId, async () => {
+    const isSolo = !session || session.isSoloDefault;
+    const sessionKey = session?.sessionKey?.trim() || 'default';
+    const label = isSolo ? null : sanitizeLabel(session.label);
+    const desiredColor: AgentTabGroupColor = isSolo
+      ? 'blue'
+      : VALID_COLORS.has(session.color)
+        ? session.color
+        : 'blue';
+    const targetTitle = isSolo
+      ? TAB_GROUP_TITLE
+      : formatAgentTabGroupTitle(label, currentFormat);
 
-  const existing = await findAntigravityGroup(tab.windowId, sessionKey);
-  let groupId: number;
-  let color: AgentTabGroupColor;
+    const existing = await findAntigravityGroup(tab.windowId, sessionKey);
+    let groupId: number;
+    let color: AgentTabGroupColor;
 
-  if (existing) {
-    color =
-      isSolo && VALID_COLORS.has(existing.color as AgentTabGroupColor)
-        ? (existing.color as AgentTabGroupColor)
-        : desiredColor;
-    await chrome.tabs.group({ tabIds: [tabId], groupId: existing.id });
-    groupId = existing.id;
-    if (existing.title !== targetTitle || existing.color !== color) {
-      await chrome.tabGroups
-        ?.update?.(groupId, { title: targetTitle, color })
-        .catch(() => {});
-    }
-  } else {
-    const allManaged = await findAntigravityGroups();
-    const otherColors: AgentTabGroupColor[] = [];
-    for (const g of allManaged) {
-      const meta = managedGroups.get(g.id);
-      const isSameSession = meta
-        ? meta.sessionKey === sessionKey
-        : sessionKey === 'default' && g.title === TAB_GROUP_TITLE;
-      if (isSameSession) {
-        continue;
+    if (existing) {
+      color =
+        isSolo && VALID_COLORS.has(existing.color as AgentTabGroupColor)
+          ? (existing.color as AgentTabGroupColor)
+          : desiredColor;
+      const preserveCollapsed = Boolean(existing.collapsed) && !tab.active;
+      await chrome.tabs.group({ tabIds: [tabId], groupId: existing.id });
+      groupId = existing.id;
+      if (
+        existing.title !== targetTitle ||
+        existing.color !== color ||
+        preserveCollapsed
+      ) {
+        await chrome.tabGroups
+          ?.update?.(groupId, {
+            title: targetTitle,
+            color,
+            ...(preserveCollapsed ? { collapsed: true } : {}),
+          })
+          .catch(() => {});
       }
-      const c = meta?.color ?? g.color;
-      if (VALID_COLORS.has(c as AgentTabGroupColor)) {
-        otherColors.push(c as AgentTabGroupColor);
+    } else {
+      const allManaged = await findAntigravityGroups();
+      const otherColors: AgentTabGroupColor[] = [];
+      for (const g of allManaged) {
+        const meta = managedGroups.get(g.id);
+        const isSameSession = meta
+          ? meta.sessionKey === sessionKey
+          : sessionKey === 'default' && g.title === TAB_GROUP_TITLE;
+        if (isSameSession) {
+          continue;
+        }
+        const c = meta?.color ?? g.color;
+        if (VALID_COLORS.has(c as AgentTabGroupColor)) {
+          otherColors.push(c as AgentTabGroupColor);
+        }
       }
+      color = pickDistinctGroupColor(desiredColor, otherColors);
+      const shouldCollapse =
+        Boolean(options.collapseIfNew) && currentCollapseNewGroups && !tab.active;
+      groupId = await chrome.tabs.group({
+        tabIds: [tabId],
+        createProperties: { windowId: tab.windowId },
+      });
+      await chrome.tabGroups.update(groupId, {
+        title: targetTitle,
+        color,
+        ...(shouldCollapse ? { collapsed: true } : {}),
+      });
     }
-    color = pickDistinctGroupColor(desiredColor, otherColors);
-    groupId = await chrome.tabs.group({
-      tabIds: [tabId],
-      createProperties: { windowId: tab.windowId },
-    });
-    await chrome.tabGroups.update(groupId, {
-      title: targetTitle,
-      color,
-    });
-  }
 
-  managedGroups.set(groupId, { sessionKey, label, color });
-  if (options.assignOwner && session && !isSolo) {
-    tabOwners.set(tabId, { sessionKey: session.sessionKey, label, color });
-  } else if (options.assignOwner && session?.sessionKey) {
-    tabOwners.set(tabId, {
-      sessionKey: session.sessionKey,
-      label,
-      color,
-    });
-  }
-  persistSessionMaps();
-  return groupId;
+    managedGroups.set(groupId, { sessionKey, label, color });
+    if (options.assignOwner && session) {
+      tabOwners.set(tabId, {
+        sessionKey,
+        label,
+        color,
+      });
+    }
+    persistSessionMaps();
+    if (currentMuteGroupTabs && !tab.mutedInfo?.muted) {
+      await chrome.tabs?.update?.(tabId, { muted: true }).catch(() => {});
+    }
+    return groupId;
+  });
 }
 
 /**
@@ -485,63 +637,67 @@ export async function syncManagedGroupsWithSessions(
   sessions: SyncSessionSpec[],
   multiAgent: boolean
 ): Promise<void> {
-  await hydrateStateOnce();
-  if (!Array.isArray(sessions) || sessions.length === 0) {
-    return;
-  }
-
-  const allGroups = await findAntigravityGroups();
-  const groupsById = new Map(allGroups.map((g) => [g.id, g]));
-
-  for (const spec of sessions) {
-    const isSolo = !multiAgent && Boolean(spec.isSoloDefault);
-    const label = isSolo ? null : sanitizeLabel(spec.label);
-    const color: AgentTabGroupColor = isSolo
-      ? 'blue'
-      : VALID_COLORS.has(spec.color)
-        ? spec.color
-        : 'blue';
-    const nextTitle = isSolo
-      ? TAB_GROUP_TITLE
-      : formatAgentTabGroupTitle(label, currentFormat);
-
-    const groupIdsToUpdate = new Set<number>();
-    for (const [gid, meta] of managedGroups.entries()) {
-      if (meta.sessionKey === spec.sessionKey && groupsById.has(gid)) {
-        groupIdsToUpdate.add(gid);
-      }
+  const run = syncGroupsQueue.catch(() => {}).then(async () => {
+    await hydrateStateOnce();
+    if (!Array.isArray(sessions) || sessions.length === 0) {
+      return;
     }
 
-    if (Array.isArray(spec.tabIds)) {
-      for (const tid of spec.tabIds) {
-        tabOwners.set(tid, { sessionKey: spec.sessionKey, label, color });
-        try {
-          const tab = await chrome.tabs.get(tid);
-          if (
-            typeof tab.groupId === 'number' &&
-            tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE &&
-            groupsById.has(tab.groupId)
-          ) {
-            groupIdsToUpdate.add(tab.groupId);
+    const allGroups = await findAntigravityGroups();
+    const groupsById = new Map(allGroups.map((g) => [g.id, g]));
+
+    for (const spec of sessions) {
+      const isSolo = !multiAgent && Boolean(spec.isSoloDefault);
+      const label = isSolo ? null : sanitizeLabel(spec.label);
+      const color: AgentTabGroupColor = isSolo
+        ? 'blue'
+        : VALID_COLORS.has(spec.color)
+          ? spec.color
+          : 'blue';
+      const nextTitle = isSolo
+        ? TAB_GROUP_TITLE
+        : formatAgentTabGroupTitle(label, currentFormat);
+
+      const groupIdsToUpdate = new Set<number>();
+      for (const [gid, meta] of managedGroups.entries()) {
+        if (meta.sessionKey === spec.sessionKey && groupsById.has(gid)) {
+          groupIdsToUpdate.add(gid);
+        }
+      }
+
+      if (Array.isArray(spec.tabIds)) {
+        for (const tid of spec.tabIds) {
+          tabOwners.set(tid, { sessionKey: spec.sessionKey, label, color });
+          try {
+            const tab = await chrome.tabs.get(tid);
+            if (
+              typeof tab.groupId === 'number' &&
+              tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE &&
+              groupsById.has(tab.groupId)
+            ) {
+              groupIdsToUpdate.add(tab.groupId);
+            }
+          } catch {
+            // Ignore closed tabs.
           }
-        } catch {
-          // Ignore closed tabs.
+        }
+      }
+
+      for (const gid of groupIdsToUpdate) {
+        const grp = groupsById.get(gid);
+        managedGroups.set(gid, { sessionKey: spec.sessionKey, label, color });
+        if (grp && (grp.title !== nextTitle || grp.color !== color)) {
+          await chrome.tabGroups
+            ?.update?.(gid, { title: nextTitle, color })
+            .catch(() => {});
         }
       }
     }
 
-    for (const gid of groupIdsToUpdate) {
-      const grp = groupsById.get(gid);
-      managedGroups.set(gid, { sessionKey: spec.sessionKey, label, color });
-      if (grp && (grp.title !== nextTitle || grp.color !== color)) {
-        await chrome.tabGroups
-          ?.update?.(gid, { title: nextTitle, color })
-          .catch(() => {});
-      }
-    }
-  }
-
-  persistSessionMaps();
+    persistSessionMaps();
+  });
+  syncGroupsQueue = run;
+  await run;
 }
 
 /**
@@ -569,6 +725,7 @@ export async function isTabInAntigravityGroup(tabId: number): Promise<boolean> {
  */
 export async function unshareTab(tabId: number): Promise<void> {
   clearTabOwner(tabId);
+  await restoreTabMuteIfExtensionMuted(tabId);
   try {
     await chrome.tabs.ungroup(tabId);
   } catch {
@@ -592,6 +749,7 @@ export async function unshareAllTabs(): Promise<number[]> {
   }
   managedGroups.clear();
   persistSessionMaps();
+  await Promise.all(tabIds.map((id) => restoreTabMuteIfExtensionMuted(id)));
   try {
     await chrome.tabs.ungroup(tabIds as [number, ...number[]]);
   } catch {

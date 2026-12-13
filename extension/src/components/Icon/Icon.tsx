@@ -37,7 +37,11 @@ export type MaterialSymbolName =
   | 'call_split'
   | 'open_in_new'
   | 'warning'
-  | 'check_circle';
+  | 'check_circle'
+  | 'volume_off'
+  | 'volume_up'
+  | 'arrow_back'
+  | 'settings';
 
 export interface IconProps {
   name: MaterialSymbolName;

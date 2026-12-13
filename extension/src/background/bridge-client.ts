@@ -10,12 +10,14 @@ import {
   detachAllDebuggers,
   emergencyStopAll,
   executeBrowserTool,
+  releaseTabControl,
   stopSessionControl,
 } from './cdp-controller';
 import {
   type SyncSessionSpec,
   getManagedGroupsSnapshot,
   syncManagedGroupsWithSessions,
+  unshareTab,
 } from './tab-group';
 
 const HUB_HTTP_URL = 'http://127.0.0.1:18792';
@@ -429,6 +431,30 @@ export async function connectToBridge(
           return;
         }
 
+        if (msg.type === 'session_stop') {
+          const targetSessionKey =
+            typeof msg.sessionKey === 'string' && msg.sessionKey.trim()
+              ? msg.sessionKey.trim()
+              : null;
+          const detachTabIds = Array.isArray(msg.detachTabIds)
+            ? msg.detachTabIds.filter(
+                (id): id is number => typeof id === 'number' && Number.isInteger(id) && id > 0
+              )
+            : [];
+          const ungroupTabIds = Array.isArray(msg.ungroupTabIds)
+            ? msg.ungroupTabIds.filter(
+                (id): id is number => typeof id === 'number' && Number.isInteger(id) && id > 0
+              )
+            : [];
+          clearActiveActionsForSession(targetSessionKey);
+          void Promise.all(detachTabIds.map((id) => releaseTabControl(id)))
+            .then(() => Promise.all(ungroupTabIds.map((id) => unshareTab(id))))
+            .then(() => {
+              void notifyManagedGroupsSync();
+            });
+          return;
+        }
+
         if (msg.type === 'tool_cancel' && typeof msg.requestId === 'string') {
           const reason =
             typeof msg.reason === 'string' && msg.reason.length > 0
@@ -499,7 +525,8 @@ export async function connectToBridge(
               if (
                 tool === 'browser_open_tab' ||
                 tool === 'browser_request_access' ||
-                tool === 'browser_close_tab'
+                tool === 'browser_close_tab' ||
+                tool === 'browser_release_tab'
               ) {
                 void notifyManagedGroupsSync();
               }

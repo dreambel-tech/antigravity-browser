@@ -169,6 +169,22 @@
   &__activity-live {
     display: inline-flex;
     align-items: center;
+    gap: 6px;
+  }
+
+  &__live-loader {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    color: var(--blue-400);
+    flex: none;
+  }
+
+  &__spinner {
+    display: inline-flex;
+    animation: ms-spin 0.85s linear infinite;
   }
 
   &__pending {
@@ -203,19 +219,41 @@
     line-height: 19px;
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
+    max-width: 100%;
     cursor: pointer;
     transition: color var(--dur-micro) var(--ease-standard);
 
     &:hover {
       color: var(--ink-2);
     }
+
+    &--live {
+      gap: 6px;
+    }
+  }
+
+  &__step-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: var(--r-pill);
+    background-color: var(--tonal);
+    color: var(--ink-3);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+    flex: none;
   }
 
   &__chevron {
     display: inline-block;
     font-size: 13px;
     line-height: 1;
+    flex: none;
     transition: transform var(--dur-micro) var(--ease-standard);
 
     &--open {
@@ -231,6 +269,7 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+    animation: ms-drawer-unfold 160ms var(--ease-enter) both;
   }
 
   &__step {
@@ -248,11 +287,18 @@
     &--error {
       color: var(--critical);
     }
+
+    &--stopped {
+      color: var(--ink-3);
+    }
   }
 
   &__step-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     width: 16px;
-    text-align: center;
+    height: 16px;
     font-size: 11px;
     font-weight: 600;
     color: var(--ink-3);
@@ -265,7 +311,6 @@
 
   &__step--running &__step-icon {
     color: var(--blue-400);
-    animation: ms-pulse 1.2s ease-in-out infinite;
   }
 
   &__step--error &__step-icon {
@@ -292,15 +337,20 @@
   }
 }
 
-@keyframes ms-pulse {
-  0%,
-  100% {
-    opacity: 0.4;
-    transform: scale(0.9);
+@keyframes ms-spin {
+  to {
+    transform: rotate(360deg);
   }
-  50% {
+}
+
+@keyframes ms-drawer-unfold {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
     opacity: 1;
-    transform: scale(1.1);
+    transform: translateY(0);
   }
 }
 
@@ -311,7 +361,11 @@
     -webkit-text-fill-color: currentColor;
   }
 
-  .message-stream__step--running .message-stream__step-icon {
+  .message-stream__spinner {
+    animation: none;
+  }
+
+  .message-stream__steps {
     animation: none;
   }
 }
