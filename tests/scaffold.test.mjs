@@ -93,14 +93,14 @@ test('MCP_TOOLS exposes all 19 expected tool schemas and timeout scaling', () =>
   }
 
   const openTabTool = MCP_TOOLS.find((t) => t.name === 'browser_open_tab');
-  assert.ok(openTabTool.inputSchema.properties.active);
+  assert.equal(openTabTool.inputSchema.properties.active, undefined);
   assert.equal(openTabTool.inputSchema.properties.keepOpen?.type, 'boolean');
   assert.ok(openTabTool.inputSchema.properties.windowId);
 
   const releaseTabTool = MCP_TOOLS.find((t) => t.name === 'browser_release_tab');
   assert.deepEqual(releaseTabTool.inputSchema.required, ['tabId']);
   assert.equal(releaseTabTool.inputSchema.properties.ungroup?.type, 'boolean');
-  assert.equal(releaseTabTool.inputSchema.properties.focus?.type, 'boolean');
+  assert.equal(releaseTabTool.inputSchema.properties.focus, undefined);
   assert.equal(releaseTabTool.inputSchema.properties.reason?.type, 'string');
 
   const requestAccessTool = MCP_TOOLS.find(

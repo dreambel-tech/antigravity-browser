@@ -1425,7 +1425,6 @@ export async function executeBrowserTool(
       if (!check.allowed) {
         throw new BrowserControlError('URL_BLOCKED', check.reason);
       }
-      const active = Boolean(args.active);
       const waitForLoad = args.waitForLoad !== false;
       const timeoutMs =
         typeof args.timeoutMs === 'number' && args.timeoutMs >= 500
@@ -1464,7 +1463,7 @@ export async function executeBrowserTool(
         targetWindowId = resolution.windowId;
       }
 
-      const createProps: chrome.tabs.CreateProperties = { url, active };
+      const createProps: chrome.tabs.CreateProperties = { url, active: false };
       if (targetWindowId !== undefined) {
         createProps.windowId = targetWindowId;
       }
@@ -1475,7 +1474,7 @@ export async function executeBrowserTool(
       setTabId(created.id);
       const groupId = await ensureAntigravityTabGroup(created.id, session, {
         assignOwner: true,
-        collapseIfNew: !active,
+        collapseIfNew: true,
       });
 
       let loaded = false;
@@ -1545,20 +1544,13 @@ export async function executeBrowserTool(
       }
       await releaseTabControl(tabId);
       const shouldUngroup = args.ungroup !== false;
-      const shouldFocus = Boolean(args.focus);
       const rawReason =
         typeof args.reason === 'string'
           ? args.reason.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200)
           : '';
-      if (shouldFocus) {
-        if (tab.windowId !== undefined) {
-          await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
-        }
-        await chrome.tabs.update(tabId, { active: true }).catch(() => {});
-      }
       if (shouldUngroup) {
         await unshareTab(tabId);
-      } else if (shouldFocus) {
+      } else {
         await restoreTabMuteIfExtensionMuted(tabId);
       }
       targetTabForOverlay = null;
@@ -1566,7 +1558,6 @@ export async function executeBrowserTool(
         data: {
           releasedTabId: tabId,
           ungrouped: shouldUngroup,
-          focused: shouldFocus,
           url: tab.url ?? '',
           title: tab.title ?? '',
           ...(rawReason ? { reason: rawReason } : {}),

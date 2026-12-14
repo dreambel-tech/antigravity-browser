@@ -3893,7 +3893,7 @@ test('single App agent keeps solo mode across managed_groups_sync, upgrades defa
   }
 });
 
-test('/ipc/session-stop prompts once for leftover background tabs, respects keepOpen/active/request_access, and ungroups shared tabs on completion', async () => {
+test('/ipc/session-stop prompts once for leftover background tabs, respects keepOpen/release/request_access, and ungroups shared tabs on completion', async () => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-stop-hook-state-'));
   const hub = createBridgeHubServer({
     host: '127.0.0.1',
@@ -3962,15 +3962,15 @@ test('/ipc/session-stop prompts once for leftover background tabs, respects keep
       assert.equal((await p).status, 200);
     };
 
-    // Open 1 background temp tab, 1 active tab, 1 keepOpen tab, 1 grouped-released tab, and 1 user-shared tab
-    await callToolWithConv(convAppId, 'browser_open_tab', { url: 'https://temp.example.com', active: false }, { tabId: 301, url: 'https://temp.example.com', title: 'Temp' });
-    await callToolWithConv(convAppId, 'browser_open_tab', { url: 'https://fg.example.com', active: true }, { tabId: 302, url: 'https://fg.example.com', title: 'Foreground' });
-    await callToolWithConv(convAppId, 'browser_open_tab', { url: 'https://keep.example.com', active: false, keepOpen: true }, { tabId: 303, url: 'https://keep.example.com', title: 'Keep' });
-    await callToolWithConv(convAppId, 'browser_open_tab', { url: 'https://captcha.example.com', active: false }, { tabId: 304, url: 'https://captcha.example.com', title: 'Captcha' });
+    // Open 1 temp tab, 1 legacy-active temp tab (ignored -> still temp), 1 keepOpen tab, 1 grouped-released tab, and 1 user-shared tab
+    await callToolWithConv(convAppId, 'browser_open_tab', { url: 'https://temp.example.com' }, { tabId: 301, url: 'https://temp.example.com', title: 'Temp' });
+    await callToolWithConv(convAppId, 'browser_open_tab', { url: 'https://fg.example.com', active: true }, { tabId: 302, url: 'https://fg.example.com', title: 'Legacy Active' });
+    await callToolWithConv(convAppId, 'browser_open_tab', { url: 'https://keep.example.com', keepOpen: true }, { tabId: 303, url: 'https://keep.example.com', title: 'Keep' });
+    await callToolWithConv(convAppId, 'browser_open_tab', { url: 'https://captcha.example.com' }, { tabId: 304, url: 'https://captcha.example.com', title: 'Captcha' });
     await callToolWithConv(convAppId, 'browser_release_tab', { tabId: 304, ungroup: false }, { releasedTabId: 304, ungrouped: false, url: 'https://captcha.example.com', title: 'Captcha' });
     await callToolWithConv(convAppId, 'browser_request_access', { reason: 'Inspect active tab' }, { approved: true, tabId: 305, url: 'https://shared.example.com', title: 'Shared' });
 
-    // 1. First Stop (NO_TOOL_CALL, continuationActive: false) -> shouldPromptCleanup lists ONLY tab 301!
+    // 1. First Stop (NO_TOOL_CALL, continuationActive: false) -> shouldPromptCleanup lists temp tabs 301 and 302 (legacy active no longer implies keepOpen)
     const stop1 = await notifyBridgeHubSessionStop({
       hubFilePath,
       conversationId: convAppId,
@@ -3980,8 +3980,8 @@ test('/ipc/session-stop prompts once for leftover background tabs, respects keep
     });
     assert.equal(stop1.shouldPromptCleanup, true);
     assert.deepEqual(
-      stop1.remainingTempTabs.map((t) => t.tabId),
-      [301]
+      stop1.remainingTempTabs.map((t) => t.tabId).sort((a, b) => a - b),
+      [301, 302]
     );
 
     // 2. Second Stop (continuationActive: true) -> never loops; sends session_stop detaching all & ungrouping user-shared 305

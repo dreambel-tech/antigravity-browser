@@ -1880,9 +1880,7 @@ export function createBridgeHubServer({
             returnedTabId !== null
           ) {
             const openedByAgent = tool === 'browser_open_tab';
-            const keepOpen = openedByAgent
-              ? Boolean(args?.active || args?.keepOpen)
-              : true;
+            const keepOpen = openedByAgent ? Boolean(args?.keepOpen) : true;
             tabOwners.set(returnedTabId, {
               sessionKey: activeSession.sessionKey,
               callerConversationId,
