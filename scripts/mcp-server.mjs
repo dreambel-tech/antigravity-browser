@@ -21,6 +21,8 @@ import {
   SERVER_INFO,
   getHubStatePath,
   isUrlAllowed,
+  releasePluginDirCwd,
+  resolveSafeProcessCwd,
   wrapUntrustedPageContent,
 } from './shared/constants.mjs';
 import { extractCallerSessionHints } from './shared/sessions.mjs';
@@ -36,6 +38,7 @@ const UNTRUSTED_CONTENT_TOOLS = new Set([
 ]);
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = path.resolve(SCRIPT_DIR, '..');
 
 /**
  * Reads `hub.json` from `stateDir` if present and valid.
@@ -125,6 +128,7 @@ export async function ensureBridgeHub({
 
   const hubScriptPath = path.join(SCRIPT_DIR, 'bridge-hub.mjs');
   const child = spawn(process.execPath, [hubScriptPath], {
+    cwd: resolveSafeProcessCwd(process.cwd(), PLUGIN_ROOT),
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
@@ -569,6 +573,7 @@ const isMain =
     fileURLToPath(import.meta.url).toLowerCase();
 
 if (isMain) {
+  releasePluginDirCwd(PLUGIN_ROOT);
   const envPort = Number.parseInt(process.env.ANTIGRAVITY_BROWSER_PORT ?? '', 10);
   const hubPort = Number.isInteger(envPort) && envPort > 0 ? envPort : DEFAULT_HUB_PORT;
   const stateDir =

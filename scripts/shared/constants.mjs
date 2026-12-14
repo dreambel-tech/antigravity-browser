@@ -48,6 +48,77 @@ export function getHubStatePath() {
 }
 
 /**
+ * Returns true when `candidatePath` is equal to or nested inside `rootDir`.
+ *
+ * @param {string} candidatePath
+ * @param {string} rootDir
+ * @param {NodeJS.Platform} [platform]
+ * @returns {boolean}
+ */
+export function isPathInsideDir(candidatePath, rootDir, platform = process.platform) {
+  if (!candidatePath || !rootDir) {
+    return false;
+  }
+  const resolvedCandidate = path.resolve(candidatePath);
+  const resolvedRoot = path.resolve(rootDir);
+  const normCandidate =
+    platform === 'win32' ? resolvedCandidate.toLowerCase() : resolvedCandidate;
+  const normRoot = platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
+  const rel = path.relative(normRoot, normCandidate);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * Resolves a safe working directory outside `pluginRoot` so long-lived Node
+ * processes (MCP server, Bridge Hub, warm `agy` runner) do not hold Windows
+ * directory locks that block `agy plugin install` upgrades.
+ *
+ * @param {string} currentCwd
+ * @param {string} pluginRoot
+ * @param {string} [fallbackDir]
+ * @param {NodeJS.Platform} [platform]
+ * @returns {string}
+ */
+export function resolveSafeProcessCwd(
+  currentCwd,
+  pluginRoot,
+  fallbackDir = os.homedir(),
+  platform = process.platform
+) {
+  if (isPathInsideDir(currentCwd, pluginRoot, platform)) {
+    return fallbackDir || os.tmpdir();
+  }
+  return currentCwd;
+}
+
+/**
+ * Changes the current process working directory out of `pluginRoot` when
+ * launched inside the installed plugin directory.
+ *
+ * @param {string} pluginRoot
+ * @param {string} [fallbackDir]
+ * @returns {string}
+ */
+export function releasePluginDirCwd(pluginRoot, fallbackDir = os.homedir()) {
+  let current = '';
+  try {
+    current = process.cwd();
+  } catch {
+    return fallbackDir || os.tmpdir();
+  }
+  const safe = resolveSafeProcessCwd(current, pluginRoot, fallbackDir);
+  if (safe !== current) {
+    try {
+      process.chdir(safe);
+      return safe;
+    } catch {
+      // Keep original CWD if fallback directory is inaccessible.
+    }
+  }
+  return current;
+}
+
+/**
  * Validates whether a target URL uses an allowed HTTP(S) scheme and is not on
  * a blocked scheme or protected domain.
  *

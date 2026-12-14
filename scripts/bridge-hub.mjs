@@ -27,6 +27,8 @@ import {
   DEFAULT_HUB_PORT,
   SERVER_INFO,
   getHubStatePath,
+  releasePluginDirCwd,
+  resolveSafeProcessCwd,
 } from './shared/constants.mjs';
 import {
   AGENT_TAB_GROUP_COLORS,
@@ -275,7 +277,10 @@ export function createBridgeHubServer({
     new AgySessionRunner({ conversationId, model, cwd }),
   listModelsFn = () => listAvailableModels(),
   appBrainDir,
-  workspaceCwd = process.cwd(),
+  workspaceCwd = resolveSafeProcessCwd(
+    process.cwd(),
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  ),
   lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || null,
   csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || null,
   fetchImpl = globalThis.fetch,
@@ -3006,12 +3011,16 @@ export function createBridgeHubServer({
   };
 }
 
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = path.resolve(SCRIPT_DIR, '..');
+
 const isMain =
   Boolean(process.argv[1]) &&
   path.resolve(process.argv[1]).toLowerCase() ===
     fileURLToPath(import.meta.url).toLowerCase();
 
 if (isMain) {
+  releasePluginDirCwd(PLUGIN_ROOT);
   const envPort = Number.parseInt(process.env.ANTIGRAVITY_BROWSER_PORT ?? '', 10);
   const port = Number.isInteger(envPort) && envPort >= 0 ? envPort : DEFAULT_HUB_PORT;
   const stateDir =
@@ -3033,6 +3042,7 @@ if (isMain) {
       }
       const scriptPath = fileURLToPath(import.meta.url);
       const child = spawn(process.execPath, [scriptPath], {
+        cwd: resolveSafeProcessCwd(process.cwd(), PLUGIN_ROOT),
         detached: true,
         stdio: 'ignore',
         windowsHide: true,

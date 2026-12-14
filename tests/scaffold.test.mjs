@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { buildAgyArgs, formatUserTurnMessage } from '../scripts/agy-runner.mjs';
 import { createBridgeHubServer } from '../scripts/bridge-hub.mjs';
@@ -12,7 +13,9 @@ import {
   handleRpcMessage,
 } from '../scripts/mcp-server.mjs';
 import {
+  isPathInsideDir,
   isUrlAllowed,
+  resolveSafeProcessCwd,
   wrapUntrustedPageContent,
 } from '../scripts/shared/constants.mjs';
 import {
@@ -381,4 +384,89 @@ test('createZipBuffer emits valid PKZIP entries with forward slashes and CRC-32'
   assert.ok(zip.includes(Buffer.from('assets/sub.txt', 'utf8')));
   assert.equal(zip.includes(Buffer.from('assets\\sub.txt', 'utf8')), false);
   assert.equal(computeCrc32(Buffer.from('123456789', 'utf8')), 0xcbf43926);
+});
+
+test('resolveSafeProcessCwd and releasePluginDirCwd avoid holding plugin directory locks during upgrades', async () => {
+  const pluginRoot = path.join(os.tmpdir(), 'fake-plugin-root');
+  const nestedScripts = path.join(pluginRoot, 'scripts');
+  const externalWorkspace = path.join(os.tmpdir(), 'user-workspace');
+  const fallbackDir = os.homedir();
+
+  assert.equal(isPathInsideDir(pluginRoot, pluginRoot), true);
+  assert.equal(isPathInsideDir(nestedScripts, pluginRoot), true);
+  assert.equal(isPathInsideDir(externalWorkspace, pluginRoot), false);
+  assert.equal(isPathInsideDir(`${pluginRoot}-other`, pluginRoot), false);
+
+  assert.equal(resolveSafeProcessCwd(pluginRoot, pluginRoot, fallbackDir), fallbackDir);
+  assert.equal(resolveSafeProcessCwd(nestedScripts, pluginRoot, fallbackDir), fallbackDir);
+  assert.equal(
+    resolveSafeProcessCwd(externalWorkspace, pluginRoot, fallbackDir),
+    externalWorkspace
+  );
+
+  // Real child-process check: launching Node inside a temp plugin dir and calling
+  // releasePluginDirCwd lets fs.renameSync succeed while the process stays alive.
+  const scratchBase = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cwd-lock-'));
+  const tempPluginDir = path.join(scratchBase, 'browser-community');
+  const renamedDir = path.join(scratchBase, 'previous');
+  fs.mkdirSync(tempPluginDir, { recursive: true });
+  const constantsUrl = pathToFileURL(
+    path.join(ROOT_DIR, 'scripts', 'shared', 'constants.mjs')
+  ).href;
+
+  const child = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import { releasePluginDirCwd } from ${JSON.stringify(constantsUrl)};` +
+        `const next = releasePluginDirCwd(${JSON.stringify(tempPluginDir)});` +
+        `process.stdout.write(next + "\\n");` +
+        `setInterval(() => {}, 10000);`,
+    ],
+    {
+      cwd: tempPluginDir,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    }
+  );
+
+  try {
+    const reportedCwd = await new Promise((resolve, reject) => {
+      let stdout = '';
+      let stderr = '';
+      const timer = setTimeout(() => {
+        reject(new Error(`Timed out waiting for child ready (stderr=${stderr})`));
+      }, 5000);
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk.toString('utf8');
+        if (stdout.includes('\n')) {
+          clearTimeout(timer);
+          resolve(stdout.trim());
+        }
+      });
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString('utf8');
+      });
+      child.once('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.once('exit', (code) => {
+        if (!stdout.includes('\n')) {
+          clearTimeout(timer);
+          reject(new Error(`Child exited early (${code}): ${stderr}`));
+        }
+      });
+    });
+
+    assert.equal(isPathInsideDir(reportedCwd, tempPluginDir), false);
+    fs.renameSync(tempPluginDir, renamedDir);
+    assert.equal(fs.existsSync(renamedDir), true);
+    assert.equal(fs.existsSync(tempPluginDir), false);
+  } finally {
+    child.kill();
+    await new Promise((resolve) => child.once('exit', resolve));
+    fs.rmSync(scratchBase, { recursive: true, force: true });
+  }
 });
