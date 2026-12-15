@@ -13,7 +13,7 @@ export const PROTOCOL_VERSION = '2024-11-05';
 
 export const SERVER_INFO = {
   name: 'browser-community',
-  version: '0.3.1',
+  version: '0.3.2',
 };
 
 export const BLOCKED_SCHEMES = new Set([

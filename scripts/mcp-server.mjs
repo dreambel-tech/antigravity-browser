@@ -29,6 +29,12 @@ import { extractCallerSessionHints } from './shared/sessions.mjs';
 import { MCP_TOOLS, TOOL_NAMES } from './shared/tools.mjs';
 
 const DEFAULT_SHIM_INSTANCE_ID = crypto.randomUUID();
+const HUB_HEALTH_CACHE_TTL_MS = 10_000;
+
+/** @type {Map<string, { hubUrl: string, hubSecret: string, checkedAt: number }>} */
+const healthyHubCache = new Map();
+/** @type {Map<string, Promise<void>>} */
+const rpcTabQueues = new Map();
 
 const UNTRUSTED_CONTENT_TOOLS = new Set([
   'browser_snapshot',
@@ -208,6 +214,63 @@ async function callHubIpc(
   return { status: response.status, body: parsed };
 }
 
+function getHubCacheKey(hubHost, hubPort, stateDir) {
+  return `${hubHost}:${hubPort}:${stateDir}`;
+}
+
+async function resolveHubForToolCall({
+  hubHost,
+  hubPort,
+  stateDir,
+  autoSpawn,
+  bypassCache = false,
+}) {
+  const key = getHubCacheKey(hubHost, hubPort, stateDir);
+  if (!bypassCache) {
+    const cached = healthyHubCache.get(key);
+    if (cached && Date.now() - cached.checkedAt < HUB_HEALTH_CACHE_TTL_MS) {
+      return {
+        reachable: true,
+        hubUrl: cached.hubUrl,
+        hubSecret: cached.hubSecret,
+      };
+    }
+  }
+  const hub = await ensureBridgeHub({ hubHost, hubPort, stateDir, autoSpawn });
+  if (hub.reachable && hub.hubSecret) {
+    healthyHubCache.set(key, {
+      hubUrl: hub.hubUrl,
+      hubSecret: hub.hubSecret,
+      checkedAt: Date.now(),
+    });
+  } else {
+    healthyHubCache.delete(key);
+  }
+  return hub;
+}
+
+async function runWithTabRpcOrder(queueKey, fn) {
+  if (!queueKey) {
+    return fn();
+  }
+  const prev = rpcTabQueues.get(queueKey) ?? Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate);
+  rpcTabQueues.set(queueKey, tail);
+  try {
+    await prev;
+    return await fn();
+  } finally {
+    release();
+    if (rpcTabQueues.get(queueKey) === tail) {
+      rpcTabQueues.delete(queueKey);
+    }
+  }
+}
+
 /**
  * Handles a single JSON-RPC 2.0 request/notification message.
  * @param {Record<string, unknown>} message
@@ -302,96 +365,109 @@ export async function handleRpcMessage(message, context) {
         }
       }
 
-      const hub = await ensureBridgeHub({ hubHost, hubPort, stateDir, autoSpawn });
+      const tabQueueKey =
+        typeof toolArgs.tabId === 'number' &&
+        Number.isInteger(toolArgs.tabId) &&
+        toolArgs.tabId > 0
+          ? `${hubHost}:${hubPort}:${toolArgs.tabId}`
+          : null;
 
-      if (toolName === 'browser_status') {
-        if (!hub.reachable) {
+      await runWithTabRpcOrder(tabQueueKey, async () => {
+        const hub = await resolveHubForToolCall({
+          hubHost,
+          hubPort,
+          stateDir,
+          autoSpawn,
+          bypassCache: toolName === 'browser_status',
+        });
+
+        if (toolName === 'browser_status') {
+          if (!hub.reachable) {
+            send({
+              jsonrpc: '2.0',
+              id,
+              result: buildToolResult(
+                {
+                  bridgeReachable: false,
+                  extensionConnected: false,
+                  paired: false,
+                  hubUrl: hub.hubUrl,
+                  error: hub.error,
+                },
+                false
+              ),
+            });
+            return;
+          }
+
+          if (!hub.hubSecret) {
+            send({
+              jsonrpc: '2.0',
+              id,
+              result: buildToolResult(
+                {
+                  bridgeReachable: true,
+                  extensionConnected: Boolean(hub.health?.extensionConnected),
+                  paired: Boolean(hub.health?.paired),
+                  hubUrl: hub.hubUrl,
+                },
+                false
+              ),
+            });
+            return;
+          }
+
+          const ipc = await callHubIpc(hub.hubUrl, hub.hubSecret, '/ipc/status');
+          const statusPayload = {
+            bridgeReachable: true,
+            extensionConnected: Boolean(ipc.body?.extensionConnected),
+            paired: Boolean(ipc.body?.paired),
+            extensionId: ipc.body?.extensionId ?? null,
+            pairingCode: ipc.body?.pairingCode ?? null,
+            hubUrl: hub.hubUrl,
+            nextStep: !ipc.body?.paired
+              ? 'Enter this 6-character pairingCode inside the Antigravity Browser Chromium extension Side Panel to pair.'
+              : !ipc.body?.extensionConnected
+                ? 'Open Chromium with the Antigravity Browser extension enabled so it connects to the local hub.'
+                : 'Ready. Open a tab with browser_open_tab or ask to share the active tab with browser_request_access.',
+          };
+
+          send({
+            jsonrpc: '2.0',
+            id,
+            result: buildToolResult(statusPayload, false),
+          });
+          return;
+        }
+
+        if (!hub.reachable || !hub.hubSecret) {
           send({
             jsonrpc: '2.0',
             id,
             result: buildToolResult(
               {
-                bridgeReachable: false,
-                extensionConnected: false,
-                paired: false,
-                hubUrl: hub.hubUrl,
-                error: hub.error,
+                error: 'BRIDGE_UNAVAILABLE',
+                tool: toolName,
+                message:
+                  hub.error ??
+                  'Bridge Hub is unavailable or missing hubSecret. Run browser_status first.',
               },
-              false
+              true
             ),
           });
           return;
         }
 
-        if (!hub.hubSecret) {
-          send({
-            jsonrpc: '2.0',
-            id,
-            result: buildToolResult(
-              {
-                bridgeReachable: true,
-                extensionConnected: Boolean(hub.health?.extensionConnected),
-                paired: Boolean(hub.health?.paired),
-                hubUrl: hub.hubUrl,
-              },
-              false
-            ),
-          });
-          return;
-        }
-
-        const ipc = await callHubIpc(hub.hubUrl, hub.hubSecret, '/ipc/status');
-        const statusPayload = {
-          bridgeReachable: true,
-          extensionConnected: Boolean(ipc.body?.extensionConnected),
-          paired: Boolean(ipc.body?.paired),
-          extensionId: ipc.body?.extensionId ?? null,
-          pairingCode: ipc.body?.pairingCode ?? null,
-          hubUrl: hub.hubUrl,
-          nextStep: !ipc.body?.paired
-            ? 'Enter this 6-character pairingCode inside the Antigravity Browser Chromium extension Side Panel to pair.'
-            : !ipc.body?.extensionConnected
-              ? 'Open Chromium with the Antigravity Browser extension enabled so it connects to the local hub.'
-              : 'Ready. Open a tab with browser_open_tab or ask to share the active tab with browser_request_access.',
-        };
-
-        send({
-          jsonrpc: '2.0',
-          id,
-          result: buildToolResult(statusPayload, false),
+        const bridgeTimeoutMs = computeToolBridgeTimeoutMs(toolName, toolArgs);
+        const sessionHints = extractCallerSessionHints({
+          params,
+          toolArgs,
+          context,
+          env: process.env,
+          defaultShimId: DEFAULT_SHIM_INSTANCE_ID,
         });
-        return;
-      }
-
-      if (!hub.reachable || !hub.hubSecret) {
-        send({
-          jsonrpc: '2.0',
-          id,
-          result: buildToolResult(
-            {
-              error: 'BRIDGE_UNAVAILABLE',
-              tool: toolName,
-              message:
-                hub.error ??
-                'Bridge Hub is unavailable or missing hubSecret. Run browser_status first.',
-            },
-            true
-          ),
-        });
-        return;
-      }
-
-      const bridgeTimeoutMs = computeToolBridgeTimeoutMs(toolName, toolArgs);
-      const sessionHints = extractCallerSessionHints({
-        params,
-        toolArgs,
-        context,
-        env: process.env,
-        defaultShimId: DEFAULT_SHIM_INSTANCE_ID,
-      });
-      const ipc = await callHubIpc(hub.hubUrl, hub.hubSecret, '/ipc/tool', {
-        method: 'POST',
-        body: {
+        const hubKey = getHubCacheKey(hubHost, hubPort, stateDir);
+        const ipcBody = {
           tool: toolName,
           args: toolArgs,
           timeoutMs: bridgeTimeoutMs,
@@ -413,98 +489,130 @@ export async function handleRpcMessage(message, context) {
           ...(sessionHints.callerSource
             ? { callerSource: sessionHints.callerSource }
             : {}),
-        },
-        timeoutMs: bridgeTimeoutMs + 5_000,
-      });
+        };
+        let ipc;
+        try {
+          ipc = await callHubIpc(hub.hubUrl, hub.hubSecret, '/ipc/tool', {
+            method: 'POST',
+            body: ipcBody,
+            timeoutMs: bridgeTimeoutMs + 5_000,
+          });
+        } catch (err) {
+          healthyHubCache.delete(hubKey);
+          const refreshed = await resolveHubForToolCall({
+            hubHost,
+            hubPort,
+            stateDir,
+            autoSpawn,
+            bypassCache: true,
+          });
+          if (!refreshed.reachable || !refreshed.hubSecret) {
+            throw err;
+          }
+          ipc = await callHubIpc(refreshed.hubUrl, refreshed.hubSecret, '/ipc/tool', {
+            method: 'POST',
+            body: ipcBody,
+            timeoutMs: bridgeTimeoutMs + 5_000,
+          });
+        }
 
-      if (!ipc.body?.ok) {
-        send({
-          jsonrpc: '2.0',
-          id,
-          result: buildToolResult(
-            {
-              error: ipc.body?.error ?? 'TOOL_EXECUTION_FAILED',
-              tool: toolName,
-              message:
-                ipc.body?.message ??
-                'Tool execution failed in the Chromium extension.',
+        if (!ipc.body?.ok) {
+          if (ipc.status === 401 || ipc.status >= 500) {
+            healthyHubCache.delete(hubKey);
+          }
+          send({
+            jsonrpc: '2.0',
+            id,
+            result: buildToolResult(
+              {
+                error: ipc.body?.error ?? 'TOOL_EXECUTION_FAILED',
+                tool: toolName,
+                message:
+                  ipc.body?.message ??
+                  'Tool execution failed in the Chromium extension.',
+              },
+              true
+            ),
+          });
+          return;
+        }
+
+        const data = ipc.body.data;
+        const origin = ipc.body.origin ?? data?.origin ?? 'unknown';
+
+        if (
+          toolName === 'browser_screenshot' &&
+          data &&
+          typeof data.base64Png === 'string' &&
+          data.base64Png.length > 0
+        ) {
+          send({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [
+                {
+                  type: 'image',
+                  data: data.base64Png,
+                  mimeType: 'image/png',
+                },
+                {
+                  type: 'text',
+                  text: JSON.stringify(
+                    {
+                      tabId: data.tabId,
+                      origin,
+                      fullPage: Boolean(data.fullPage),
+                      ...(typeof data.viewportWidth === 'number'
+                        ? { viewportWidth: data.viewportWidth }
+                        : {}),
+                      ...(typeof data.viewportHeight === 'number'
+                        ? { viewportHeight: data.viewportHeight }
+                        : {}),
+                      ...(typeof data.devicePixelRatio === 'number'
+                        ? { devicePixelRatio: data.devicePixelRatio }
+                        : {}),
+                      ...(typeof data.imageWidth === 'number'
+                        ? { imageWidth: data.imageWidth }
+                        : {}),
+                      ...(typeof data.imageHeight === 'number'
+                        ? { imageHeight: data.imageHeight }
+                        : {}),
+                    },
+                    null,
+                    2
+                  ),
+                },
+              ],
             },
-            true
-          ),
-        });
-        return;
-      }
+          });
+          return;
+        }
 
-      const data = ipc.body.data;
-      const origin = ipc.body.origin ?? data?.origin ?? 'unknown';
+        const hasUntrustedSnapshot =
+          Boolean(data) &&
+          typeof data === 'object' &&
+          typeof data.snapshot === 'string';
 
-      if (
-        toolName === 'browser_screenshot' &&
-        data &&
-        typeof data.base64Png === 'string' &&
-        data.base64Png.length > 0
-      ) {
+        if (UNTRUSTED_CONTENT_TOOLS.has(toolName) || hasUntrustedSnapshot) {
+          const serialized =
+            typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+          send({
+            jsonrpc: '2.0',
+            id,
+            result: buildToolResult(
+              wrapUntrustedPageContent(origin, serialized),
+              false
+            ),
+          });
+          return;
+        }
+
         send({
           jsonrpc: '2.0',
           id,
-          result: {
-            content: [
-              {
-                type: 'image',
-                data: data.base64Png,
-                mimeType: 'image/png',
-              },
-              {
-                type: 'text',
-                text: JSON.stringify(
-                  {
-                    tabId: data.tabId,
-                    origin,
-                    fullPage: Boolean(data.fullPage),
-                    ...(typeof data.viewportWidth === 'number'
-                      ? { viewportWidth: data.viewportWidth }
-                      : {}),
-                    ...(typeof data.viewportHeight === 'number'
-                      ? { viewportHeight: data.viewportHeight }
-                      : {}),
-                    ...(typeof data.devicePixelRatio === 'number'
-                      ? { devicePixelRatio: data.devicePixelRatio }
-                      : {}),
-                    ...(typeof data.imageWidth === 'number'
-                      ? { imageWidth: data.imageWidth }
-                      : {}),
-                    ...(typeof data.imageHeight === 'number'
-                      ? { imageHeight: data.imageHeight }
-                      : {}),
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-          },
+          result: buildToolResult(data, false),
         });
-        return;
-      }
-
-      if (UNTRUSTED_CONTENT_TOOLS.has(toolName)) {
-        const serialized =
-          typeof data === 'string' ? data : JSON.stringify(data, null, 2);
-        send({
-          jsonrpc: '2.0',
-          id,
-          result: buildToolResult(
-            wrapUntrustedPageContent(origin, serialized),
-            false
-          ),
-        });
-        return;
-      }
-
-      send({
-        jsonrpc: '2.0',
-        id,
-        result: buildToolResult(data, false),
       });
       return;
     }

@@ -1255,11 +1255,15 @@ async function handleUnshareTab(tabId?: number): Promise<ExtensionStatus> {
   return getExtensionStatus();
 }
 
-async function handleUnshareAllTabs(): Promise<ExtensionStatus> {
-  const ungroupedIds = await unshareAllTabs();
+async function handleUnshareAllTabs(
+  options: { preserveOwnedTabs?: boolean } = {}
+): Promise<ExtensionStatus> {
+  const ungroupedIds = await unshareAllTabs(options);
   await Promise.all(ungroupedIds.map((id) => releaseTabControl(id)));
-  notifyTabsUnshared(ungroupedIds);
-  void notifyManagedGroupsSync();
+  if (ungroupedIds.length > 0) {
+    notifyTabsUnshared(ungroupedIds);
+    void notifyManagedGroupsSync();
+  }
   return getExtensionStatus();
 }
 
@@ -1508,7 +1512,7 @@ chrome.runtime.onConnect.addListener((port) => {
       }
       void hasOpenSidePanelContext().then((stillOpen) => {
         if (!stillOpen && activeSidePanelPorts.size === 0) {
-          void handleUnshareAllTabs();
+          void handleUnshareAllTabs({ preserveOwnedTabs: true });
           void disableAllSelectionTracking();
         }
       });

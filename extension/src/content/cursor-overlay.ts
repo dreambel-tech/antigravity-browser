@@ -536,7 +536,8 @@ export function moveAgentCursor(
   action: 'click' | 'focus' | 'hover',
   rawX: number,
   rawY: number,
-  theme?: OverlayThemeOptions
+  theme?: OverlayThemeOptions,
+  options?: { instant?: boolean }
 ): number {
   if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
     return 0;
@@ -621,14 +622,21 @@ export function moveAgentCursor(
     return 0;
   }
 
-  if (reducedMotion || distance < 3) {
+  if (options?.instant) {
+    state.visible = true;
+    state.cursorEl.classList.add('en-cursor--visible');
     finalizeArrival();
-    return action === 'click' ? 120 : 60;
+    return 0;
   }
 
-  // Readable, calm glide duration: fast enough to feel snappy, slow enough for the eye to follow.
+  if (reducedMotion || distance < 3) {
+    finalizeArrival();
+    return action === 'click' ? 50 : 30;
+  }
+
+  // Snappy, readable glide: easy for the eye to follow without sluggish click latency.
   const durationMs = Math.round(
-    Math.min(760, Math.max(380, distance * 0.56))
+    Math.min(260, Math.max(140, distance * 0.24))
   );
 
   // Subtle organic curve perpendicular to the vector so motion feels natural.
@@ -661,7 +669,7 @@ export function moveAgentCursor(
   };
 
   state.animFrame = requestAnimationFrame(step);
-  return durationMs + (action === 'click' ? 75 : 30);
+  return durationMs + (action === 'click' ? 35 : 15);
 }
 
 export function unmountOverlay(): void {

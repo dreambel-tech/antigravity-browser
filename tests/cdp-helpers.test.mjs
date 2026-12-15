@@ -423,3 +423,104 @@ test('clampPointToViewportRect, canScrollContainerInDirection, and summarizeScro
     atRight: true,
   });
 });
+
+test('hasPointShifted and computeClickSamplePoints detect infobar layout shifts and produce safe probe points', async () => {
+  const { hasPointShifted, computeClickSamplePoints } = await loadCdpHelpers();
+
+  // Exact 28px vertical shift observed when Chrome's 56px debugging infobar resizes a centered page
+  assert.equal(hasPointShifted({ x: 659, y: 454 }, { x: 659, y: 426 }), true);
+  assert.equal(hasPointShifted({ x: 659, y: 426 }, { x: 660, y: 427 }), false);
+  assert.equal(hasPointShifted({ x: 659, y: 426 }, { x: 659, y: 429 }), true);
+
+  const pts = computeClickSamplePoints(
+    { left: 459, top: 401, right: 859, bottom: 451, width: 400, height: 50 },
+    { width: 1318, height: 885 }
+  );
+  assert.deepEqual(pts[0], { x: 659, y: 426 });
+  assert.equal(pts.length, 5);
+  for (const pt of pts) {
+    assert.ok(pt.x >= 459 && pt.x <= 859);
+    assert.ok(pt.y >= 401 && pt.y <= 451);
+  }
+
+  // Partially clipped element clamps probe points inside visible viewport slice
+  const clipped = computeClickSamplePoints(
+    { left: -100, top: 860, right: 200, bottom: 960, width: 300, height: 100 },
+    { width: 1318, height: 885 }
+  );
+  assert.ok(clipped.length >= 1);
+  for (const pt of clipped) {
+    assert.ok(pt.x >= 0 && pt.x < 1318);
+    assert.ok(pt.y >= 860 && pt.y < 885);
+  }
+
+  assert.deepEqual(
+    computeClickSamplePoints(
+      { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+      { width: 1280, height: 720 }
+    ),
+    []
+  );
+});
+
+test('createKeyedFifoQueue serializes same-tab calls, keeps distinct tabs parallel, and respects AbortSignal', async () => {
+  const { createKeyedFifoQueue } = await loadCdpHelpers();
+  const runQueued = createKeyedFifoQueue();
+  const events = [];
+
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+  const acAborted = new AbortController();
+  const acOtherTab = new AbortController();
+
+  const p1 = runQueued(
+    101,
+    ac1.signal,
+    async () => {
+      events.push('tab101:first:start');
+      await new Promise((r) => setTimeout(r, 40));
+      events.push('tab101:first:end');
+      return 'first';
+    },
+    () => new Error('ABORTED')
+  );
+
+  const pAborted = runQueued(
+    101,
+    acAborted.signal,
+    async () => {
+      events.push('tab101:aborted:should-not-run');
+      return 'never';
+    },
+    () => new Error('USER_TAKEOVER')
+  );
+
+  const p2 = runQueued(
+    101,
+    ac2.signal,
+    async () => {
+      events.push('tab101:second:start');
+      events.push('tab101:second:end');
+      return 'second';
+    },
+    () => new Error('ABORTED')
+  );
+
+  const pOther = runQueued(
+    202,
+    acOtherTab.signal,
+    async () => {
+      events.push('tab202:parallel');
+      return 'other';
+    },
+    () => new Error('ABORTED')
+  );
+
+  acAborted.abort();
+
+  await assert.rejects(() => pAborted, /USER_TAKEOVER/);
+  assert.deepEqual(await Promise.all([p1, p2, pOther]), ['first', 'second', 'other']);
+  assert.ok(events.indexOf('tab101:first:end') < events.indexOf('tab101:second:start'));
+  assert.ok(events.indexOf('tab202:parallel') < events.indexOf('tab101:first:end'));
+  assert.equal(events.includes('tab101:aborted:should-not-run'), false);
+});

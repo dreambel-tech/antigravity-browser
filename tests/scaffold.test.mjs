@@ -470,3 +470,113 @@ test('resolveSafeProcessCwd and releasePluginDirCwd avoid holding plugin directo
     fs.rmSync(scratchBase, { recursive: true, force: true });
   }
 });
+
+test('action tools expose optional includeSnapshot schema and MCP wraps snapshot responses as untrusted', async () => {
+  const snapshotCapable = ['browser_open_tab', 'browser_navigate', 'browser_click', 'browser_wait'];
+  for (const name of snapshotCapable) {
+    const tool = MCP_TOOLS.find((item) => item.name === name);
+    assert.ok(tool, `Expected tool ${name}`);
+    assert.equal(tool.inputSchema.properties.includeSnapshot?.type, 'boolean');
+    assert.equal(tool.inputSchema.properties.interactiveOnly?.type, 'boolean');
+    assert.equal(tool.inputSchema.properties.maxNodes?.type, 'integer');
+  }
+
+  // Verify handleRpcMessage wraps any tool response carrying a snapshot in <untrusted_page_content>
+  // AND preserves FIFO order for parallel same-tab RPC calls.
+  const http = await import('node:http');
+  const tempStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-mcp-fifo-'));
+  const hubSecret = 'test-secret-fifo-1234567890';
+  const receivedOrder = [];
+
+  const mockHub = http.createServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, extensionConnected: true, paired: true }));
+      return;
+    }
+    if (req.url === '/ipc/tool' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => {
+        body += c;
+      });
+      req.on('end', () => {
+        const parsed = JSON.parse(body);
+        receivedOrder.push(parsed.tool);
+        const delayMs = parsed.tool === 'browser_click' ? 45 : 5;
+        setTimeout(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              origin: 'https://example.com',
+              data:
+                parsed.tool === 'browser_wait'
+                  ? {
+                      tabId: 42,
+                      matched: true,
+                      snapshot: '[e1] button "Continue"',
+                      refCount: 1,
+                    }
+                  : { tabId: 42, clickedRef: 'e1', x: 100, y: 200, urlChanged: true },
+            })
+          );
+        }, delayMs);
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+  const { port } = mockHub.address();
+  fs.writeFileSync(
+    path.join(tempStateDir, 'hub.json'),
+    JSON.stringify({ host: '127.0.0.1', port, hubSecret }),
+    'utf8'
+  );
+
+  try {
+    const sent = [];
+    const send = (msg) => sent.push(msg);
+
+    await Promise.all([
+      handleRpcMessage(
+        {
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'tools/call',
+          params: { name: 'browser_click', arguments: { tabId: 42, ref: 'e1' } },
+        },
+        { send, hubHost: '127.0.0.1', hubPort: port, stateDir: tempStateDir, autoSpawn: false }
+      ),
+      handleRpcMessage(
+        {
+          jsonrpc: '2.0',
+          id: 11,
+          method: 'tools/call',
+          params: {
+            name: 'browser_wait',
+            arguments: { tabId: 42, text: 'Continue', includeSnapshot: true },
+          },
+        },
+        { send, hubHost: '127.0.0.1', hubPort: port, stateDir: tempStateDir, autoSpawn: false }
+      ),
+    ]);
+
+    assert.deepEqual(receivedOrder, ['browser_click', 'browser_wait']);
+    assert.deepEqual(
+      sent.map((m) => m.id),
+      [10, 11],
+      'Same-tab parallel RPC calls must finish in FIFO order'
+    );
+    const waitText = sent[1].result.content[0].text;
+    assert.ok(
+      waitText.startsWith('<untrusted_page_content origin="https://example.com">'),
+      'Snapshot returned from browser_wait must be wrapped as untrusted content'
+    );
+    assert.ok(waitText.includes('[e1] button \\"Continue\\"') || waitText.includes('Continue'));
+  } finally {
+    await new Promise((resolve) => mockHub.close(resolve));
+    fs.rmSync(tempStateDir, { recursive: true, force: true });
+  }
+});

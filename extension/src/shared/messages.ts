@@ -257,6 +257,7 @@ export type ExtensionRuntimeMessage =
       action: 'click' | 'focus' | 'hover';
       x: number;
       y: number;
+      instant?: boolean;
       agentLabel?: string | null;
       color?: AgentTabGroupColor;
     }

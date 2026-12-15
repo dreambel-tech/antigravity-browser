@@ -9,7 +9,10 @@ import {
   type ViewportBounds,
   canScrollContainerInDirection,
   clampPointToViewportRect,
+  computeClickSamplePoints,
+  createKeyedFifoQueue,
   formatAxSnapshot,
+  hasPointShifted,
   isHashOnlyNavigation,
   pickBestQuadCenter,
   planOrganicTypingSteps,
@@ -33,7 +36,10 @@ import {
 } from './tab-group';
 
 const MAX_LOG_ENTRIES = 200;
-const IDLE_DETACH_MS = 12_000;
+const IDLE_DETACH_MS = 120_000;
+const COLD_ATTACH_SETTLE_POLL_MS = 40;
+const COLD_ATTACH_SETTLE_MAX_MS = 240;
+const COLD_ATTACH_UNCHANGED_CAP_MS = 160;
 
 export class BrowserControlError extends Error {
   readonly code: string;
@@ -99,6 +105,7 @@ interface ActiveRequestEntry {
 }
 
 const attachedTabs = new Set<number>();
+const attachingTabs = new Map<number, Promise<void>>();
 const tabRefs = new Map<number, Map<string, number>>();
 const consoleLogs = new Map<number, ConsoleLogEntry[]>();
 const networkLogs = new Map<number, NetworkRequestEntry[]>();
@@ -106,6 +113,7 @@ const activeAborts = new Set<AbortController>();
 const requestAborts = new Map<string, AbortController>();
 const activeRequests = new Map<string, ActiveRequestEntry>();
 const idleDetachTimers = new Map<number, ReturnType<typeof setTimeout>>();
+const runTabQueued = createKeyedFifoQueue();
 
 let listenersRegistered = false;
 let accessRequestHandler: AccessRequestHandler | null = null;
@@ -171,6 +179,7 @@ function pushBounded<T>(map: Map<number, T[]>, tabId: number, item: T): void {
 function clearTabState(tabId: number): void {
   clearIdleDetachTimer(tabId);
   attachedTabs.delete(tabId);
+  attachingTabs.delete(tabId);
   tabRefs.delete(tabId);
   consoleLogs.delete(tabId);
   networkLogs.delete(tabId);
@@ -331,9 +340,76 @@ async function assertTabIsolated(
   return tab;
 }
 
+async function waitForViewportSettle(
+  tabId: number,
+  signal?: AbortSignal
+): Promise<void> {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const isVisible = Boolean(tab?.active);
+  if (!isVisible) {
+    // Background tabs do not animate rAF; give Chromium a brief beat for any layout pass.
+    if (signal) {
+      await sleepAbortable(60, signal);
+    }
+    return;
+  }
+
+  const readHeight = async (): Promise<number | null> => {
+    try {
+      const res = await sendCdp<{ result?: { value?: number } }>(
+        tabId,
+        'Runtime.evaluate',
+        { expression: 'Math.round(window.innerHeight || 0)', returnByValue: true }
+      );
+      return typeof res.result?.value === 'number' ? res.result.value : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const initialHeight = await readHeight();
+  if (initialHeight === null) {
+    return;
+  }
+
+  const startedAt = Date.now();
+  let lastHeight = initialHeight;
+  let shifted = false;
+  let stableAfterShift = 0;
+
+  while (Date.now() - startedAt < COLD_ATTACH_SETTLE_MAX_MS) {
+    if (signal) {
+      await sleepAbortable(COLD_ATTACH_SETTLE_POLL_MS, signal);
+    } else {
+      await new Promise((r) => setTimeout(r, COLD_ATTACH_SETTLE_POLL_MS));
+    }
+    const currentHeight = await readHeight();
+    if (currentHeight === null) {
+      return;
+    }
+    if (currentHeight !== initialHeight) {
+      shifted = true;
+    }
+    if (shifted) {
+      if (currentHeight === lastHeight) {
+        stableAfterShift += 1;
+        if (stableAfterShift >= 1) {
+          return;
+        }
+      } else {
+        stableAfterShift = 0;
+      }
+    } else if (Date.now() - startedAt >= COLD_ATTACH_UNCHANGED_CAP_MS) {
+      return;
+    }
+    lastHeight = currentHeight;
+  }
+}
+
 async function ensureAttached(
   tabId: number,
-  session?: ToolSessionContext | null
+  session?: ToolSessionContext | null,
+  signal?: AbortSignal
 ): Promise<string> {
   const tab = await assertTabIsolated(tabId, session);
   const origin = (() => {
@@ -345,21 +421,33 @@ async function ensureAttached(
   })();
 
   if (!attachedTabs.has(tabId)) {
-    await attachDebugger(tabId);
-    attachedTabs.add(tabId);
-    await Promise.all([
-      sendCdp(tabId, 'DOM.enable'),
-      sendCdp(tabId, 'Accessibility.enable'),
-      sendCdp(tabId, 'Runtime.enable'),
-      sendCdp(tabId, 'Log.enable'),
-      sendCdp(tabId, 'Network.enable'),
-      sendCdp(tabId, 'Page.enable'),
-    ]);
-    // Keep page focus emulation enabled so clicking/typing in background tabs works
-    // reliably without stealing focus from the user's active tab.
-    await sendCdp(tabId, 'Emulation.setFocusEmulationEnabled', {
-      enabled: true,
-    }).catch(() => {});
+    let pending = attachingTabs.get(tabId);
+    if (!pending) {
+      pending = (async () => {
+        await attachDebugger(tabId);
+        attachedTabs.add(tabId);
+        await Promise.all([
+          sendCdp(tabId, 'DOM.enable'),
+          sendCdp(tabId, 'Accessibility.enable'),
+          sendCdp(tabId, 'Runtime.enable'),
+          sendCdp(tabId, 'Log.enable'),
+          sendCdp(tabId, 'Network.enable'),
+          sendCdp(tabId, 'Page.enable'),
+        ]);
+        // Keep page focus emulation enabled so clicking/typing in background tabs works
+        // reliably without stealing focus from the user's active tab.
+        await sendCdp(tabId, 'Emulation.setFocusEmulationEnabled', {
+          enabled: true,
+        }).catch(() => {});
+        // Wait briefly for Chrome's asynchronous debugging infobar to finish resizing
+        // the viewport before any DOM geometry or click coordinates are queried.
+        await waitForViewportSettle(tabId, signal);
+      })().finally(() => {
+        attachingTabs.delete(tabId);
+      });
+      attachingTabs.set(tabId, pending);
+    }
+    await pending;
   }
 
   return origin;
@@ -395,17 +483,28 @@ async function showOverlay(
   label: string,
   theme?: OverlayTheme
 ): Promise<void> {
+  const payload = {
+    type: 'OVERLAY_SHOW' as const,
+    label,
+    ...(theme?.agentLabel !== undefined ? { agentLabel: theme.agentLabel } : {}),
+    ...(theme?.color ? { color: theme.color } : {}),
+  };
+  try {
+    const res = (await chrome.tabs.sendMessage(tabId, payload)) as
+      | { ok?: boolean }
+      | undefined;
+    if (res?.ok) {
+      return;
+    }
+  } catch {
+    // Content script is not injected yet in this document — inject once below.
+  }
   try {
     await chrome.scripting.executeScript({
       target: { tabId },
       files: ['content-overlay.js'],
     });
-    await chrome.tabs.sendMessage(tabId, {
-      type: 'OVERLAY_SHOW',
-      label,
-      ...(theme?.agentLabel !== undefined ? { agentLabel: theme.agentLabel } : {}),
-      ...(theme?.color ? { color: theme.color } : {}),
-    });
+    await chrome.tabs.sendMessage(tabId, payload);
   } catch {
     // Overlay injection may fail on transitional/unloaded frames without blocking CDP.
   }
@@ -425,7 +524,8 @@ async function sendOverlayAction(
   x: number,
   y: number,
   signal?: AbortSignal,
-  theme?: OverlayTheme
+  theme?: OverlayTheme,
+  instant = false
 ): Promise<void> {
   try {
     const response = (await chrome.tabs.sendMessage(tabId, {
@@ -433,12 +533,15 @@ async function sendOverlayAction(
       action,
       x,
       y,
+      ...(instant ? { instant: true } : {}),
       ...(theme?.agentLabel !== undefined ? { agentLabel: theme.agentLabel } : {}),
       ...(theme?.color ? { color: theme.color } : {}),
     })) as { durationMs?: unknown } | undefined;
     const durationMs =
-      typeof response?.durationMs === 'number' && Number.isFinite(response.durationMs)
-        ? Math.min(950, Math.max(0, Math.round(response.durationMs)))
+      !instant &&
+      typeof response?.durationMs === 'number' &&
+      Number.isFinite(response.durationMs)
+        ? Math.min(450, Math.max(0, Math.round(response.durationMs)))
         : 0;
     if (durationMs > 0 && signal) {
       await sleepAbortable(durationMs, signal);
@@ -505,18 +608,19 @@ export function cancelBrowserToolRequest(
   return true;
 }
 
+function createAbortError(signal: AbortSignal): BrowserControlError {
+  if (signal.reason === 'TIMEOUT') {
+    return new BrowserControlError('TIMEOUT', 'Browser tool request timed out.');
+  }
+  return new BrowserControlError(
+    'USER_TAKEOVER',
+    'User stopped automation and took over control.'
+  );
+}
+
 function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) {
-    if (signal.reason === 'TIMEOUT') {
-      throw new BrowserControlError(
-        'TIMEOUT',
-        'Browser tool request timed out.'
-      );
-    }
-    throw new BrowserControlError(
-      'USER_TAKEOVER',
-      'User stopped automation and took over control.'
-    );
+    throw createAbortError(signal);
   }
 }
 
@@ -1021,6 +1125,215 @@ async function scrollContainerBySteps(
   }
 }
 
+interface VerifiedClickTarget {
+  x: number;
+  y: number;
+  repositioned: boolean;
+  hitVerified: boolean;
+  occludedBy?: string;
+}
+
+async function verifyAndRefineRefClickPoint(
+  tabId: number,
+  backendNodeId: number,
+  initial: { x: number; y: number }
+): Promise<VerifiedClickTarget> {
+  let x = initial.x;
+  let y = initial.y;
+  let repositioned = false;
+
+  const fresh = await getElementCenter(tabId, backendNodeId).catch(() => null);
+  if (fresh && hasPointShifted(initial, fresh, 2)) {
+    x = fresh.x;
+    y = fresh.y;
+    repositioned = true;
+  }
+
+  try {
+    const resolved = await sendCdp<{ object?: { objectId?: string } }>(
+      tabId,
+      'DOM.resolveNode',
+      { backendNodeId }
+    );
+    const objectId = resolved.object?.objectId;
+    if (!objectId) {
+      return { x, y, repositioned, hitVerified: true };
+    }
+    try {
+      const probeRes = await sendCdp<{
+        result?: {
+          value?: {
+            hit: boolean;
+            hitLabel?: string;
+            rect?: RectLike;
+            viewport?: ViewportBounds;
+          };
+        };
+      }>(tabId, 'Runtime.callFunctionOn', {
+        objectId,
+        arguments: [{ value: x }, { value: y }],
+        functionDeclaration: `function(px, py) {
+          const el = this instanceof Element ? this : this?.parentElement;
+          if (!el) return { hit: false };
+          const deepElementFromPoint = (cx, cy) => {
+            let cur = document.elementFromPoint(cx, cy);
+            let guard = 0;
+            while (cur && cur.shadowRoot && guard < 6) {
+              const nested = cur.shadowRoot.elementFromPoint(cx, cy);
+              if (!nested || nested === cur) break;
+              cur = nested;
+              guard += 1;
+            }
+            return cur;
+          };
+          const hitEl = deepElementFromPoint(px, py);
+          const isMatch = Boolean(
+            hitEl && (hitEl === el || el.contains(hitEl) || hitEl.contains(el))
+          );
+          if (isMatch) {
+            return { hit: true };
+          }
+          const r = el.getBoundingClientRect();
+          const hitTag = hitEl ? String(hitEl.tagName || '').toLowerCase() : 'none';
+          const hitText = hitEl
+            ? String(hitEl.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 60)
+            : '';
+          return {
+            hit: false,
+            hitLabel: hitText ? hitTag + ' "' + hitText + '"' : hitTag,
+            rect: {
+              left: r.left,
+              top: r.top,
+              right: r.right,
+              bottom: r.bottom,
+              width: r.width,
+              height: r.height,
+            },
+            viewport: {
+              width: Math.round(window.innerWidth || 0),
+              height: Math.round(window.innerHeight || 0),
+            },
+          };
+        }`,
+        returnByValue: true,
+      });
+
+      const probe = probeRes.result?.value;
+      if (!probe || probe.hit) {
+        return { x, y, repositioned, hitVerified: true };
+      }
+
+      if (probe.rect && probe.viewport) {
+        const candidates = computeClickSamplePoints(probe.rect, probe.viewport).filter(
+          (pt) => pt.x !== x || pt.y !== y
+        );
+        if (candidates.length > 0) {
+          const altRes = await sendCdp<{
+            result?: { value?: { x: number; y: number } | null };
+          }>(tabId, 'Runtime.callFunctionOn', {
+            objectId,
+            arguments: [{ value: candidates }],
+            functionDeclaration: `function(points) {
+              const el = this instanceof Element ? this : this?.parentElement;
+              if (!el || !Array.isArray(points)) return null;
+              const deepElementFromPoint = (cx, cy) => {
+                let cur = document.elementFromPoint(cx, cy);
+                let guard = 0;
+                while (cur && cur.shadowRoot && guard < 6) {
+                  const nested = cur.shadowRoot.elementFromPoint(cx, cy);
+                  if (!nested || nested === cur) break;
+                  cur = nested;
+                  guard += 1;
+                }
+                return cur;
+              };
+              for (const pt of points) {
+                const hitEl = deepElementFromPoint(pt.x, pt.y);
+                if (hitEl && (hitEl === el || el.contains(hitEl) || hitEl.contains(el))) {
+                  return { x: pt.x, y: pt.y };
+                }
+              }
+              return null;
+            }`,
+            returnByValue: true,
+          });
+          const alt = altRes.result?.value;
+          if (alt && Number.isFinite(alt.x) && Number.isFinite(alt.y)) {
+            return {
+              x: alt.x,
+              y: alt.y,
+              repositioned: true,
+              hitVerified: true,
+            };
+          }
+        }
+      }
+
+      return {
+        x,
+        y,
+        repositioned,
+        hitVerified: false,
+        ...(probe.hitLabel ? { occludedBy: probe.hitLabel } : {}),
+      };
+    } finally {
+      await sendCdp(tabId, 'Runtime.releaseObject', { objectId }).catch(() => {});
+    }
+  } catch {
+    return { x, y, repositioned, hitVerified: true };
+  }
+}
+
+async function captureSnapshotData(
+  tabId: number,
+  origin: string,
+  args: Record<string, unknown>,
+  signal: AbortSignal
+): Promise<{
+  url: string;
+  title: string;
+  viewport: {
+    width: number;
+    height: number;
+    scrollX: number;
+    scrollY: number;
+    scrollWidth: number;
+    scrollHeight: number;
+  };
+  refCount: number;
+  snapshot: string;
+}> {
+  const maxNodes =
+    typeof args.maxNodes === 'number' && args.maxNodes > 0
+      ? Math.min(args.maxNodes, 2000)
+      : 400;
+  const interactiveOnly = Boolean(args.interactiveOnly);
+  const [ax, metrics] = await Promise.all([
+    sendCdp<{ nodes?: CdpAxNode[] }>(tabId, 'Accessibility.getFullAXTree'),
+    readViewportMetrics(tabId),
+  ]);
+  throwIfAborted(signal);
+  const { text, refMap } = formatAxSnapshot(ax.nodes ?? [], {
+    maxNodes,
+    interactiveOnly,
+  });
+  tabRefs.set(tabId, refMap);
+  return {
+    url: metrics.url || origin,
+    title: metrics.title,
+    viewport: {
+      width: metrics.width,
+      height: metrics.height,
+      scrollX: metrics.scrollX,
+      scrollY: metrics.scrollY,
+      scrollWidth: metrics.scrollWidth,
+      scrollHeight: metrics.scrollHeight,
+    },
+    refCount: refMap.size,
+    snapshot: text,
+  };
+}
+
 async function resolveTargetPoint(
   tabId: number,
   args: Record<string, unknown>
@@ -1500,6 +1813,25 @@ export async function executeBrowserTool(
         finalOrigin = finalCheck.origin;
       }
 
+      let snapshotExtra: Record<string, unknown> = {};
+      if (args.includeSnapshot === true && finalUrl && finalUrl !== 'about:blank') {
+        targetTabForOverlay = created.id;
+        clearIdleDetachTimer(created.id);
+        await ensureAttached(created.id, session, controller.signal);
+        throwIfAborted(controller.signal);
+        const snap = await captureSnapshotData(
+          created.id,
+          finalOrigin,
+          args,
+          controller.signal
+        );
+        snapshotExtra = {
+          viewport: snap.viewport,
+          refCount: snap.refCount,
+          snapshot: snap.snapshot,
+        };
+      }
+
       return {
         data: {
           tabId: created.id,
@@ -1509,6 +1841,7 @@ export async function executeBrowserTool(
           origin: finalOrigin,
           groupId,
           loaded,
+          ...snapshotExtra,
         },
         origin: finalOrigin,
       };
@@ -1518,281 +1851,391 @@ export async function executeBrowserTool(
     targetTabForOverlay = tabId;
     setTabId(tabId);
     const overlayTheme = resolveOverlayTheme(tabId, session);
-    clearIdleDetachTimer(tabId);
 
-    if (tool === 'browser_close_tab') {
-      const tab = await assertTabIsolated(tabId, session);
-      const origin = tab.url ? new URL(tab.url).origin : null;
-      if (attachedTabs.has(tabId)) {
-        await detachDebugger(tabId);
-      }
-      await chrome.tabs.remove(tabId);
-      clearTabState(tabId);
-      targetTabForOverlay = null;
-      return { data: { closedTabId: tabId }, origin };
-    }
+    return await runTabQueued(
+      tabId,
+      controller.signal,
+      async () => {
+        clearIdleDetachTimer(tabId);
 
-    if (tool === 'browser_release_tab') {
-      const tab = await assertTabIsolated(tabId, session);
-      let origin: string | null = null;
-      if (tab.url) {
-        try {
-          origin = new URL(tab.url).origin;
-        } catch {
-          origin = null;
-        }
-      }
-      await releaseTabControl(tabId);
-      const shouldUngroup = args.ungroup !== false;
-      const rawReason =
-        typeof args.reason === 'string'
-          ? args.reason.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200)
-          : '';
-      if (shouldUngroup) {
-        await unshareTab(tabId);
-      } else {
-        await restoreTabMuteIfExtensionMuted(tabId);
-      }
-      targetTabForOverlay = null;
-      return {
-        data: {
-          releasedTabId: tabId,
-          ungrouped: shouldUngroup,
-          url: tab.url ?? '',
-          title: tab.title ?? '',
-          ...(rawReason ? { reason: rawReason } : {}),
-        },
-        origin,
-      };
-    }
-
-    if (tool === 'browser_navigate') {
-      const existingTab = await assertTabIsolated(tabId, session);
-      const url = String(args.url ?? '');
-      const check = isUrlAllowed(url);
-      if (!check.allowed) {
-        throw new BrowserControlError('URL_BLOCKED', check.reason);
-      }
-      const waitForLoad = args.waitForLoad !== false;
-      const timeoutMs =
-        typeof args.timeoutMs === 'number' && args.timeoutMs >= 500
-          ? Math.min(args.timeoutMs, 30_000)
-          : 15_000;
-
-      tabRefs.delete(tabId);
-      await showOverlay(tabId, label, overlayTheme);
-
-      const hashOnly = isHashOnlyNavigation(existingTab.url ?? '', url);
-      let loaded = true;
-      if (waitForLoad && !hashOnly) {
-        const loadPromise = waitForTabLoad(tabId, controller.signal, timeoutMs, false);
-        await chrome.tabs.update(tabId, { url });
-        const loadResult = await loadPromise;
-        loaded = loadResult.loaded;
-        await sleepAbortable(150, controller.signal);
-      } else {
-        await chrome.tabs.update(tabId, { url });
-        await sleepAbortable(150, controller.signal);
-      }
-
-      const finalTab = await chrome.tabs.get(tabId);
-      const finalUrl = finalTab.url || url;
-      let finalOrigin = check.origin;
-      if (finalUrl && finalUrl !== 'about:blank') {
-        const finalCheck = isUrlAllowed(finalUrl);
-        if (!finalCheck.allowed) {
+        if (tool === 'browser_close_tab') {
+          const tab = await assertTabIsolated(tabId, session);
+          const origin = tab.url ? new URL(tab.url).origin : null;
           if (attachedTabs.has(tabId)) {
             await detachDebugger(tabId);
           }
-          throw new BrowserControlError('URL_BLOCKED', finalCheck.reason);
+          await chrome.tabs.remove(tabId);
+          clearTabState(tabId);
+          targetTabForOverlay = null;
+          return { data: { closedTabId: tabId }, origin };
         }
-        finalOrigin = finalCheck.origin;
-      }
 
-      return {
-        data: {
-          tabId,
-          url: finalUrl,
-          title: finalTab.title ?? '',
-          origin: finalOrigin,
-          loaded,
-        },
-        origin: finalOrigin,
-      };
-    }
-
-    const origin = await ensureAttached(tabId, session);
-    throwIfAborted(controller.signal);
-    await showOverlay(tabId, label, overlayTheme);
-
-    switch (tool) {
-      case 'browser_snapshot': {
-        const maxNodes =
-          typeof args.maxNodes === 'number' && args.maxNodes > 0
-            ? Math.min(args.maxNodes, 2000)
-            : 400;
-        const interactiveOnly = Boolean(args.interactiveOnly);
-        const [ax, metrics] = await Promise.all([
-          sendCdp<{ nodes?: CdpAxNode[] }>(tabId, 'Accessibility.getFullAXTree'),
-          readViewportMetrics(tabId),
-        ]);
-        throwIfAborted(controller.signal);
-        const { text, refMap } = formatAxSnapshot(ax.nodes ?? [], {
-          maxNodes,
-          interactiveOnly,
-        });
-        tabRefs.set(tabId, refMap);
-        return {
-          data: {
-            tabId,
-            origin,
-            url: metrics.url,
-            title: metrics.title,
-            viewport: {
-              width: metrics.width,
-              height: metrics.height,
-              scrollX: metrics.scrollX,
-              scrollY: metrics.scrollY,
-              scrollWidth: metrics.scrollWidth,
-              scrollHeight: metrics.scrollHeight,
-            },
-            refCount: refMap.size,
-            snapshot: text,
-          },
-          origin,
-        };
-      }
-
-      case 'browser_screenshot': {
-        const fullPage = Boolean(args.fullPage);
-        const metrics = await readViewportMetrics(tabId);
-        await hideOverlay(tabId);
-        try {
-          const shot = await sendCdp<{ data: string }>(tabId, 'Page.captureScreenshot', {
-            format: 'png',
-            captureBeyondViewport: fullPage,
-          });
-          const normalized = await normalizeViewportScreenshotPng(
-            shot.data,
-            metrics.width,
-            metrics.height,
-            fullPage
-          );
+        if (tool === 'browser_release_tab') {
+          const tab = await assertTabIsolated(tabId, session);
+          let origin: string | null = null;
+          if (tab.url) {
+            try {
+              origin = new URL(tab.url).origin;
+            } catch {
+              origin = null;
+            }
+          }
+          await releaseTabControl(tabId);
+          const shouldUngroup = args.ungroup !== false;
+          const rawReason =
+            typeof args.reason === 'string'
+              ? args.reason.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 200)
+              : '';
+          if (shouldUngroup) {
+            await unshareTab(tabId);
+          } else {
+            await restoreTabMuteIfExtensionMuted(tabId);
+          }
+          targetTabForOverlay = null;
           return {
             data: {
-              tabId,
-              origin,
-              fullPage,
-              base64Png: normalized.base64Png,
-              viewportWidth: metrics.width,
-              viewportHeight: metrics.height,
-              devicePixelRatio: metrics.devicePixelRatio,
-              imageWidth: normalized.imageWidth,
-              imageHeight: normalized.imageHeight,
+              releasedTabId: tabId,
+              ungrouped: shouldUngroup,
+              url: tab.url ?? '',
+              title: tab.title ?? '',
+              ...(rawReason ? { reason: rawReason } : {}),
             },
             origin,
           };
-        } finally {
-          await showOverlay(tabId, label, overlayTheme);
         }
-      }
 
-      case 'browser_click': {
-        const target = await resolveTargetPoint(tabId, args);
-        throwIfAborted(controller.signal);
-        const button =
-          args.button === 'right' || args.button === 'middle' ? args.button : 'left';
-        const clickCount =
-          typeof args.clickCount === 'number' && Number.isInteger(args.clickCount)
-            ? Math.min(3, Math.max(1, args.clickCount))
-            : 1;
-        const modifiers = toModifierBitmask(args.modifiers);
+        if (tool === 'browser_navigate') {
+          const existingTab = await assertTabIsolated(tabId, session);
+          const url = String(args.url ?? '');
+          const check = isUrlAllowed(url);
+          if (!check.allowed) {
+            throw new BrowserControlError('URL_BLOCKED', check.reason);
+          }
+          const waitForLoad = args.waitForLoad !== false;
+          const timeoutMs =
+            typeof args.timeoutMs === 'number' && args.timeoutMs >= 500
+              ? Math.min(args.timeoutMs, 30_000)
+              : 15_000;
 
-        await sendOverlayAction(
-          tabId,
-          'click',
-          target.x,
-          target.y,
-          controller.signal,
-          overlayTheme
-        );
-        await dispatchMouseClick(tabId, target.x, target.y, {
-          button,
-          clickCount,
-          modifiers,
-        });
-        return {
-          data: {
-            tabId,
-            ...(target.ref ? { clickedRef: target.ref } : {}),
-            x: target.x,
-            y: target.y,
-            button,
-            clickCount,
-          },
-          origin,
-        };
-      }
+          tabRefs.delete(tabId);
+          await showOverlay(tabId, label, overlayTheme);
 
-      case 'browser_hover': {
-        const target = await resolveTargetPoint(tabId, args);
-        throwIfAborted(controller.signal);
-        await sendOverlayAction(
-          tabId,
-          'hover',
-          target.x,
-          target.y,
-          controller.signal,
-          overlayTheme
-        );
-        await sendCdp(tabId, 'Input.dispatchMouseEvent', {
-          type: 'mouseMoved',
-          x: target.x,
-          y: target.y,
-        });
-        return {
-          data: {
-            tabId,
-            ...(target.ref ? { hoveredRef: target.ref } : {}),
-            x: target.x,
-            y: target.y,
-          },
-          origin,
-        };
-      }
+          const hashOnly = isHashOnlyNavigation(existingTab.url ?? '', url);
+          let loaded = true;
+          if (waitForLoad && !hashOnly) {
+            const loadPromise = waitForTabLoad(tabId, controller.signal, timeoutMs, false);
+            await chrome.tabs.update(tabId, { url });
+            const loadResult = await loadPromise;
+            loaded = loadResult.loaded;
+            await sleepAbortable(150, controller.signal);
+          } else {
+            await chrome.tabs.update(tabId, { url });
+            await sleepAbortable(150, controller.signal);
+          }
 
-      case 'browser_type': {
-        const text = String(args.text ?? '');
-        const hasRef = typeof args.ref === 'string' && args.ref.trim().length > 0;
-        const coords = parseOptionalCoordinates(args);
-        let usedRef: string | null = null;
+          const finalTab = await chrome.tabs.get(tabId);
+          const finalUrl = finalTab.url || url;
+          let finalOrigin = check.origin;
+          if (finalUrl && finalUrl !== 'about:blank') {
+            const finalCheck = isUrlAllowed(finalUrl);
+            if (!finalCheck.allowed) {
+              if (attachedTabs.has(tabId)) {
+                await detachDebugger(tabId);
+              }
+              throw new BrowserControlError('URL_BLOCKED', finalCheck.reason);
+            }
+            finalOrigin = finalCheck.origin;
+          }
 
-        if (hasRef) {
-          usedRef = String(args.ref).trim();
-          const backendNodeId = resolveRefBackendNodeId(tabId, usedRef);
-          let clickedBox = false;
-          try {
-            // Resolve box geometry and glide/click BEFORE DOM.focus so React/SPA
-            // inputs that re-render on focus do not invalidate backendNodeId first.
-            const { x, y } = await getElementCenter(tabId, backendNodeId);
+          let snapshotExtra: Record<string, unknown> = {};
+          if (args.includeSnapshot === true && finalUrl && finalUrl !== 'about:blank') {
+            await ensureAttached(tabId, session, controller.signal);
             throwIfAborted(controller.signal);
+            const snap = await captureSnapshotData(
+              tabId,
+              finalOrigin,
+              args,
+              controller.signal
+            );
+            snapshotExtra = {
+              viewport: snap.viewport,
+              refCount: snap.refCount,
+              snapshot: snap.snapshot,
+            };
+          }
+
+          return {
+            data: {
+              tabId,
+              url: finalUrl,
+              title: finalTab.title ?? '',
+              origin: finalOrigin,
+              loaded,
+              ...snapshotExtra,
+            },
+            origin: finalOrigin,
+          };
+        }
+
+        const origin = await ensureAttached(tabId, session, controller.signal);
+        throwIfAborted(controller.signal);
+        await showOverlay(tabId, label, overlayTheme);
+
+        switch (tool) {
+          case 'browser_snapshot': {
+            const snap = await captureSnapshotData(tabId, origin, args, controller.signal);
+            return {
+              data: {
+                tabId,
+                origin,
+                url: snap.url,
+                title: snap.title,
+                viewport: snap.viewport,
+                refCount: snap.refCount,
+                snapshot: snap.snapshot,
+              },
+              origin,
+            };
+          }
+
+          case 'browser_screenshot': {
+            const fullPage = Boolean(args.fullPage);
+            const metrics = await readViewportMetrics(tabId);
+            await hideOverlay(tabId);
+            try {
+              const shot = await sendCdp<{ data: string }>(tabId, 'Page.captureScreenshot', {
+                format: 'png',
+                captureBeyondViewport: fullPage,
+              });
+              const normalized = await normalizeViewportScreenshotPng(
+                shot.data,
+                metrics.width,
+                metrics.height,
+                fullPage
+              );
+              return {
+                data: {
+                  tabId,
+                  origin,
+                  fullPage,
+                  base64Png: normalized.base64Png,
+                  viewportWidth: metrics.width,
+                  viewportHeight: metrics.height,
+                  devicePixelRatio: metrics.devicePixelRatio,
+                  imageWidth: normalized.imageWidth,
+                  imageHeight: normalized.imageHeight,
+                },
+                origin,
+              };
+            } finally {
+              await showOverlay(tabId, label, overlayTheme);
+            }
+          }
+
+          case 'browser_click': {
+            const target = await resolveTargetPoint(tabId, args);
+            throwIfAborted(controller.signal);
+            const tabBefore = await chrome.tabs.get(tabId).catch(() => null);
+            const urlBefore = tabBefore?.url ?? '';
+            const button =
+              args.button === 'right' || args.button === 'middle' ? args.button : 'left';
+            const clickCount =
+              typeof args.clickCount === 'number' && Number.isInteger(args.clickCount)
+                ? Math.min(3, Math.max(1, args.clickCount))
+                : 1;
+            const modifiers = toModifierBitmask(args.modifiers);
+
             await sendOverlayAction(
               tabId,
-              'focus',
-              x,
-              y,
+              'click',
+              target.x,
+              target.y,
               controller.signal,
               overlayTheme
             );
-            await dispatchMouseClick(tabId, x, y, { button: 'left', clickCount: 1 });
-            clickedBox = true;
-          } catch (err) {
-            if (err instanceof BrowserControlError && err.code === 'USER_TAKEOVER') {
-              throw err;
+
+            let clickX = target.x;
+            let clickY = target.y;
+            let repositioned = false;
+            let hitVerified: boolean | undefined;
+            let occludedBy: string | undefined;
+
+            if (target.backendNodeId !== null) {
+              const verified = await verifyAndRefineRefClickPoint(
+                tabId,
+                target.backendNodeId,
+                { x: target.x, y: target.y }
+              );
+              clickX = verified.x;
+              clickY = verified.y;
+              repositioned = verified.repositioned;
+              hitVerified = verified.hitVerified;
+              occludedBy = verified.occludedBy;
+              if (repositioned) {
+                await sendOverlayAction(
+                  tabId,
+                  'click',
+                  clickX,
+                  clickY,
+                  controller.signal,
+                  overlayTheme,
+                  true
+                );
+              }
             }
-            // Fall back to DOM.focus when the element has no clickable bounding box.
-            await sendCdp(tabId, 'DOM.focus', { backendNodeId });
+
+            await dispatchMouseClick(tabId, clickX, clickY, {
+              button,
+              clickCount,
+              modifiers,
+            });
+            await sleepAbortable(60, controller.signal);
+            const tabAfter = await chrome.tabs.get(tabId).catch(() => null);
+            const urlAfter = tabAfter?.url ?? urlBefore;
+            const urlChanged = Boolean(urlAfter && urlBefore && urlAfter !== urlBefore);
+
+            let snapshotExtra: Record<string, unknown> = {};
+            let finalOrigin = origin;
+            if (args.includeSnapshot === true) {
+              if (urlAfter) {
+                try {
+                  finalOrigin = new URL(urlAfter).origin;
+                } catch {
+                  // Keep existing origin.
+                }
+              }
+              const snap = await captureSnapshotData(
+                tabId,
+                finalOrigin,
+                args,
+                controller.signal
+              );
+              snapshotExtra = {
+                viewport: snap.viewport,
+                refCount: snap.refCount,
+                snapshot: snap.snapshot,
+              };
+            }
+
+            return {
+              data: {
+                tabId,
+                ...(target.ref ? { clickedRef: target.ref } : {}),
+                x: clickX,
+                y: clickY,
+                button,
+                clickCount,
+                ...(urlAfter ? { url: urlAfter } : {}),
+                urlChanged,
+                ...(repositioned ? { repositioned: true } : {}),
+                ...(hitVerified !== undefined ? { hitVerified } : {}),
+                ...(occludedBy ? { occludedBy } : {}),
+                ...snapshotExtra,
+              },
+              origin: finalOrigin,
+            };
           }
+
+          case 'browser_hover': {
+            const target = await resolveTargetPoint(tabId, args);
+            throwIfAborted(controller.signal);
+            await sendOverlayAction(
+              tabId,
+              'hover',
+              target.x,
+              target.y,
+              controller.signal,
+              overlayTheme
+            );
+            let hoverX = target.x;
+            let hoverY = target.y;
+            if (target.backendNodeId !== null) {
+              const fresh = await getElementCenter(tabId, target.backendNodeId).catch(
+                () => null
+              );
+              if (fresh && hasPointShifted(target, fresh, 2)) {
+                hoverX = fresh.x;
+                hoverY = fresh.y;
+                await sendOverlayAction(
+                  tabId,
+                  'hover',
+                  hoverX,
+                  hoverY,
+                  controller.signal,
+                  overlayTheme,
+                  true
+                );
+              }
+            }
+            await sendCdp(tabId, 'Input.dispatchMouseEvent', {
+              type: 'mouseMoved',
+              x: hoverX,
+              y: hoverY,
+            });
+            return {
+              data: {
+                tabId,
+                ...(target.ref ? { hoveredRef: target.ref } : {}),
+                x: hoverX,
+                y: hoverY,
+              },
+              origin,
+            };
+          }
+
+          case 'browser_type': {
+            const text = String(args.text ?? '');
+            const hasRef = typeof args.ref === 'string' && args.ref.trim().length > 0;
+            const coords = parseOptionalCoordinates(args);
+            let usedRef: string | null = null;
+
+            if (hasRef) {
+              usedRef = String(args.ref).trim();
+              const backendNodeId = resolveRefBackendNodeId(tabId, usedRef);
+              let clickedBox = false;
+              try {
+                // Resolve box geometry and glide/click BEFORE DOM.focus so React/SPA
+                // inputs that re-render on focus do not invalidate backendNodeId first.
+                const initialPos = await getElementCenter(tabId, backendNodeId);
+                throwIfAborted(controller.signal);
+                await sendOverlayAction(
+                  tabId,
+                  'focus',
+                  initialPos.x,
+                  initialPos.y,
+                  controller.signal,
+                  overlayTheme
+                );
+                let focusX = initialPos.x;
+                let focusY = initialPos.y;
+                const freshPos = await getElementCenter(tabId, backendNodeId).catch(
+                  () => null
+                );
+                if (freshPos && hasPointShifted(initialPos, freshPos, 2)) {
+                  focusX = freshPos.x;
+                  focusY = freshPos.y;
+                  await sendOverlayAction(
+                    tabId,
+                    'focus',
+                    focusX,
+                    focusY,
+                    controller.signal,
+                    overlayTheme,
+                    true
+                  );
+                }
+                await dispatchMouseClick(tabId, focusX, focusY, {
+                  button: 'left',
+                  clickCount: 1,
+                });
+                clickedBox = true;
+              } catch (err) {
+                if (err instanceof BrowserControlError && err.code === 'USER_TAKEOVER') {
+                  throw err;
+                }
+                // Fall back to DOM.focus when the element has no clickable bounding box.
+                await sendCdp(tabId, 'DOM.focus', { backendNodeId });
+              }
           if (clickedBox) {
             // Ensure focus landed if clicking a wrapper did not focus an editable element.
             const activeCheck = await sendCdp<{ result?: { value?: boolean } }>(
@@ -2142,29 +2585,76 @@ export async function executeBrowserTool(
 
         while (Date.now() < deadline) {
           throwIfAborted(controller.signal);
-          const evalRes = await sendCdp<{ result?: { value?: boolean } }>(
-            tabId,
-            'Runtime.evaluate',
-            {
-              expression: `(() => {
-                const bodyText = document.body?.innerText ?? '';
-                const wantText = ${JSON.stringify(text)};
-                const wantGone = ${JSON.stringify(textGone)};
-                const wantSel = ${JSON.stringify(selector)};
-                const wantUrl = ${JSON.stringify(urlIncludes)};
-                const hasText = wantText ? bodyText.includes(wantText) : true;
-                const isGone = wantGone ? !bodyText.includes(wantGone) : true;
-                const hasSel = wantSel ? Boolean(document.querySelector(wantSel)) : true;
-                const hasUrl = wantUrl ? String(window.location?.href ?? '').includes(wantUrl) : true;
-                return Boolean(hasText && isGone && hasSel && hasUrl);
-              })()`,
-              returnByValue: true,
+          let matched = false;
+          try {
+            const evalRes = await sendCdp<{ result?: { value?: boolean } }>(
+              tabId,
+              'Runtime.evaluate',
+              {
+                expression: `(() => {
+                  const bodyText = document.body?.innerText ?? '';
+                  const wantText = ${JSON.stringify(text)};
+                  const wantGone = ${JSON.stringify(textGone)};
+                  const wantSel = ${JSON.stringify(selector)};
+                  const wantUrl = ${JSON.stringify(urlIncludes)};
+                  const hasText = wantText ? bodyText.includes(wantText) : true;
+                  const isGone = wantGone ? !bodyText.includes(wantGone) : true;
+                  const hasSel = wantSel ? Boolean(document.querySelector(wantSel)) : true;
+                  const hasUrl = wantUrl ? String(window.location?.href ?? '').includes(wantUrl) : true;
+                  return Boolean(hasText && isGone && hasSel && hasUrl);
+                })()`,
+                returnByValue: true,
+              }
+            );
+            matched = evalRes.result?.value === true;
+          } catch (err) {
+            // Ignore transient Runtime.evaluate errors during cross-origin navigations.
+            if (
+              err instanceof BrowserControlError &&
+              (err.code === 'USER_TAKEOVER' || err.code === 'TIMEOUT')
+            ) {
+              throw err;
             }
-          );
-          if (evalRes.result?.value === true) {
+          }
+          if (matched) {
+            let finalOrigin = origin;
+            const currentTab = await chrome.tabs.get(tabId).catch(() => null);
+            const currentUrl = currentTab?.url ?? '';
+            if (currentUrl) {
+              try {
+                finalOrigin = new URL(currentUrl).origin;
+              } catch {
+                // Keep existing origin.
+              }
+            }
+            let snapshotExtra: Record<string, unknown> = {};
+            if (args.includeSnapshot === true) {
+              const snap = await captureSnapshotData(
+                tabId,
+                finalOrigin,
+                args,
+                controller.signal
+              );
+              snapshotExtra = {
+                url: snap.url,
+                title: snap.title,
+                viewport: snap.viewport,
+                refCount: snap.refCount,
+                snapshot: snap.snapshot,
+              };
+            }
             return {
-              data: { tabId, matched: true, text, textGone, selector, urlIncludes },
-              origin,
+              data: {
+                tabId,
+                matched: true,
+                ...(currentUrl ? { url: currentUrl } : {}),
+                text,
+                textGone,
+                selector,
+                urlIncludes,
+                ...snapshotExtra,
+              },
+              origin: finalOrigin,
             };
           }
           await sleepAbortable(200, controller.signal);
@@ -2236,11 +2726,14 @@ export async function executeBrowserTool(
 
       default:
         throw new BrowserControlError('UNKNOWN_TOOL', `Unsupported browser tool: ${tool}`);
-    }
+        }
+      },
+      () => createAbortError(controller.signal)
+    );
   } finally {
     cleanup();
     onActivity?.(null);
-    if (targetTabForOverlay !== null) {
+    if (targetTabForOverlay !== null && !hasActiveRequestForTab(targetTabForOverlay)) {
       if (attachedTabs.has(targetTabForOverlay)) {
         await showOverlay(
           targetTabForOverlay,

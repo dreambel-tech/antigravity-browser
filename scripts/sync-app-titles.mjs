@@ -129,7 +129,7 @@ export async function syncAppTitles({
   return { synced: true, count: Object.keys(conversationsMap).length };
 }
 
-function readHookStdinJson(timeoutMs = 200) {
+function readHookStdinJson(timeoutMs = 80) {
   return new Promise((resolve) => {
     if (process.stdin.isTTY) {
       resolve(null);
@@ -338,7 +338,7 @@ async function notifyBridgeHubCaller({
         ...(tabId !== null ? { tabId } : {}),
         ...(title ? { title } : {}),
       }),
-      signal: AbortSignal.timeout(300),
+      signal: AbortSignal.timeout(150),
     });
   } catch {
     // Best-effort hint only — never block or fail the hook.
@@ -366,16 +366,7 @@ if (isMain) {
       const browserCall = extractBrowserHookCall(stdinPayload);
       if (browserCall) {
         const stateDir = path.dirname(getHubStatePath());
-        let cache = loadAppTitlesCache(stateDir);
-        const hasTitle = Boolean(
-          browserCall.conversationId &&
-            typeof cache[browserCall.conversationId]?.title === 'string' &&
-            cache[browserCall.conversationId].title.trim()
-        );
-        if (!hasTitle) {
-          await syncAppTitles({ stateDir, minIntervalMs: 5_000 });
-          cache = loadAppTitlesCache(stateDir);
-        }
+        const cache = loadAppTitlesCache(stateDir);
         const cachedTitle = browserCall.conversationId
           ? String(cache[browserCall.conversationId]?.title ?? '').trim() || null
           : null;

@@ -765,3 +765,140 @@ export function isHashOnlyNavigation(currentUrl: string, nextUrl: string): boole
     return false;
   }
 }
+
+/**
+ * Checks whether a target coordinate shifted by more than `thresholdPx` CSS pixels
+ * (e.g., due to Chrome's debugger infobar resizing the viewport or a CSS transition).
+ */
+export function hasPointShifted(
+  before: { x: number; y: number },
+  after: { x: number; y: number },
+  thresholdPx = 2
+): boolean {
+  return Math.hypot(after.x - before.x, after.y - before.y) > thresholdPx;
+}
+
+/**
+ * Computes deterministic candidate click coordinates inside the visible intersection
+ * of an element's bounding rect and the viewport: center first, then inset quadrants.
+ */
+export function computeClickSamplePoints(
+  rect: RectLike,
+  viewport?: ViewportBounds | null
+): Array<{ x: number; y: number }> {
+  if (!rect || !(rect.width > 0) || !(rect.height > 0)) {
+    return [];
+  }
+  const hasViewport =
+    Boolean(viewport) &&
+    typeof viewport?.width === 'number' &&
+    viewport.width > 0 &&
+    typeof viewport?.height === 'number' &&
+    viewport.height > 0;
+  const visLeft = hasViewport ? Math.max(0, rect.left) : rect.left;
+  const visRight = hasViewport ? Math.min(viewport!.width, rect.right) : rect.right;
+  const visTop = hasViewport ? Math.max(0, rect.top) : rect.top;
+  const visBottom = hasViewport ? Math.min(viewport!.height, rect.bottom) : rect.bottom;
+  const visW = visRight - visLeft;
+  const visH = visBottom - visTop;
+  if (visW <= 1 || visH <= 1) {
+    return [];
+  }
+
+  const clamp = (x: number, y: number): { x: number; y: number } => ({
+    x: hasViewport
+      ? Math.max(0, Math.min(Math.round(viewport!.width) - 1, Math.round(x)))
+      : Math.round(x),
+    y: hasViewport
+      ? Math.max(0, Math.min(Math.round(viewport!.height) - 1, Math.round(y)))
+      : Math.round(y),
+  });
+
+  const ratios: Array<[number, number]> = [
+    [0.5, 0.5],
+    [0.25, 0.5],
+    [0.75, 0.5],
+    [0.5, 0.25],
+    [0.5, 0.75],
+  ];
+
+  const seen = new Set<string>();
+  const points: Array<{ x: number; y: number }> = [];
+  for (const [rx, ry] of ratios) {
+    const pt = clamp(visLeft + visW * rx, visTop + visH * ry);
+    const key = `${pt.x},${pt.y}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      points.push(pt);
+    }
+  }
+  return points;
+}
+
+/**
+ * Pure FIFO per-key async lock queue with AbortSignal cancellation while waiting.
+ * Keeps concurrent requests on different keys parallel while strictly ordering
+ * operations targeting the same tab.
+ */
+export function createKeyedFifoQueue() {
+  const tails = new Map<number, Promise<void>>();
+
+  return async function runQueued<T>(
+    key: number,
+    signal: AbortSignal,
+    fn: () => Promise<T>,
+    onAbortError: () => Error
+  ): Promise<T> {
+    if (signal.aborted) {
+      throw onAbortError();
+    }
+
+    const prev = tails.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const nextTail = prev.then(() => gate);
+    tails.set(key, nextTail);
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(onAbortError());
+          return;
+        }
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          reject(onAbortError());
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        prev.then(
+          () => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          },
+          () => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          }
+        );
+      });
+
+      if (signal.aborted) {
+        throw onAbortError();
+      }
+      return await fn();
+    } finally {
+      release();
+      if (tails.get(key) === nextTail) {
+        tails.delete(key);
+      }
+    }
+  };
+}

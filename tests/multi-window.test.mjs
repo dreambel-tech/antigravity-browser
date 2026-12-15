@@ -1024,3 +1024,100 @@ test('collapse-new-groups policy collapses new agent groups by default, preserve
     globalThis.chrome = prevChrome;
   }
 });
+
+test('unshareAllTabs({ preserveOwnedTabs: true }) ungroups manually shared tabs without interrupting agent-owned tabs', async () => {
+  const prevChrome = globalThis.chrome;
+  const mockGroups = [];
+  const mockTabs = [
+    { id: 11, windowId: 1, active: false, groupId: -1, mutedInfo: { muted: false } },
+    { id: 12, windowId: 1, active: true, groupId: -1, mutedInfo: { muted: false } },
+  ];
+  let nextGroupId = 900;
+  const ungroupedCalls = [];
+
+  globalThis.chrome = {
+    runtime: { id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
+    storage: {
+      local: { get: async () => ({}), set: async () => {} },
+      session: { get: async () => ({}), set: async () => {} },
+    },
+    tabs: {
+      get: async (id) => mockTabs.find((t) => t.id === id),
+      update: async (id, props) => {
+        const tab = mockTabs.find((t) => t.id === id);
+        if (tab && typeof props.muted === 'boolean') {
+          tab.mutedInfo = { muted: props.muted, reason: 'extension', extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' };
+        }
+        return tab;
+      },
+      query: async (q) => mockTabs.filter((t) => (q.groupId !== undefined ? t.groupId === q.groupId : true)),
+      group: async ({ tabIds, groupId, createProperties }) => {
+        let gid = groupId;
+        if (gid === undefined) {
+          gid = nextGroupId++;
+          mockGroups.push({
+            id: gid,
+            windowId: createProperties?.windowId ?? 1,
+            title: '',
+            color: 'blue',
+            collapsed: false,
+          });
+        }
+        for (const id of tabIds) {
+          const tab = mockTabs.find((t) => t.id === id);
+          if (tab) tab.groupId = gid;
+        }
+        return gid;
+      },
+      ungroup: async (tabIds) => {
+        const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
+        ungroupedCalls.push(ids);
+        for (const id of ids) {
+          const tab = mockTabs.find((t) => t.id === id);
+          if (tab) tab.groupId = -1;
+        }
+      },
+    },
+    tabGroups: {
+      TAB_GROUP_ID_NONE: -1,
+      query: async (q) =>
+        mockGroups.filter((g) => (q.windowId !== undefined ? g.windowId === q.windowId : true)),
+      get: async (id) => mockGroups.find((g) => g.id === id),
+      update: async (id, props) => {
+        const grp = mockGroups.find((g) => g.id === id);
+        if (grp) Object.assign(grp, props);
+        return grp;
+      },
+    },
+  };
+
+  try {
+    const tabGroup = await loadTabGroupModule();
+    // Tab 11 is owned by an active external IDE agent session
+    await tabGroup.ensureAntigravityTabGroup(
+      11,
+      {
+        sessionKey: 'conv:external-ide',
+        label: 'Kuramoto',
+        color: 'blue',
+        isSoloDefault: false,
+      },
+      { assignOwner: true }
+    );
+    // Tab 12 was manually shared from the Side Panel (no owner)
+    await tabGroup.ensureAntigravityTabGroup(12, null, { assignOwner: false });
+
+    const passivelyUnshared = await tabGroup.unshareAllTabs({ preserveOwnedTabs: true });
+    assert.deepEqual(passivelyUnshared, [12]);
+    assert.equal(mockTabs.find((t) => t.id === 11).groupId > 0, true);
+    assert.equal(mockTabs.find((t) => t.id === 12).groupId, -1);
+
+    // Explicit unshareAllTabs() still unshares everything including owned tabs
+    const allUnshared = await tabGroup.unshareAllTabs();
+    assert.deepEqual(allUnshared, [11]);
+    assert.equal(mockTabs.find((t) => t.id === 11).groupId, -1);
+    assert.deepEqual(ungroupedCalls, [[12], [11]]);
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
+});

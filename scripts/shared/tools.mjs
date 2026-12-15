@@ -10,6 +10,26 @@ const SESSION_PARAM_SCHEMA = {
     'Optional short session or agent label (e.g., "research", "checkout-qa") to isolate tabs, colored Tab Groups, and Side Panel handoffs when multiple agents or /swarm workers run in parallel.',
 };
 
+const OPTIONAL_SNAPSHOT_PARAMS = {
+  includeSnapshot: {
+    type: 'boolean',
+    description:
+      'When true, immediately capture and return an accessibility snapshot with fresh [eN] refs in the same response to avoid an extra browser_snapshot round-trip.',
+  },
+  interactiveOnly: {
+    type: 'boolean',
+    description:
+      'Used with includeSnapshot: true to return only interactive, editable, focusable, and landmark nodes.',
+  },
+  maxNodes: {
+    type: 'integer',
+    minimum: 1,
+    maximum: 2000,
+    description:
+      'Used with includeSnapshot: true to cap returned accessibility nodes (default 400).',
+  },
+};
+
 export const MCP_TOOLS = [
   {
     name: 'browser_status',
@@ -100,6 +120,7 @@ export const MCP_TOOLS = [
           maximum: 30000,
           description: 'Maximum load wait timeout in milliseconds (default 12000).',
         },
+        ...OPTIONAL_SNAPSHOT_PARAMS,
       },
       additionalProperties: false,
     },
@@ -172,6 +193,7 @@ export const MCP_TOOLS = [
           maximum: 30000,
           description: 'Maximum load wait timeout in milliseconds (default 15000).',
         },
+        ...OPTIONAL_SNAPSHOT_PARAMS,
       },
       additionalProperties: false,
     },
@@ -270,6 +292,7 @@ export const MCP_TOOLS = [
           },
           description: 'Optional modifier keys held during the click.',
         },
+        ...OPTIONAL_SNAPSHOT_PARAMS,
       },
       additionalProperties: false,
     },
@@ -476,6 +499,7 @@ export const MCP_TOOLS = [
           maximum: 30000,
           description: 'Maximum wait duration in milliseconds (default 5000).',
         },
+        ...OPTIONAL_SNAPSHOT_PARAMS,
       },
       additionalProperties: false,
     },

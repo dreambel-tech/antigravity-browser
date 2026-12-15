@@ -46,8 +46,12 @@ if (!globalRecord[GUARD_PROP]) {
         color: rawMessage.color,
         agentLabel: rawMessage.agentLabel,
       });
+      sendResponse({ ok: true });
+      return false;
     } else if (rawMessage.type === 'OVERLAY_HIDE') {
       unmountOverlay();
+      sendResponse({ ok: true });
+      return false;
     } else if (rawMessage.type === 'OVERLAY_ACTION') {
       const durationMs = moveAgentCursor(
         rawMessage.action,
@@ -56,7 +60,8 @@ if (!globalRecord[GUARD_PROP]) {
         {
           color: rawMessage.color,
           agentLabel: rawMessage.agentLabel,
-        }
+        },
+        { instant: Boolean(rawMessage.instant) }
       );
       sendResponse({ ok: true, durationMs });
       return false;

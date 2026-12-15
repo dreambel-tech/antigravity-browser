@@ -734,20 +734,36 @@ export async function unshareTab(tabId: number): Promise<void> {
 }
 
 /**
- * Removes all tabs from managed Antigravity Tab Groups across all windows.
+ * Removes tabs from managed Antigravity Tab Groups across all windows.
+ * When `preserveOwnedTabs` is true (e.g., passive Side Panel close), tabs
+ * owned by an active agent session are left untouched so closing the panel
+ * does not interrupt an external IDE agent mid-task.
  */
-export async function unshareAllTabs(): Promise<number[]> {
+export async function unshareAllTabs(
+  options: { preserveOwnedTabs?: boolean } = {}
+): Promise<number[]> {
   const { tabs } = await getAntigravitySharedTabs();
+  const preserveOwned = Boolean(options.preserveOwnedTabs);
   const tabIds = tabs
     .map((tab) => tab.id)
-    .filter((id): id is number => typeof id === 'number');
+    .filter((id): id is number => {
+      if (typeof id !== 'number') {
+        return false;
+      }
+      if (preserveOwned && tabOwners.has(id)) {
+        return false;
+      }
+      return true;
+    });
   if (tabIds.length === 0) {
     return [];
   }
   for (const id of tabIds) {
     tabOwners.delete(id);
   }
-  managedGroups.clear();
+  if (!preserveOwned) {
+    managedGroups.clear();
+  }
   persistSessionMaps();
   await Promise.all(tabIds.map((id) => restoreTabMuteIfExtensionMuted(id)));
   try {
