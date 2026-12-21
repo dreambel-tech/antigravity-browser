@@ -84,7 +84,11 @@ const DEFAULT_TOOL_TIMEOUT_MS = 30_000;
 const MAX_HTTP_BODY_BYTES = 1024 * 1024;
 const MAX_PAIR_BODY_BYTES = 4096;
 const EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/([a-p]{32})$/;
-const HANDOFF_IGNORED_TOOLS = new Set(['browser_status', 'browser_list_tabs']);
+const HANDOFF_IGNORED_TOOLS = new Set([
+  'browser_status',
+  'browser_list_tabs',
+  'browser_configure_tab_group',
+]);
 const EXTERNAL_HANDOFF_GROUP_WINDOW_MS = 60_000;
 const EXTERNAL_HANDOFF_TTL_MS = 15 * 60 * 1000;
 const MAX_HANDOFF_ACTIONS = 6;
@@ -236,6 +240,8 @@ function mapToolErrorStatus(errorCode) {
     case 'TAB_NOT_IN_GROUP':
     case 'TAB_OWNED_BY_OTHER_SESSION':
     case 'URL_BLOCKED':
+    case 'AGENT_PREFIX_DISABLED':
+    case 'AGENT_PREFIX_PERMANENT_DISABLED':
       return 403;
     case 'TIMEOUT':
       return 408;
@@ -327,6 +333,8 @@ export function createBridgeHubServer({
    *   aborted: boolean,
    *   seededMessages: Array<Record<string, unknown>> | null,
    *   seededTitle: string | null,
+   *   touchedTabIds: Set<number>,
+   *   sessionKeys: Set<string>,
    * } | null}
    */
   let activeTurn = null;
@@ -577,11 +585,17 @@ export function createBridgeHubServer({
       const derivedLabel = getEffectiveSessionLabel(session);
       sessions.push({
         sessionKey: session.sessionKey,
+        ...(session.migratedFromSessionKey
+          ? { previousSessionKey: session.migratedFromSessionKey }
+          : {}),
         label: isNamedOrMulti ? derivedLabel || 'Agent' : null,
         color: isNamedOrMulti ? session.color : 'blue',
         isSoloDefault: !isNamedOrMulti,
         tabIds: [...session.tabIds],
       });
+      if (session.migratedFromSessionKey) {
+        session.migratedFromSessionKey = null;
+      }
     }
     if (!force && !multiAgent && sessions.length === 0) {
       return;
@@ -1033,10 +1047,85 @@ export function createBridgeHubServer({
   let pingTimer = null;
 
 
-  function notifyExtensionTurnFinished() {
-    if (extensionSocket) {
-      extensionSocket.sendJson({ type: 'turn_finished' });
+  function collectSidePanelTurnCleanupScope(
+    turn = null,
+    conversationId = activeConversationId
+  ) {
+    const sessionKeySet = new Set();
+    if (turn?.sessionKeys) {
+      for (const sk of turn.sessionKeys) {
+        if (typeof sk === 'string' && sk.trim()) {
+          sessionKeySet.add(sk.trim());
+        }
+      }
     }
+    if (typeof conversationId === 'string' && conversationId.trim()) {
+      const cleanConvId = conversationId.trim();
+      const convKey = `conv:${cleanConvId}`;
+      if (agentSessions.has(convKey)) {
+        sessionKeySet.add(convKey);
+      }
+      for (const session of agentSessions.values()) {
+        if (session.callerConversationId === cleanConvId) {
+          sessionKeySet.add(session.sessionKey);
+        }
+      }
+    }
+
+    const busyOtherTabIds = new Set();
+    for (const pending of pendingRequests.values()) {
+      if (
+        pending.tabId !== null &&
+        (!pending.sessionKey || !sessionKeySet.has(pending.sessionKey))
+      ) {
+        busyOtherTabIds.add(pending.tabId);
+      }
+    }
+
+    const tabIdSet = new Set();
+    if (turn?.touchedTabIds) {
+      for (const tid of turn.touchedTabIds) {
+        if (!Number.isInteger(tid) || tid <= 0 || busyOtherTabIds.has(tid)) {
+          continue;
+        }
+        const owner = tabOwners.get(tid);
+        if (!owner || sessionKeySet.has(owner.sessionKey)) {
+          tabIdSet.add(tid);
+        }
+      }
+    }
+    for (const sk of sessionKeySet) {
+      const session = agentSessions.get(sk);
+      if (!session) continue;
+      for (const tid of session.tabIds) {
+        if (Number.isInteger(tid) && tid > 0 && !busyOtherTabIds.has(tid)) {
+          tabIdSet.add(tid);
+        }
+      }
+    }
+
+    return {
+      sessionKeys: [...sessionKeySet],
+      tabIds: [...tabIdSet],
+    };
+  }
+
+  function notifyExtensionTurnFinished(
+    turn = null,
+    conversationId = activeConversationId
+  ) {
+    if (!extensionSocket) {
+      return;
+    }
+    const { sessionKeys, tabIds } = collectSidePanelTurnCleanupScope(
+      turn,
+      conversationId
+    );
+    extensionSocket.sendJson({
+      type: 'turn_finished',
+      sessionKeys,
+      tabIds,
+    });
   }
 
   function clearIdleRunnerTimer() {
@@ -1205,7 +1294,7 @@ export function createBridgeHubServer({
         // Non-fatal persistence error; still broadcast result.
       }
 
-      notifyExtensionTurnFinished();
+      notifyExtensionTurnFinished(turn, finalId);
       broadcastToSidepanels({
         type: 'chat_result',
         conversationId: finalId,
@@ -1220,7 +1309,7 @@ export function createBridgeHubServer({
       if (activeRunner !== runner) return;
       const turn = activeTurn;
       activeTurn = null;
-      notifyExtensionTurnFinished();
+      notifyExtensionTurnFinished(turn, activeConversationId);
       if (turn?.aborted) return;
       broadcastToSidepanels({
         type: 'chat_error',
@@ -1233,7 +1322,7 @@ export function createBridgeHubServer({
       if (activeRunner !== runner) return;
       const turn = activeTurn;
       activeTurn = null;
-      notifyExtensionTurnFinished();
+      notifyExtensionTurnFinished(turn, activeConversationId);
       if (turn?.aborted) return;
       broadcastToSidepanels({
         type: 'chat_error',
@@ -1249,7 +1338,7 @@ export function createBridgeHubServer({
       if (activeRunner !== runner) return;
       const turn = activeTurn;
       activeTurn = null;
-      notifyExtensionTurnFinished();
+      notifyExtensionTurnFinished(turn, activeConversationId);
       if (turn && !turn.aborted) {
         broadcastToSidepanels({
           type: 'chat_error',
@@ -1264,6 +1353,7 @@ export function createBridgeHubServer({
     if (!activeTurn && !activeRunner?.busy) {
       return;
     }
+    const abortedTurn = activeTurn;
     if (activeTurn) {
       activeTurn.aborted = true;
     }
@@ -1273,7 +1363,7 @@ export function createBridgeHubServer({
     } catch {
       // Best-effort abort.
     }
-    notifyExtensionTurnFinished();
+    notifyExtensionTurnFinished(abortedTurn, activeConversationId);
     broadcastToSidepanels({
       type: 'chat_aborted',
       conversationId: activeConversationId,
@@ -1763,6 +1853,12 @@ export function createBridgeHubServer({
           args.tabId > 0
             ? args.tabId
             : null;
+        if (isFromActiveSidePanelTurn && activeTurn) {
+          activeTurn.sessionKeys.add(activeSession.sessionKey);
+          if (requestedTabId !== null) {
+            activeTurn.touchedTabIds.add(requestedTabId);
+          }
+        }
         const sessionPayload = toExtensionSessionPayload(activeSession);
 
         broadcastToSidepanels({
@@ -1821,6 +1917,7 @@ export function createBridgeHubServer({
           ) {
             const upgradedKey = `conv:${detectedApp.id}`;
             agentSessions.delete(DEFAULT_SOLO_SESSION_KEY);
+            activeSession.migratedFromSessionKey = DEFAULT_SOLO_SESSION_KEY;
             activeSession.sessionKey = upgradedKey;
             activeSession.appConversationId = detectedApp.id;
             activeSession.appConversationTitle =
@@ -1927,6 +2024,13 @@ export function createBridgeHubServer({
                 ...(resultUrl ? { url: resultUrl } : {}),
                 ...(resultTitle ? { title: resultTitle } : {}),
               });
+            }
+          }
+
+          if (isFromActiveSidePanelTurn && activeTurn) {
+            activeTurn.sessionKeys.add(activeSession.sessionKey);
+            if (returnedTabId !== null) {
+              activeTurn.touchedTabIds.add(returnedTabId);
             }
           }
 
@@ -2550,6 +2654,8 @@ export function createBridgeHubServer({
 
           if (activeDeleted) {
             const wasTurnRunning = Boolean(activeTurn);
+            const deletedTurn = activeTurn;
+            const deletedConvId = activeConversationId;
             if (activeTurn) {
               activeTurn.aborted = true;
               activeTurn = null;
@@ -2562,7 +2668,7 @@ export function createBridgeHubServer({
               void prevRunner.stop();
             }
             if (wasTurnRunning) {
-              notifyExtensionTurnFinished();
+              notifyExtensionTurnFinished(deletedTurn, deletedConvId);
             }
             broadcastToSidepanels({
               type: 'conversation_started',
@@ -2779,6 +2885,8 @@ export function createBridgeHubServer({
             aborted: false,
             seededMessages,
             seededTitle,
+            touchedTabIds: new Set(),
+            sessionKeys: new Set(),
           };
 
           activeRunner.sendTurn(promptForAgy).catch((err) => {

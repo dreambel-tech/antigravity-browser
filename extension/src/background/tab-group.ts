@@ -1,15 +1,39 @@
 import type {
   AgentTabGroupColor,
+  AgentTabGroupPrefixPolicy,
   TabGroupNameFormat,
   ToolSessionContext,
 } from '../shared/messages';
 
 export const TAB_GROUP_TITLE = 'Antigravity';
+export const MAX_TAB_GROUP_PREFIX_CHARS = 16;
+export const DEFAULT_AGENT_PREFIX_POLICY: AgentTabGroupPrefixPolicy = 'temporary';
 const STORAGE_FORMAT_KEY = 'antigravityTabGroupFormat';
+const STORAGE_PREFIX_KEY = 'antigravityTabGroupPrefix';
+const STORAGE_AGENT_PREFIX_POLICY_KEY = 'antigravityAgentTabGroupPrefixPolicy';
 const STORAGE_MUTE_GROUP_TABS_KEY = 'antigravityMuteGroupTabs';
 const STORAGE_COLLAPSE_NEW_GROUPS_KEY = 'antigravityCollapseNewGroups';
 const SESSION_GROUPS_KEY = 'antigravityManagedGroupsV1';
 const SESSION_OWNERS_KEY = 'antigravityTabOwnersV1';
+const SESSION_PREFIX_OVERRIDES_KEY = 'antigravitySessionPrefixOverridesV1';
+
+export interface SessionPrefixOverride {
+  prefix: string;
+  format?: 'prefix_dot' | 'label_prefix';
+}
+
+export interface AgentTabGroupConfigResult {
+  action: 'read' | 'updated' | 'reset';
+  scope: 'none' | 'temporary' | 'permanent';
+  sessionKey: string;
+  prefix: string;
+  format: 'prefix_dot' | 'label_prefix';
+  defaultPrefix: string;
+  defaultFormat: 'prefix_dot' | 'label_prefix';
+  sessionOverride: SessionPrefixOverride | null;
+  policy: AgentTabGroupPrefixPolicy;
+  updatedGroups: number;
+}
 
 export interface ManagedGroupMeta {
   sessionKey: string;
@@ -25,6 +49,7 @@ export interface TabOwnerMeta {
 
 export interface SyncSessionSpec {
   sessionKey: string;
+  previousSessionKey?: string | null;
   label: string | null;
   color: AgentTabGroupColor;
   isSoloDefault?: boolean;
@@ -88,12 +113,15 @@ export function pickDistinctGroupColor(
   return best;
 }
 
-let currentFormat: TabGroupNameFormat = 'antigravity_dot';
+let currentFormat: 'prefix_dot' | 'label_prefix' = 'prefix_dot';
+let currentPrefix: string = TAB_GROUP_TITLE;
+let currentAgentPrefixPolicy: AgentTabGroupPrefixPolicy = DEFAULT_AGENT_PREFIX_POLICY;
 let currentMuteGroupTabs = true;
 let currentCollapseNewGroups = true;
 let stateHydrated = false;
 const managedGroups = new Map<number, ManagedGroupMeta>();
 const tabOwners = new Map<number, TabOwnerMeta>();
+const sessionPrefixOverrides = new Map<string, SessionPrefixOverride>();
 const windowGroupLocks = new Map<number, Promise<void>>();
 let syncGroupsQueue: Promise<void> = Promise.resolve();
 
@@ -119,11 +147,39 @@ async function withWindowGroupLock<T>(
   }
 }
 
-export function normalizeTabGroupFormat(raw: unknown): TabGroupNameFormat {
-  if (raw === 'agy_dot' || raw === 'label_agy' || raw === 'antigravity_dot') {
+export function normalizeTabGroupFormat(raw: unknown): 'prefix_dot' | 'label_prefix' {
+  if (raw === 'label_prefix' || raw === 'label_agy') {
+    return 'label_prefix';
+  }
+  return 'prefix_dot';
+}
+
+export function normalizeTabGroupPrefix(raw: unknown): string {
+  if (raw === undefined || raw === null) {
+    return TAB_GROUP_TITLE;
+  }
+  if (typeof raw !== 'string') {
+    return TAB_GROUP_TITLE;
+  }
+  const clean = raw
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) {
+    return '';
+  }
+  return clean.length <= MAX_TAB_GROUP_PREFIX_CHARS
+    ? clean
+    : clean.slice(0, MAX_TAB_GROUP_PREFIX_CHARS).trimEnd();
+}
+
+export function normalizeAgentTabGroupPrefixPolicy(
+  raw: unknown
+): AgentTabGroupPrefixPolicy {
+  if (raw === 'off' || raw === 'temporary' || raw === 'permanent') {
     return raw;
   }
-  return 'antigravity_dot';
+  return DEFAULT_AGENT_PREFIX_POLICY;
 }
 
 export function normalizeMuteGroupTabs(raw: unknown): boolean {
@@ -148,24 +204,54 @@ function sanitizeLabel(raw: string | null | undefined): string | null {
   return clean.length <= 22 ? clean : `${clean.slice(0, 21).trimEnd()}…`;
 }
 
+function resolveSessionTitleConfig(sessionKey?: string | null): {
+  prefix: string;
+  format: 'prefix_dot' | 'label_prefix';
+} {
+  const key = typeof sessionKey === 'string' && sessionKey.trim() ? sessionKey.trim() : null;
+  if (key) {
+    const override = sessionPrefixOverrides.get(key);
+    if (override) {
+      return {
+        prefix: override.prefix,
+        format: override.format ?? currentFormat,
+      };
+    }
+  }
+  return {
+    prefix: currentPrefix,
+    format: currentFormat,
+  };
+}
+
 /**
- * Formats a Chrome Tab Group title according to the user's configured format.
+ * Formats a Chrome Tab Group title according to the configured format and prefix.
  */
 export function formatAgentTabGroupTitle(
   label?: string | null,
-  format: TabGroupNameFormat = currentFormat
+  format: TabGroupNameFormat = currentFormat,
+  prefix?: string | null
 ): string {
   const clean = sanitizeLabel(label);
+  const resolvedPrefix =
+    prefix !== undefined
+      ? normalizeTabGroupPrefix(prefix)
+      : format === 'agy_dot' || format === 'label_agy'
+        ? 'AGY'
+        : format === 'antigravity_dot'
+          ? TAB_GROUP_TITLE
+          : currentPrefix;
+
   if (!clean) {
-    return TAB_GROUP_TITLE;
+    return resolvedPrefix;
   }
-  if (format === 'agy_dot') {
-    return `AGY • ${clean}`;
+  if (!resolvedPrefix) {
+    return clean;
   }
-  if (format === 'label_agy') {
-    return `${clean} (AGY)`;
+  if (format === 'label_prefix' || format === 'label_agy') {
+    return `${clean} (${resolvedPrefix})`;
   }
-  return `${TAB_GROUP_TITLE} • ${clean}`;
+  return `${resolvedPrefix} • ${clean}`;
 }
 
 /**
@@ -194,11 +280,27 @@ async function hydrateStateOnce(): Promise<void> {
   try {
     const localData = await chrome.storage?.local?.get?.([
       STORAGE_FORMAT_KEY,
+      STORAGE_PREFIX_KEY,
+      STORAGE_AGENT_PREFIX_POLICY_KEY,
       STORAGE_MUTE_GROUP_TABS_KEY,
       STORAGE_COLLAPSE_NEW_GROUPS_KEY,
     ]);
-    if (localData && STORAGE_FORMAT_KEY in localData) {
-      currentFormat = normalizeTabGroupFormat(localData[STORAGE_FORMAT_KEY]);
+    const rawStoredFormat =
+      localData && STORAGE_FORMAT_KEY in localData
+        ? localData[STORAGE_FORMAT_KEY]
+        : undefined;
+    if (rawStoredFormat !== undefined) {
+      currentFormat = normalizeTabGroupFormat(rawStoredFormat);
+    }
+    if (localData && STORAGE_PREFIX_KEY in localData) {
+      currentPrefix = normalizeTabGroupPrefix(localData[STORAGE_PREFIX_KEY]);
+    } else if (rawStoredFormat === 'agy_dot' || rawStoredFormat === 'label_agy') {
+      currentPrefix = 'AGY';
+    }
+    if (localData && STORAGE_AGENT_PREFIX_POLICY_KEY in localData) {
+      currentAgentPrefixPolicy = normalizeAgentTabGroupPrefixPolicy(
+        localData[STORAGE_AGENT_PREFIX_POLICY_KEY]
+      );
     }
     if (localData && STORAGE_MUTE_GROUP_TABS_KEY in localData) {
       currentMuteGroupTabs = normalizeMuteGroupTabs(
@@ -218,7 +320,11 @@ async function hydrateStateOnce(): Promise<void> {
     if (!sessionStorage?.get) {
       return;
     }
-    const stored = await sessionStorage.get([SESSION_GROUPS_KEY, SESSION_OWNERS_KEY]);
+    const stored = await sessionStorage.get([
+      SESSION_GROUPS_KEY,
+      SESSION_OWNERS_KEY,
+      SESSION_PREFIX_OVERRIDES_KEY,
+    ]);
     const rawGroups = stored?.[SESSION_GROUPS_KEY];
     if (rawGroups && typeof rawGroups === 'object' && !Array.isArray(rawGroups)) {
       for (const [rawId, meta] of Object.entries(rawGroups as Record<string, unknown>)) {
@@ -259,6 +365,22 @@ async function hydrateStateOnce(): Promise<void> {
         }
       }
     }
+    const rawOverrides = stored?.[SESSION_PREFIX_OVERRIDES_KEY];
+    if (rawOverrides && typeof rawOverrides === 'object' && !Array.isArray(rawOverrides)) {
+      for (const [sessionKey, rawOverride] of Object.entries(
+        rawOverrides as Record<string, unknown>
+      )) {
+        const rec = rawOverride as Partial<SessionPrefixOverride> | null;
+        if (sessionKey && rec && typeof rec.prefix === 'string') {
+          sessionPrefixOverrides.set(sessionKey, {
+            prefix: normalizeTabGroupPrefix(rec.prefix),
+            ...(rec.format
+              ? { format: normalizeTabGroupFormat(rec.format) }
+              : {}),
+          });
+        }
+      }
+    }
   } catch {
     // Ignore session storage errors.
   }
@@ -276,43 +398,349 @@ function persistSessionMaps(): void {
   for (const [tid, meta] of tabOwners.entries()) {
     ownersObj[String(tid)] = meta;
   }
+  const overridesObj: Record<string, SessionPrefixOverride> = {};
+  for (const [sessionKey, override] of sessionPrefixOverrides.entries()) {
+    overridesObj[sessionKey] = override;
+  }
   void chrome.storage.session
     .set({
       [SESSION_GROUPS_KEY]: groupsObj,
       [SESSION_OWNERS_KEY]: ownersObj,
+      [SESSION_PREFIX_OVERRIDES_KEY]: overridesObj,
     })
     .catch(() => {});
 }
 
-export async function getTabGroupFormat(): Promise<TabGroupNameFormat> {
+async function retitleManagedGroups(
+  options: { onlySessionKey?: string | null } = {}
+): Promise<number> {
+  if (typeof chrome === 'undefined' || typeof chrome.tabGroups?.query !== 'function') {
+    return 0;
+  }
+  const onlySessionKey =
+    typeof options.onlySessionKey === 'string' && options.onlySessionKey.trim()
+      ? options.onlySessionKey.trim()
+      : null;
+  const groups = await findAntigravityGroups();
+  let updated = 0;
+  let mapsChanged = false;
+  await Promise.all(
+    groups.map(async (group) => {
+      let meta = managedGroups.get(group.id) ?? null;
+      const inferredSessionKey =
+        meta?.sessionKey ?? (group.title === TAB_GROUP_TITLE ? 'default' : null);
+
+      if (onlySessionKey && inferredSessionKey !== onlySessionKey) {
+        return;
+      }
+
+      if (!meta && inferredSessionKey) {
+        const color: AgentTabGroupColor = VALID_COLORS.has(
+          group.color as AgentTabGroupColor
+        )
+          ? (group.color as AgentTabGroupColor)
+          : 'blue';
+        meta = {
+          sessionKey: inferredSessionKey,
+          label: null,
+          color,
+        };
+        managedGroups.set(group.id, meta);
+        mapsChanged = true;
+      }
+
+      if (!meta) {
+        return;
+      }
+
+      const { prefix, format } = resolveSessionTitleConfig(meta.sessionKey);
+      const nextTitle = formatAgentTabGroupTitle(meta.label, format, prefix);
+      if (group.title !== nextTitle) {
+        await chrome.tabGroups?.update?.(group.id, { title: nextTitle }).catch(() => {});
+        updated += 1;
+      }
+    })
+  );
+  if (mapsChanged) {
+    persistSessionMaps();
+  }
+  return updated;
+}
+
+export async function getTabGroupFormat(): Promise<'prefix_dot' | 'label_prefix'> {
   await hydrateStateOnce();
   return currentFormat;
 }
 
+export async function getTabGroupPrefix(): Promise<string> {
+  await hydrateStateOnce();
+  return currentPrefix;
+}
+
+export async function getAgentTabGroupPrefixPolicy(): Promise<AgentTabGroupPrefixPolicy> {
+  await hydrateStateOnce();
+  return currentAgentPrefixPolicy;
+}
+
+export function getSessionPrefixOverride(sessionKey: string): SessionPrefixOverride | null {
+  return sessionPrefixOverrides.get(sessionKey) ?? null;
+}
+
+export function clearSessionPrefixOverride(sessionKey?: string | null): void {
+  if (!sessionKey) {
+    if (sessionPrefixOverrides.size > 0) {
+      sessionPrefixOverrides.clear();
+      persistSessionMaps();
+    }
+    return;
+  }
+  if (sessionPrefixOverrides.delete(sessionKey)) {
+    persistSessionMaps();
+  }
+}
+
 export async function setTabGroupFormat(
   nextFormat: TabGroupNameFormat
-): Promise<TabGroupNameFormat> {
+): Promise<'prefix_dot' | 'label_prefix'> {
   await hydrateStateOnce();
   const normalized = normalizeTabGroupFormat(nextFormat);
   currentFormat = normalized;
-  if (typeof chrome !== 'undefined' && chrome.storage?.local?.set) {
-    await chrome.storage.local.set({ [STORAGE_FORMAT_KEY]: normalized }).catch(() => {});
+  const storagePatch: Record<string, unknown> = {
+    [STORAGE_FORMAT_KEY]: normalized,
+  };
+  // Preserve legacy preset semantics when callers pass old format IDs directly.
+  if (nextFormat === 'agy_dot' || nextFormat === 'label_agy') {
+    currentPrefix = 'AGY';
+    storagePatch[STORAGE_PREFIX_KEY] = currentPrefix;
+  } else if (nextFormat === 'antigravity_dot') {
+    currentPrefix = TAB_GROUP_TITLE;
+    storagePatch[STORAGE_PREFIX_KEY] = currentPrefix;
   }
-  // Retitle all existing managed groups with explicit labels immediately.
-  const groups = await findAntigravityGroups();
-  await Promise.all(
-    groups.map(async (group) => {
-      const meta = managedGroups.get(group.id);
-      if (!meta?.label) {
-        return;
-      }
-      const nextTitle = formatAgentTabGroupTitle(meta.label, normalized);
-      if (group.title !== nextTitle) {
-        await chrome.tabGroups?.update?.(group.id, { title: nextTitle }).catch(() => {});
-      }
-    })
-  );
+  if (typeof chrome !== 'undefined' && chrome.storage?.local?.set) {
+    await chrome.storage.local.set(storagePatch).catch(() => {});
+  }
+  await retitleManagedGroups();
   return normalized;
+}
+
+export async function setTabGroupPrefix(nextPrefix: string): Promise<string> {
+  await hydrateStateOnce();
+  const normalized = normalizeTabGroupPrefix(nextPrefix);
+  currentPrefix = normalized;
+  if (typeof chrome !== 'undefined' && chrome.storage?.local?.set) {
+    await chrome.storage.local
+      .set({ [STORAGE_PREFIX_KEY]: normalized })
+      .catch(() => {});
+  }
+  await retitleManagedGroups();
+  return normalized;
+}
+
+export async function setAgentTabGroupPrefixPolicy(
+  nextPolicy: AgentTabGroupPrefixPolicy
+): Promise<AgentTabGroupPrefixPolicy> {
+  await hydrateStateOnce();
+  const normalized = normalizeAgentTabGroupPrefixPolicy(nextPolicy);
+  currentAgentPrefixPolicy = normalized;
+  if (typeof chrome !== 'undefined' && chrome.storage?.local?.set) {
+    await chrome.storage.local
+      .set({ [STORAGE_AGENT_PREFIX_POLICY_KEY]: normalized })
+      .catch(() => {});
+  }
+  return normalized;
+}
+
+export async function configureTabGroupFromAgent(options: {
+  prefix?: unknown;
+  format?: unknown;
+  scope?: unknown;
+  reset?: unknown;
+  sessionKey?: string | null;
+}): Promise<
+  | { ok: true; data: AgentTabGroupConfigResult }
+  | { ok: false; code: string; message: string }
+> {
+  await hydrateStateOnce();
+  const targetSessionKey =
+    typeof options.sessionKey === 'string' && options.sessionKey.trim()
+      ? options.sessionKey.trim()
+      : 'default';
+
+  const hasPrefix = options.prefix !== undefined;
+  const hasFormat = options.format !== undefined;
+  const reset = options.reset === true;
+
+  if (hasPrefix && typeof options.prefix !== 'string') {
+    return {
+      ok: false,
+      code: 'INVALID_ARGUMENT',
+      message: 'prefix must be a string (use "" for no prefix).',
+    };
+  }
+  if (
+    hasFormat &&
+    options.format !== 'prefix_dot' &&
+    options.format !== 'label_prefix' &&
+    options.format !== 'antigravity_dot' &&
+    options.format !== 'agy_dot' &&
+    options.format !== 'label_agy'
+  ) {
+    return {
+      ok: false,
+      code: 'INVALID_ARGUMENT',
+      message: 'format must be "prefix_dot" or "label_prefix".',
+    };
+  }
+
+  // Read-only inspection is always permitted.
+  if (!hasPrefix && !hasFormat && !reset) {
+    const resolved = resolveSessionTitleConfig(targetSessionKey);
+    return {
+      ok: true,
+      data: {
+        action: 'read',
+        scope: 'none',
+        sessionKey: targetSessionKey,
+        prefix: resolved.prefix,
+        format: resolved.format,
+        defaultPrefix: currentPrefix,
+        defaultFormat: currentFormat,
+        sessionOverride: sessionPrefixOverrides.get(targetSessionKey) ?? null,
+        policy: currentAgentPrefixPolicy,
+        updatedGroups: 0,
+      },
+    };
+  }
+
+  const rawScope = options.scope === undefined ? 'temporary' : options.scope;
+  if (rawScope !== 'temporary' && rawScope !== 'permanent') {
+    return {
+      ok: false,
+      code: 'INVALID_ARGUMENT',
+      message: 'scope must be "temporary" or "permanent".',
+    };
+  }
+
+  if (currentAgentPrefixPolicy === 'off') {
+    return {
+      ok: false,
+      code: 'AGENT_PREFIX_DISABLED',
+      message:
+        'Agent tab group prefix configuration is disabled in extension Settings. Enable "Temporary" or "Temp & perm" under Settings → Tab Groups.',
+    };
+  }
+
+  if (rawScope === 'permanent' && currentAgentPrefixPolicy !== 'permanent') {
+    return {
+      ok: false,
+      code: 'AGENT_PREFIX_PERMANENT_DISABLED',
+      message:
+        'Permanent tab group prefix changes by agents are disabled in extension Settings. Enable "Temp & perm" under Settings → Tab Groups, or use scope: "temporary" for this session only.',
+    };
+  }
+
+  if (rawScope === 'temporary') {
+    if (reset) {
+      sessionPrefixOverrides.delete(targetSessionKey);
+      persistSessionMaps();
+      const updatedGroups = await retitleManagedGroups({
+        onlySessionKey: targetSessionKey,
+      });
+      const resolved = resolveSessionTitleConfig(targetSessionKey);
+      return {
+        ok: true,
+        data: {
+          action: 'reset',
+          scope: 'temporary',
+          sessionKey: targetSessionKey,
+          prefix: resolved.prefix,
+          format: resolved.format,
+          defaultPrefix: currentPrefix,
+          defaultFormat: currentFormat,
+          sessionOverride: null,
+          policy: currentAgentPrefixPolicy,
+          updatedGroups,
+        },
+      };
+    }
+
+    const existing = sessionPrefixOverrides.get(targetSessionKey);
+    const nextPrefix = hasPrefix
+      ? normalizeTabGroupPrefix(options.prefix)
+      : existing?.prefix ?? currentPrefix;
+    const nextFormat = hasFormat
+      ? normalizeTabGroupFormat(options.format)
+      : existing?.format;
+    const nextOverride: SessionPrefixOverride = {
+      prefix: nextPrefix,
+      ...(nextFormat ? { format: nextFormat } : {}),
+    };
+    sessionPrefixOverrides.set(targetSessionKey, nextOverride);
+    persistSessionMaps();
+    const updatedGroups = await retitleManagedGroups({
+      onlySessionKey: targetSessionKey,
+    });
+    const resolved = resolveSessionTitleConfig(targetSessionKey);
+    return {
+      ok: true,
+      data: {
+        action: 'updated',
+        scope: 'temporary',
+        sessionKey: targetSessionKey,
+        prefix: resolved.prefix,
+        format: resolved.format,
+        defaultPrefix: currentPrefix,
+        defaultFormat: currentFormat,
+        sessionOverride: nextOverride,
+        policy: currentAgentPrefixPolicy,
+        updatedGroups,
+      },
+    };
+  }
+
+  // Permanent scope: update persisted user defaults and clear calling session's temporary override.
+  sessionPrefixOverrides.delete(targetSessionKey);
+  persistSessionMaps();
+
+  const storagePatch: Record<string, unknown> = {};
+  if (reset) {
+    currentPrefix = TAB_GROUP_TITLE;
+    currentFormat = 'prefix_dot';
+    storagePatch[STORAGE_PREFIX_KEY] = currentPrefix;
+    storagePatch[STORAGE_FORMAT_KEY] = currentFormat;
+  } else {
+    if (hasPrefix) {
+      currentPrefix = normalizeTabGroupPrefix(options.prefix);
+      storagePatch[STORAGE_PREFIX_KEY] = currentPrefix;
+    }
+    if (hasFormat) {
+      currentFormat = normalizeTabGroupFormat(options.format);
+      storagePatch[STORAGE_FORMAT_KEY] = currentFormat;
+    }
+  }
+  if (
+    Object.keys(storagePatch).length > 0 &&
+    typeof chrome !== 'undefined' &&
+    chrome.storage?.local?.set
+  ) {
+    await chrome.storage.local.set(storagePatch).catch(() => {});
+  }
+  const updatedGroups = await retitleManagedGroups();
+  return {
+    ok: true,
+    data: {
+      action: reset ? 'reset' : 'updated',
+      scope: 'permanent',
+      sessionKey: targetSessionKey,
+      prefix: currentPrefix,
+      format: currentFormat,
+      defaultPrefix: currentPrefix,
+      defaultFormat: currentFormat,
+      sessionOverride: null,
+      policy: currentAgentPrefixPolicy,
+      updatedGroups,
+    },
+  };
 }
 
 /**
@@ -554,9 +982,13 @@ export async function ensureAntigravityTabGroup(
       : VALID_COLORS.has(session.color)
         ? session.color
         : 'blue';
-    const targetTitle = isSolo
-      ? TAB_GROUP_TITLE
-      : formatAgentTabGroupTitle(label, currentFormat);
+    const { prefix: effectivePrefix, format: effectiveFormat } =
+      resolveSessionTitleConfig(sessionKey);
+    const targetTitle = formatAgentTabGroupTitle(
+      isSolo ? null : label,
+      effectiveFormat,
+      effectivePrefix
+    );
 
     const existing = await findAntigravityGroup(tab.windowId, sessionKey);
     let groupId: number;
@@ -647,6 +1079,17 @@ export async function syncManagedGroupsWithSessions(
     const groupsById = new Map(allGroups.map((g) => [g.id, g]));
 
     for (const spec of sessions) {
+      if (
+        spec.previousSessionKey &&
+        spec.previousSessionKey !== spec.sessionKey &&
+        sessionPrefixOverrides.has(spec.previousSessionKey) &&
+        !sessionPrefixOverrides.has(spec.sessionKey)
+      ) {
+        const inherited = sessionPrefixOverrides.get(spec.previousSessionKey)!;
+        sessionPrefixOverrides.delete(spec.previousSessionKey);
+        sessionPrefixOverrides.set(spec.sessionKey, inherited);
+      }
+
       const isSolo = !multiAgent && Boolean(spec.isSoloDefault);
       const label = isSolo ? null : sanitizeLabel(spec.label);
       const color: AgentTabGroupColor = isSolo
@@ -654,9 +1097,6 @@ export async function syncManagedGroupsWithSessions(
         : VALID_COLORS.has(spec.color)
           ? spec.color
           : 'blue';
-      const nextTitle = isSolo
-        ? TAB_GROUP_TITLE
-        : formatAgentTabGroupTitle(label, currentFormat);
 
       const groupIdsToUpdate = new Set<number>();
       for (const [gid, meta] of managedGroups.entries()) {
@@ -675,6 +1115,18 @@ export async function syncManagedGroupsWithSessions(
               tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE &&
               groupsById.has(tab.groupId)
             ) {
+              const prevMeta = managedGroups.get(tab.groupId);
+              if (
+                prevMeta &&
+                prevMeta.sessionKey === 'default' &&
+                spec.sessionKey !== 'default' &&
+                sessionPrefixOverrides.has('default') &&
+                !sessionPrefixOverrides.has(spec.sessionKey)
+              ) {
+                const inherited = sessionPrefixOverrides.get('default')!;
+                sessionPrefixOverrides.delete('default');
+                sessionPrefixOverrides.set(spec.sessionKey, inherited);
+              }
               groupIdsToUpdate.add(tab.groupId);
             }
           } catch {
@@ -682,6 +1134,14 @@ export async function syncManagedGroupsWithSessions(
           }
         }
       }
+
+      const { prefix: effectivePrefix, format: effectiveFormat } =
+        resolveSessionTitleConfig(spec.sessionKey);
+      const nextTitle = formatAgentTabGroupTitle(
+        isSolo ? null : label,
+        effectiveFormat,
+        effectivePrefix
+      );
 
       for (const gid of groupIdsToUpdate) {
         const grp = groupsById.get(gid);
@@ -763,6 +1223,7 @@ export async function unshareAllTabs(
   }
   if (!preserveOwned) {
     managedGroups.clear();
+    sessionPrefixOverrides.clear();
   }
   persistSessionMaps();
   await Promise.all(tabIds.map((id) => restoreTabMuteIfExtensionMuted(id)));

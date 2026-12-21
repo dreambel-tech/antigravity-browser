@@ -8,6 +8,7 @@ import {
   BrowserControlError,
   cancelBrowserToolRequest,
   detachAllDebuggers,
+  detachScopedDebuggers,
   emergencyStopAll,
   executeBrowserTool,
   releaseTabControl,
@@ -15,6 +16,7 @@ import {
 } from './cdp-controller';
 import {
   type SyncSessionSpec,
+  clearSessionPrefixOverride,
   getManagedGroupsSnapshot,
   syncManagedGroupsWithSessions,
   unshareTab,
@@ -426,6 +428,29 @@ export async function connectToBridge(
         }
 
         if (msg.type === 'turn_finished') {
+          const hasScopedPayload =
+            Array.isArray(msg.tabIds) || Array.isArray(msg.sessionKeys);
+          if (hasScopedPayload) {
+            const sessionKeys = Array.isArray(msg.sessionKeys)
+              ? msg.sessionKeys.filter(
+                  (key): key is string =>
+                    typeof key === 'string' && key.trim().length > 0
+                )
+              : [];
+            const tabIds = Array.isArray(msg.tabIds)
+              ? msg.tabIds.filter(
+                  (id): id is number =>
+                    typeof id === 'number' && Number.isInteger(id) && id > 0
+                )
+              : [];
+            for (const sessionKey of sessionKeys) {
+              clearActiveActionsForSession(sessionKey);
+            }
+            if (tabIds.length > 0 || sessionKeys.length > 0) {
+              void detachScopedDebuggers({ tabIds, sessionKeys });
+            }
+            return;
+          }
           clearActiveActionsForSession(null);
           void detachAllDebuggers();
           return;
@@ -447,6 +472,7 @@ export async function connectToBridge(
               )
             : [];
           clearActiveActionsForSession(targetSessionKey);
+          clearSessionPrefixOverride(targetSessionKey);
           void Promise.all(detachTabIds.map((id) => releaseTabControl(id)))
             .then(() => Promise.all(ungroupTabIds.map((id) => unshareTab(id))))
             .then(() => {

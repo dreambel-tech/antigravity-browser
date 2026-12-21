@@ -25,6 +25,7 @@ import {
 } from './cdp-helpers';
 import {
   TAB_GROUP_TITLE,
+  configureTabGroupFromAgent,
   ensureAntigravityTabGroup,
   getAntigravitySharedTabs,
   getManagedGroupMeta,
@@ -299,6 +300,37 @@ export async function detachAllDebuggers(): Promise<void> {
   }
   const tabsToRelease = new Set(attachedTabs);
   await Promise.all([...tabsToRelease].map((tabId) => detachDebugger(tabId)));
+}
+
+export async function detachScopedDebuggers(options: {
+  tabIds?: number[];
+  sessionKeys?: string[];
+}): Promise<void> {
+  const allowedSessions = new Set(
+    (options.sessionKeys ?? [])
+      .filter((key): key is string => typeof key === 'string' && key.trim().length > 0)
+      .map((key) => key.trim())
+  );
+  const candidateTabs = new Set<number>();
+
+  for (const rawId of options.tabIds ?? []) {
+    if (typeof rawId === 'number' && Number.isInteger(rawId) && rawId > 0) {
+      const owner = getTabOwner(rawId);
+      if (!owner || allowedSessions.has(owner.sessionKey)) {
+        candidateTabs.add(rawId);
+      }
+    }
+  }
+  for (const sessionKey of allowedSessions) {
+    for (const tabId of getSessionTabIds(sessionKey)) {
+      candidateTabs.add(tabId);
+    }
+  }
+
+  const tabsToDetach = [...candidateTabs].filter(
+    (tabId) => attachedTabs.has(tabId) && !hasActiveRequestForTab(tabId)
+  );
+  await Promise.all(tabsToDetach.map((tabId) => detachDebugger(tabId)));
 }
 
 export async function releaseTabControl(tabId: number): Promise<void> {
@@ -1666,11 +1698,25 @@ export async function executeBrowserTool(
   );
   const label = getActionLabel(tool);
   let targetTabForOverlay: number | null = null;
-  if (tool !== 'browser_list_tabs') {
+  if (tool !== 'browser_list_tabs' && tool !== 'browser_configure_tab_group') {
     onActivity?.(label);
   }
 
   try {
+    if (tool === 'browser_configure_tab_group') {
+      const configured = await configureTabGroupFromAgent({
+        prefix: args.prefix,
+        format: args.format,
+        scope: args.scope,
+        reset: args.reset,
+        sessionKey: session?.sessionKey ?? null,
+      });
+      if (!configured.ok) {
+        throw new BrowserControlError(configured.code, configured.message);
+      }
+      return { data: configured.data, origin: null };
+    }
+
     if (tool === 'browser_list_tabs') {
       const { groups, tabs } = await getAntigravitySharedTabs();
       if (groups.length === 0) {

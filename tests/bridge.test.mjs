@@ -3348,12 +3348,14 @@ test('extension bridge-client honors ~700ms grace period and /health probe after
     export class BrowserControlError extends Error { constructor(code, message) { super(message); this.code = code; } }
     export function cancelBrowserToolRequest() {}
     export async function detachAllDebuggers() {}
+    export async function detachScopedDebuggers() {}
     export async function emergencyStopAll() {}
     export async function executeBrowserTool() { return { data: null, origin: null }; }
     export async function releaseTabControl() {}
     export async function stopSessionControl() {}
   `);
   const noopTabGroupUrl = transpile(`
+    export function clearSessionPrefixOverride() {}
     export async function syncManagedGroupsWithSessions() {}
     export async function getManagedGroupsSnapshot() { return []; }
     export async function unshareTab() {}
@@ -4041,5 +4043,320 @@ test('/ipc/session-stop prompts once for leftover background tabs, respects keep
   } finally {
     await hub.stop();
     fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('Side Panel turn_finished is scoped to Side Panel tabs/sessions and never detaches a concurrent App agent', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-turn-scoped-'));
+  let resolveTurn = null;
+
+  class ControlledRunner extends EventEmitter {
+    constructor() {
+      super();
+      this.conversationId = 'conv-sidepanel-scoped';
+      this.running = true;
+      this.busy = false;
+    }
+
+    async sendTurn() {
+      this.busy = true;
+      queueMicrotask(() => {
+        this.emit('init', { conversationId: this.conversationId });
+      });
+      await new Promise((resolve) => {
+        resolveTurn = () => {
+          this.busy = false;
+          this.emit('result', {
+            conversationId: this.conversationId,
+            status: 'SUCCESS',
+            response: 'Done',
+            durationSeconds: 0.2,
+          });
+          resolve();
+        };
+      });
+    }
+
+    async abortTurn() {
+      this.busy = false;
+    }
+
+    async stop() {
+      this.running = false;
+      this.busy = false;
+    }
+  }
+
+  const hub = createBridgeHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir,
+    pingIntervalMs: 0,
+    runnerFactory: () => new ControlledRunner(),
+  });
+  const { host, port } = await hub.start();
+  const baseUrl = `http://${host}:${port}`;
+
+  try {
+    const pairCode = hub.getPairingCode();
+    const pairRes = await fetch(`${baseUrl}/pair`, {
+      method: 'POST',
+      headers: {
+        Origin: VALID_EXT_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: pairCode }),
+    });
+    const pairData = await pairRes.json();
+
+    const extWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/extension',
+      origin: VALID_EXT_ORIGIN,
+    });
+    extWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(extWs, (m) => m.type === 'auth_ok');
+
+    const spWs = await connectRawWebSocket({
+      host,
+      port,
+      pathname: '/ws/sidepanel',
+      origin: VALID_EXT_ORIGIN,
+    });
+    spWs.sendJson({ type: 'auth', token: pairData.token });
+    await nextJsonFrame(spWs, (m) => m.type === 'auth_ok');
+
+    const callTool = async (body, responseData) => {
+      const p = fetch(`${baseUrl}/ipc/tool`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Antigravity-Hub-Secret': hub.getHubSecret(),
+        },
+        body: JSON.stringify(body),
+      });
+      const reqFrame = await nextJsonFrame(extWs, (m) => m.type === 'tool_request');
+      extWs.sendJson({
+        type: 'tool_response',
+        requestId: reqFrame.requestId,
+        ok: true,
+        origin: 'https://example.com',
+        data: responseData,
+      });
+      assert.equal((await p).status, 200);
+    };
+
+    // 1. Concurrent App agent opens tab 501
+    await callTool(
+      {
+        tool: 'browser_open_tab',
+        args: { url: 'https://app.example.com' },
+        callerConversationId: 'conv-app-concurrent',
+        shimInstanceId: 'shim-app-1',
+      },
+      { tabId: 501, url: 'https://app.example.com', title: 'App Tab' }
+    );
+
+    // 2. Side Panel turn #1 touches manually shared tab 502 and opens tab 503
+    spWs.sendJson({ type: 'chat_send', content: 'Inspect shared tab and open helper' });
+    await nextJsonFrame(spWs, (m) => m.type === 'chat_init');
+
+    await callTool(
+      {
+        tool: 'browser_snapshot',
+        args: { tabId: 502 },
+        callerSource: 'sidepanel',
+        shimInstanceId: 'shim-sp-1',
+      },
+      { tabId: 502, snapshot: 'ok' }
+    );
+    await callTool(
+      {
+        tool: 'browser_open_tab',
+        args: { url: 'https://sp.example.com' },
+        callerSource: 'sidepanel',
+        shimInstanceId: 'shim-sp-1',
+      },
+      { tabId: 503, url: 'https://sp.example.com', title: 'SP Tab' }
+    );
+
+    resolveTurn();
+    const turnFinished1 = await nextJsonFrame(extWs, (m) => m.type === 'turn_finished');
+    await nextJsonFrame(spWs, (m) => m.type === 'chat_result');
+
+    assert.deepEqual(turnFinished1.tabIds.sort((a, b) => a - b), [502, 503]);
+    assert.ok(!turnFinished1.tabIds.includes(501), 'must never include concurrent App tab 501');
+    assert.ok(turnFinished1.sessionKeys.includes('shim:shim-sp-1'));
+    assert.ok(!turnFinished1.sessionKeys.includes('conv:conv-app-concurrent'));
+
+    // 3. Side Panel turn #2 does NOT touch any browser tab at all -> empty scope
+    spWs.sendJson({ type: 'chat_send', content: 'Pure text answer without browser tools' });
+    await nextJsonFrame(spWs, (m) => m.type === 'chat_init');
+    resolveTurn();
+    const turnFinished2 = await nextJsonFrame(extWs, (m) => m.type === 'turn_finished');
+    await nextJsonFrame(spWs, (m) => m.type === 'chat_result');
+
+    assert.deepEqual(turnFinished2.tabIds, []);
+    assert.deepEqual(turnFinished2.sessionKeys, []);
+
+    spWs.close();
+    extWs.close();
+  } finally {
+    await hub.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('extension bridge-client uses detachScopedDebuggers for scoped turn_finished without clearing other sessions', async () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(__dirname, '..');
+  const require = createRequire(import.meta.url);
+  const ts = require(path.join(repoRoot, 'extension', 'node_modules', 'typescript'));
+
+  const transpile = (source) => {
+    const { outputText } = ts.transpileModule(source, {
+      compilerOptions: {
+        module: ts.ModuleKind.ESNext,
+        target: ts.ScriptTarget.ES2022,
+      },
+    });
+    return `data:text/javascript;base64,${Buffer.from(outputText, 'utf8').toString('base64')}`;
+  };
+
+  const messagesSrc = await fs.promises.readFile(
+    path.join(repoRoot, 'extension', 'src', 'shared', 'messages.ts'),
+    'utf8'
+  );
+  const messagesUrl = transpile(messagesSrc);
+
+  globalThis.__testDetachAllCalls = 0;
+  globalThis.__testDetachScopedCalls = [];
+  const mockCdpUrl = transpile(`
+    export class BrowserControlError extends Error { constructor(code, message) { super(message); this.code = code; } }
+    export function cancelBrowserToolRequest() {}
+    export async function detachAllDebuggers() { globalThis.__testDetachAllCalls += 1; }
+    export async function detachScopedDebuggers(opts) { globalThis.__testDetachScopedCalls.push(opts); }
+    export async function emergencyStopAll() {}
+    export async function executeBrowserTool(tool, args, onActivity) {
+      onActivity?.('Working');
+      await new Promise((r) => setTimeout(r, 80));
+      return { data: null, origin: null };
+    }
+    export async function releaseTabControl() {}
+    export async function stopSessionControl() {}
+  `);
+  const noopTabGroupUrl = transpile(`
+    export function clearSessionPrefixOverride() {}
+    export async function syncManagedGroupsWithSessions() {}
+    export async function getManagedGroupsSnapshot() { return []; }
+    export async function unshareTab() {}
+  `);
+
+  const bridgeClientSrc = await fs.promises.readFile(
+    path.join(repoRoot, 'extension', 'src', 'background', 'bridge-client.ts'),
+    'utf8'
+  );
+  const rewritten = bridgeClientSrc
+    .replace(/['"]\.\.\/shared\/messages['"]/g, JSON.stringify(messagesUrl))
+    .replace(/['"]\.\/cdp-controller['"]/g, JSON.stringify(mockCdpUrl))
+    .replace(/['"]\.\/tab-group['"]/g, JSON.stringify(noopTabGroupUrl));
+
+  const prevChrome = globalThis.chrome;
+  const prevWebSocket = globalThis.WebSocket;
+  const prevFetch = globalThis.fetch;
+  const sockets = [];
+
+  class MockWebSocket extends EventTarget {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = MockWebSocket.CONNECTING;
+      sockets.push(this);
+      queueMicrotask(() => {
+        this.readyState = MockWebSocket.OPEN;
+        this.dispatchEvent(new Event('open'));
+      });
+    }
+    send() {}
+    close() {
+      this.readyState = MockWebSocket.CLOSED;
+    }
+    emitMessage(obj) {
+      const evt = new Event('message');
+      evt.data = JSON.stringify(obj);
+      this.dispatchEvent(evt);
+    }
+  }
+
+  globalThis.chrome = {
+    storage: {
+      local: {
+        async get() {
+          return { antigravityExtensionToken: 'tok-scoped-turn' };
+        },
+        async set() {},
+        async remove() {},
+      },
+    },
+  };
+  globalThis.WebSocket = MockWebSocket;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return { ok: true };
+    },
+  });
+
+  try {
+    const bridgeClient = await import(transpile(rewritten));
+    const connectPromise = bridgeClient.connectToBridge();
+    await new Promise((r) => setTimeout(r, 15));
+    sockets[0].emitMessage({ type: 'auth_ok', extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' });
+    await connectPromise;
+
+    // Start an in-flight tool request for App session 'conv:app-1'
+    sockets[0].emitMessage({
+      type: 'tool_request',
+      requestId: 'req-app-1',
+      tool: 'browser_snapshot',
+      args: { tabId: 501 },
+      session: { sessionKey: 'conv:app-1', label: 'App', color: 'purple', isSoloDefault: false },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(bridgeClient.getBridgeConnectionState().activeSessionActions.length, 1);
+
+    // Side Panel sends scoped turn_finished with empty scope -> must NOT detach anything or clear conv:app-1
+    sockets[0].emitMessage({ type: 'turn_finished', sessionKeys: [], tabIds: [] });
+    assert.equal(globalThis.__testDetachAllCalls, 0);
+    assert.equal(globalThis.__testDetachScopedCalls.length, 0);
+    assert.equal(bridgeClient.getBridgeConnectionState().activeSessionActions.length, 1);
+
+    // Side Panel sends scoped turn_finished for its own session -> uses detachScopedDebuggers only
+    sockets[0].emitMessage({
+      type: 'turn_finished',
+      sessionKeys: ['shim:sp-1'],
+      tabIds: [502],
+    });
+    assert.equal(globalThis.__testDetachAllCalls, 0);
+    assert.deepEqual(globalThis.__testDetachScopedCalls, [
+      { tabIds: [502], sessionKeys: ['shim:sp-1'] },
+    ]);
+    assert.equal(bridgeClient.getBridgeConnectionState().activeSessionActions.length, 1);
+    assert.equal(
+      bridgeClient.getBridgeConnectionState().activeSessionActions[0].sessionKey,
+      'conv:app-1'
+    );
+  } finally {
+    delete globalThis.__testDetachAllCalls;
+    delete globalThis.__testDetachScopedCalls;
+    globalThis.chrome = prevChrome;
+    globalThis.WebSocket = prevWebSocket;
+    globalThis.fetch = prevFetch;
   }
 });

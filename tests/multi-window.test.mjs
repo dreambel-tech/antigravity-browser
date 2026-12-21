@@ -1121,3 +1121,238 @@ test('unshareAllTabs({ preserveOwnedTabs: true }) ungroups manually shared tabs 
     globalThis.chrome = prevChrome;
   }
 });
+
+test('custom Tab Group prefixes, empty prefix, and agent prefix policy (off / temporary / permanent)', async () => {
+  const prevChrome = globalThis.chrome;
+  const localStore = {};
+  const sessionStore = {};
+  const mockTabs = [
+    { id: 201, windowId: 1, groupId: -1, active: false, title: 'Docs', url: 'https://docs.example.com' },
+    { id: 202, windowId: 1, groupId: -1, active: false, title: 'QA', url: 'https://qa.example.com' },
+    { id: 203, windowId: 1, groupId: -1, active: false, title: 'Solo', url: 'https://solo.example.com' },
+  ];
+  const mockGroups = [
+    // Unrelated user group that happens to share a custom prefix name ("Work")
+    { id: 999, windowId: 1, title: 'Work', color: 'grey', collapsed: false },
+  ];
+  let nextGroupId = 800;
+
+  globalThis.chrome = {
+    storage: {
+      local: {
+        get: async (keys) => {
+          const out = {};
+          for (const k of Array.isArray(keys) ? keys : [keys]) {
+            if (k in localStore) out[k] = localStore[k];
+          }
+          return out;
+        },
+        set: async (obj) => {
+          Object.assign(localStore, obj);
+        },
+      },
+      session: {
+        get: async (keys) => {
+          const out = {};
+          for (const k of Array.isArray(keys) ? keys : [keys]) {
+            if (k in sessionStore) out[k] = sessionStore[k];
+          }
+          return out;
+        },
+        set: async (obj) => {
+          Object.assign(sessionStore, obj);
+        },
+      },
+    },
+    tabs: {
+      get: async (id) => {
+        const tab = mockTabs.find((t) => t.id === id);
+        if (!tab) throw new Error('Missing tab');
+        return tab;
+      },
+      query: async (filter) =>
+        mockTabs.filter(
+          (t) =>
+            (filter.groupId === undefined || t.groupId === filter.groupId) &&
+            (filter.windowId === undefined || t.windowId === filter.windowId)
+        ),
+      update: async () => {},
+      group: async ({ tabIds, groupId, createProperties }) => {
+        let gid = groupId;
+        if (gid === undefined) {
+          gid = nextGroupId++;
+          mockGroups.push({
+            id: gid,
+            windowId: createProperties?.windowId ?? 1,
+            title: '',
+            color: 'blue',
+            collapsed: false,
+          });
+        }
+        for (const id of tabIds) {
+          const tab = mockTabs.find((t) => t.id === id);
+          if (tab) tab.groupId = gid;
+        }
+        return gid;
+      },
+      ungroup: async (tabIds) => {
+        const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
+        for (const id of ids) {
+          const tab = mockTabs.find((t) => t.id === id);
+          if (tab) tab.groupId = -1;
+        }
+      },
+    },
+    tabGroups: {
+      TAB_GROUP_ID_NONE: -1,
+      query: async (q) =>
+        mockGroups.filter((g) => (q.windowId !== undefined ? g.windowId === q.windowId : true)),
+      get: async (id) => mockGroups.find((g) => g.id === id),
+      update: async (id, props) => {
+        const grp = mockGroups.find((g) => g.id === id);
+        if (grp) Object.assign(grp, props);
+        return grp;
+      },
+    },
+  };
+
+  try {
+    const tabGroup = await loadTabGroupModule();
+    // Reset to defaults in case an earlier test mutated cached module state
+    await tabGroup.setTabGroupPrefix('Antigravity');
+    await tabGroup.setTabGroupFormat('prefix_dot');
+    await tabGroup.setAgentTabGroupPrefixPolicy('temporary');
+    tabGroup.clearSessionPrefixOverride(null);
+
+    // 1. Normalization and formatting with custom & empty prefixes
+    assert.equal(tabGroup.normalizeTabGroupPrefix('  Work\tSpace  '), 'Work Space');
+    assert.equal(tabGroup.normalizeTabGroupPrefix('   '), '');
+    assert.equal(tabGroup.normalizeTabGroupPrefix('12345678901234567890').length, 16);
+    assert.equal(tabGroup.formatAgentTabGroupTitle('Research', 'prefix_dot', 'Work'), 'Work • Research');
+    assert.equal(tabGroup.formatAgentTabGroupTitle('Research', 'label_prefix', 'Work'), 'Research (Work)');
+    assert.equal(tabGroup.formatAgentTabGroupTitle('Research', 'prefix_dot', ''), 'Research');
+    assert.equal(tabGroup.formatAgentTabGroupTitle('Research', 'label_prefix', ''), 'Research');
+    assert.equal(tabGroup.formatAgentTabGroupTitle(null, 'prefix_dot', 'Work'), 'Work');
+    assert.equal(tabGroup.formatAgentTabGroupTitle(null, 'prefix_dot', ''), '');
+
+    // 2. Setting custom prefix "Work" retitles managed groups but NEVER claims unrelated user group #999
+    const g1 = await tabGroup.ensureAntigravityTabGroup(
+      201,
+      { sessionKey: 'session:alpha', label: 'Docs', color: 'blue', isSoloDefault: false },
+      { assignOwner: true }
+    );
+    const g2 = await tabGroup.ensureAntigravityTabGroup(
+      202,
+      { sessionKey: 'session:beta', label: 'QA', color: 'purple', isSoloDefault: false },
+      { assignOwner: true }
+    );
+    await tabGroup.setTabGroupPrefix('Work');
+    assert.equal(mockGroups.find((g) => g.id === g1).title, 'Work • Docs');
+    assert.equal(mockGroups.find((g) => g.id === g2).title, 'Work • QA');
+    const managed = await tabGroup.findAntigravityGroups();
+    assert.equal(managed.some((g) => g.id === 999), false, 'Personal "Work" group must remain isolated');
+
+    // 3. Policy "temporary" (default): agent can override its own session only; permanent is blocked
+    const tempOk = await tabGroup.configureTabGroupFromAgent({
+      prefix: 'AI',
+      format: 'label_prefix',
+      scope: 'temporary',
+      sessionKey: 'session:alpha',
+    });
+    assert.equal(tempOk.ok, true);
+    assert.equal(tempOk.data.action, 'updated');
+    assert.equal(tempOk.data.scope, 'temporary');
+    assert.equal(tempOk.data.updatedGroups, 1);
+    assert.equal(mockGroups.find((g) => g.id === g1).title, 'Docs (AI)');
+    assert.equal(mockGroups.find((g) => g.id === g2).title, 'Work • QA');
+    assert.equal(await tabGroup.getTabGroupPrefix(), 'Work');
+
+    const permBlocked = await tabGroup.configureTabGroupFromAgent({
+      prefix: 'Perm',
+      scope: 'permanent',
+      sessionKey: 'session:alpha',
+    });
+    assert.equal(permBlocked.ok, false);
+    assert.equal(permBlocked.code, 'AGENT_PREFIX_PERMANENT_DISABLED');
+
+    // 4. Policy "off": blocks even temporary writes, while read-only inspection stays allowed
+    await tabGroup.setAgentTabGroupPrefixPolicy('off');
+    const tempBlocked = await tabGroup.configureTabGroupFromAgent({
+      prefix: 'Nope',
+      scope: 'temporary',
+      sessionKey: 'session:beta',
+    });
+    assert.equal(tempBlocked.ok, false);
+    assert.equal(tempBlocked.code, 'AGENT_PREFIX_DISABLED');
+
+    const readOk = await tabGroup.configureTabGroupFromAgent({
+      sessionKey: 'session:alpha',
+    });
+    assert.equal(readOk.ok, true);
+    assert.equal(readOk.data.action, 'read');
+    assert.equal(readOk.data.prefix, 'AI');
+    assert.equal(readOk.data.defaultPrefix, 'Work');
+    assert.equal(readOk.data.policy, 'off');
+
+    // 5. Policy "permanent": allows updating saved defaults and clears caller's temporary override
+    await tabGroup.setAgentTabGroupPrefixPolicy('permanent');
+    const permOk = await tabGroup.configureTabGroupFromAgent({
+      prefix: '',
+      scope: 'permanent',
+      sessionKey: 'session:alpha',
+    });
+    assert.equal(permOk.ok, true);
+    assert.equal(permOk.data.scope, 'permanent');
+    assert.equal(permOk.data.prefix, '');
+    assert.equal(await tabGroup.getTabGroupPrefix(), '');
+    assert.equal(mockGroups.find((g) => g.id === g1).title, 'Docs');
+    assert.equal(mockGroups.find((g) => g.id === g2).title, 'QA');
+
+    // 6. Temporary prefix set on solo 'default' migrates when upgraded to 'conv:xyz'
+    const preTabTemp = await tabGroup.configureTabGroupFromAgent({
+      prefix: 'Bot',
+      scope: 'temporary',
+      sessionKey: 'default',
+    });
+    assert.equal(preTabTemp.ok, true);
+    const g3 = await tabGroup.ensureAntigravityTabGroup(
+      203,
+      { sessionKey: 'default', label: null, color: 'green', isSoloDefault: true },
+      { assignOwner: true }
+    );
+    assert.equal(mockGroups.find((g) => g.id === g3).title, 'Bot');
+
+    await tabGroup.syncManagedGroupsWithSessions(
+      [
+        {
+          sessionKey: 'conv:xyz',
+          previousSessionKey: 'default',
+          label: 'Solo Task',
+          color: 'green',
+          isSoloDefault: false,
+          tabIds: [203],
+        },
+      ],
+      true
+    );
+    assert.equal(mockGroups.find((g) => g.id === g3).title, 'Bot • Solo Task');
+
+    // Reset temporary override returns group to saved default (empty prefix -> label only)
+    const tempReset = await tabGroup.configureTabGroupFromAgent({
+      reset: true,
+      scope: 'temporary',
+      sessionKey: 'conv:xyz',
+    });
+    assert.equal(tempReset.ok, true);
+    assert.equal(tempReset.data.action, 'reset');
+    assert.equal(mockGroups.find((g) => g.id === g3).title, 'Solo Task');
+
+    // Clean up defaults for subsequent tests
+    await tabGroup.setTabGroupPrefix('Antigravity');
+    await tabGroup.setTabGroupFormat('prefix_dot');
+    await tabGroup.setAgentTabGroupPrefixPolicy('temporary');
+    await tabGroup.unshareAllTabs();
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
+});

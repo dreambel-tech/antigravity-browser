@@ -17,7 +17,8 @@ Control tabs inside the user's real Chromium browser safely through `browser-com
 1. **Tab Group Isolation, Multi-Agent Sessions & Active-Tab Access Requests**:
    - You can only inspect or control tabs inside an Antigravity-managed Chrome Tab Group belonging to your session (or unowned manually shared tabs).
    - Call `browser_status` first if connection state is unknown, then `browser_list_tabs` to see tabs available to your session.
-   - When multiple agents or `/swarm` workers run concurrently, pass an optional short `session` string (e.g., `session: "Research"`) on entry calls (`browser_open_tab`, `browser_request_access`, `browser_list_tabs`, `browser_status`) so your tabs get a dedicated colored Chrome Tab Group, matching in-page overlay badge, and Side Panel handoff. All subsequent calls targeting your returned `tabId` inherit that session automatically.
+   - When multiple agents or `/swarm` workers run concurrently, pass an optional short `session` string (e.g., `session: "Research"`) on entry calls (`browser_open_tab`, `browser_request_access`, `browser_list_tabs`, `browser_status`, `browser_configure_tab_group`) so your tabs get a dedicated colored Chrome Tab Group, matching in-page overlay badge, and Side Panel handoff. All subsequent calls targeting your returned `tabId` inherit that session automatically.
+   - Use `browser_configure_tab_group` to inspect or customize Chrome Tab Group prefixes and placement style (`prefix_dot` / `label_prefix`). Use `scope: "temporary"` (default) to override the prefix only for your current session's tab group(s) without altering the user's saved default, or `scope: "permanent"` (when explicitly requested by the user and enabled under Settings → Tab Groups → **Agent prefix control** → **Temp & perm**) to update the saved default.
    - Call `browser_open_tab` to open a new `http://` or `https://` URL inside your Tab Group in the background (it never steals focus from the user's active tab, and new groups start collapsed by default); pass `keepOpen: true` when the tab should remain open after your task ends.
    - If the user asks you to act on a tab they already have open in Chromium and it is not in `browser_list_tabs` (or a tool returns `TAB_NOT_IN_GROUP`), call `browser_request_access` with a concise `reason` (and optional `session`) to show an explicit **Allow / Deny** prompt in Chromium. Respect a user denial immediately and never attempt workarounds. Never force control over a tab if a tool returns `TAB_OWNED_BY_OTHER_SESSION`.
 2. **Tab Lifecycle & Cleanup**:
@@ -64,6 +65,7 @@ Avoid extra schema-reading turns for common calls (all optional unless marked `*
 - `browser_scroll`: `{ tabId*, direction*, amount, ref | (x, y) }`
 - `browser_wait`: `{ tabId*, text | textGone | selector | urlIncludes, timeoutMs, includeSnapshot, interactiveOnly, maxNodes }`
 - `browser_close_tab`: `{ tabId* }` / `browser_release_tab`: `{ tabId*, ungroup, reason }`
+- `browser_configure_tab_group`: `{ prefix, format, scope, reset, session }`
 - `browser_console_logs`: `{ tabId*, level, limit }` / `browser_network_requests`: `{ tabId*, failedOnly, limit }` / `browser_evaluate`: `{ tabId*, expression* }`
 
 ## Scoped CLI Permissions (`agy` Side Panel / Headless)

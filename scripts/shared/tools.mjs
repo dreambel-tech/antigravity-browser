@@ -1,5 +1,5 @@
 /**
- * MCP tool schemas for browser-community_mcp (19 tools).
+ * MCP tool schemas for browser-community_mcp (20 tools).
  * Zero third-party dependencies.
  */
 
@@ -163,6 +163,41 @@ export const MCP_TOOLS = [
           description:
             'Optional short explanation of why the tab is being left open for the user.',
         },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_configure_tab_group',
+    description:
+      'Inspect or configure the Chrome Tab Group prefix and label style. Use scope: "temporary" (default) to override the prefix for this agent session only without changing the user’s saved default. Use scope: "permanent" to update the user’s saved default prefix/format (requires the user to enable "Temp & perm" under Settings → Tab Groups and explicit user confirmation unless already requested). Omit prefix, format, and reset to inspect current settings and policy.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prefix: {
+          type: 'string',
+          maxLength: 16,
+          description:
+            'Custom Chrome Tab Group prefix (e.g., "Antigravity", "AGY", "QA", "AI"), or "" (empty string) for no prefix.',
+        },
+        format: {
+          type: 'string',
+          enum: ['prefix_dot', 'label_prefix'],
+          description:
+            'Optional placement style for labeled tab groups: "prefix_dot" ("Prefix • Label") or "label_prefix" ("Label (Prefix)").',
+        },
+        scope: {
+          type: 'string',
+          enum: ['temporary', 'permanent'],
+          description:
+            'Apply only to this agent session ("temporary", default) or update the saved extension default ("permanent").',
+        },
+        reset: {
+          type: 'boolean',
+          description:
+            'When true with scope "temporary", clears this session’s temporary override back to the saved default. When true with scope "permanent", resets the saved prefix and format to defaults ("Antigravity", "prefix_dot").',
+        },
+        session: SESSION_PARAM_SCHEMA,
       },
       additionalProperties: false,
     },

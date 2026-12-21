@@ -59,6 +59,12 @@ export function formatCompletedBrowserAction(tool, argsObj = {}, resultData = nu
       return 'Closed tab';
     case 'browser_release_tab':
       return host ? `Left tab open on ${host}` : 'Released tab for user';
+    case 'browser_configure_tab_group':
+      return data.action === 'read'
+        ? 'Checked tab group settings'
+        : data.action === 'reset'
+          ? 'Reset tab group prefix'
+          : 'Updated tab group prefix';
     case 'browser_snapshot':
       return host ? `Read ${host}` : 'Read page structure';
     case 'browser_screenshot':
@@ -122,6 +128,8 @@ export function formatBrowserToolLabel(name, argsObj) {
       return 'Closing tab';
     case 'browser_release_tab':
       return 'Releasing tab';
+    case 'browser_configure_tab_group':
+      return 'Configuring tab group prefix';
     case 'browser_navigate': {
       const host = tryHost(args.url);
       return host ? `Navigating to ${host}` : 'Navigating';

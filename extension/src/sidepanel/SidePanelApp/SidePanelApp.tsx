@@ -11,15 +11,18 @@ import { Icon } from '../../components/Icon';
 import { t } from '../../i18n';
 import {
   type AgentTabGroupColor,
+  type AgentTabGroupPrefixPolicy,
   type ConversationFilterSource,
   type ExtensionActionResponse,
   type ExtensionRuntimeMessage,
   type ExtensionStatus,
   type RegionCaptureAttachment,
+  STORAGE_AGENT_PREFIX_POLICY_KEY,
   STORAGE_CHAT_FONT_SIZE_KEY,
   STORAGE_COLLAPSE_NEW_GROUPS_KEY,
   STORAGE_MUTE_GROUP_TABS_KEY,
   STORAGE_TAB_GROUP_FORMAT_KEY,
+  STORAGE_TAB_GROUP_PREFIX_KEY,
   type SidePanelPortMessage,
   type TabGroupNameFormat,
   type TextSelectionContext,
@@ -127,7 +130,10 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
   const [composerFocusSignal, setComposerFocusSignal] = useState(0);
   const [chatFontSize, setChatFontSize] = useState<number>(DEFAULT_CHAT_FONT_SIZE);
   const [tabGroupFormat, setTabGroupFormat] =
-    useState<TabGroupNameFormat>('antigravity_dot');
+    useState<TabGroupNameFormat>('prefix_dot');
+  const [tabGroupPrefix, setTabGroupPrefix] = useState<string>('Antigravity');
+  const [agentTabGroupPrefixPolicy, setAgentTabGroupPrefixPolicy] =
+    useState<AgentTabGroupPrefixPolicy>('temporary');
   const [muteGroupTabs, setMuteGroupTabs] = useState<boolean>(true);
   const [collapseNewGroups, setCollapseNewGroups] = useState<boolean>(true);
   const [liveSelection, setLiveSelection] = useState<TextSelectionContext | null>(null);
@@ -214,6 +220,12 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
       if (response.status.tabGroupFormat) {
         setTabGroupFormat(response.status.tabGroupFormat);
       }
+      if (typeof response.status.tabGroupPrefix === 'string') {
+        setTabGroupPrefix(response.status.tabGroupPrefix);
+      }
+      if (response.status.agentTabGroupPrefixPolicy) {
+        setAgentTabGroupPrefixPolicy(response.status.agentTabGroupPrefixPolicy);
+      }
       if (typeof response.status.muteGroupTabs === 'boolean') {
         setMuteGroupTabs(response.status.muteGroupTabs);
       }
@@ -235,6 +247,8 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
       .get([
         STORAGE_CHAT_FONT_SIZE_KEY,
         STORAGE_TAB_GROUP_FORMAT_KEY,
+        STORAGE_TAB_GROUP_PREFIX_KEY,
+        STORAGE_AGENT_PREFIX_POLICY_KEY,
         STORAGE_MUTE_GROUP_TABS_KEY,
         STORAGE_COLLAPSE_NEW_GROUPS_KEY,
       ])
@@ -244,11 +258,34 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
         }
         const rawFormat = stored?.[STORAGE_TAB_GROUP_FORMAT_KEY];
         if (
+          rawFormat === 'prefix_dot' ||
+          rawFormat === 'label_prefix' ||
           rawFormat === 'antigravity_dot' ||
           rawFormat === 'agy_dot' ||
           rawFormat === 'label_agy'
         ) {
-          setTabGroupFormat(rawFormat);
+          setTabGroupFormat(
+            rawFormat === 'label_prefix' || rawFormat === 'label_agy'
+              ? 'label_prefix'
+              : 'prefix_dot'
+          );
+        }
+        if (
+          stored &&
+          STORAGE_TAB_GROUP_PREFIX_KEY in stored &&
+          typeof stored[STORAGE_TAB_GROUP_PREFIX_KEY] === 'string'
+        ) {
+          setTabGroupPrefix(stored[STORAGE_TAB_GROUP_PREFIX_KEY]);
+        } else if (rawFormat === 'agy_dot' || rawFormat === 'label_agy') {
+          setTabGroupPrefix('AGY');
+        }
+        const rawPolicy = stored?.[STORAGE_AGENT_PREFIX_POLICY_KEY];
+        if (
+          rawPolicy === 'off' ||
+          rawPolicy === 'temporary' ||
+          rawPolicy === 'permanent'
+        ) {
+          setAgentTabGroupPrefixPolicy(rawPolicy);
         }
         if (
           stored &&
@@ -268,6 +305,54 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
       .catch(() => {
         // Keep defaults when storage is unavailable.
       });
+
+    if (!chrome.storage?.onChanged) {
+      return;
+    }
+    const handleStorageChange = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      areaName: string
+    ) => {
+      if (areaName !== 'local') {
+        return;
+      }
+      if (STORAGE_TAB_GROUP_PREFIX_KEY in changes) {
+        const nextVal = changes[STORAGE_TAB_GROUP_PREFIX_KEY]?.newValue;
+        if (typeof nextVal === 'string') {
+          setTabGroupPrefix(nextVal);
+        }
+      }
+      if (STORAGE_TAB_GROUP_FORMAT_KEY in changes) {
+        const nextVal = changes[STORAGE_TAB_GROUP_FORMAT_KEY]?.newValue;
+        if (
+          nextVal === 'prefix_dot' ||
+          nextVal === 'label_prefix' ||
+          nextVal === 'antigravity_dot' ||
+          nextVal === 'agy_dot' ||
+          nextVal === 'label_agy'
+        ) {
+          setTabGroupFormat(
+            nextVal === 'label_prefix' || nextVal === 'label_agy'
+              ? 'label_prefix'
+              : 'prefix_dot'
+          );
+        }
+      }
+      if (STORAGE_AGENT_PREFIX_POLICY_KEY in changes) {
+        const nextVal = changes[STORAGE_AGENT_PREFIX_POLICY_KEY]?.newValue;
+        if (
+          nextVal === 'off' ||
+          nextVal === 'temporary' ||
+          nextVal === 'permanent'
+        ) {
+          setAgentTabGroupPrefixPolicy(nextVal);
+        }
+      }
+    };
+    chrome.storage.onChanged.addListener(handleStorageChange);
+    return () => {
+      chrome.storage.onChanged.removeListener(handleStorageChange);
+    };
   }, []);
 
   const updateChatFontSize = useCallback((next: number) => {
@@ -290,6 +375,34 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
       setStatus(response.status);
     }
   }, []);
+
+  const updateTabGroupPrefix = useCallback(async (nextPrefix: string) => {
+    setTabGroupPrefix(nextPrefix);
+    const response = await sendExtensionMessage({
+      type: 'SET_TAB_GROUP_PREFIX',
+      prefix: nextPrefix,
+    });
+    if (response.ok && response.status) {
+      setStatus(response.status);
+      if (typeof response.status.tabGroupPrefix === 'string') {
+        setTabGroupPrefix(response.status.tabGroupPrefix);
+      }
+    }
+  }, []);
+
+  const updateAgentTabGroupPrefixPolicy = useCallback(
+    async (nextPolicy: AgentTabGroupPrefixPolicy) => {
+      setAgentTabGroupPrefixPolicy(nextPolicy);
+      const response = await sendExtensionMessage({
+        type: 'SET_AGENT_PREFIX_POLICY',
+        policy: nextPolicy,
+      });
+      if (response.ok && response.status) {
+        setStatus(response.status);
+      }
+    },
+    []
+  );
 
   const updateMuteGroupTabs = useCallback(async (nextEnabled: boolean) => {
     setMuteGroupTabs(nextEnabled);
@@ -1379,6 +1492,8 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
           maxFontSize={MAX_CHAT_FONT_SIZE}
           defaultFontSize={DEFAULT_CHAT_FONT_SIZE}
           tabGroupFormat={tabGroupFormat}
+          tabGroupPrefix={tabGroupPrefix}
+          agentTabGroupPrefixPolicy={agentTabGroupPrefixPolicy}
           muteGroupTabs={muteGroupTabs}
           collapseNewGroups={collapseNewGroups}
           isConnected={isConnected}
@@ -1386,6 +1501,10 @@ export function SidePanelApp({ initialStatus }: SidePanelAppProps) {
           isBusy={isBusy}
           onChangeFontSize={updateChatFontSize}
           onChangeTabGroupFormat={(next) => void updateTabGroupFormat(next)}
+          onChangeTabGroupPrefix={(next) => void updateTabGroupPrefix(next)}
+          onChangeAgentTabGroupPrefixPolicy={(next) =>
+            void updateAgentTabGroupPrefixPolicy(next)
+          }
           onChangeMuteGroupTabs={(next) => void updateMuteGroupTabs(next)}
           onChangeCollapseNewGroups={(next) => void updateCollapseNewGroups(next)}
           onRestartBridge={() => void handleRestartBridge()}

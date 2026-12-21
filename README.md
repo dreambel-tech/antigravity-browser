@@ -8,7 +8,7 @@ Connect [Google Antigravity](https://antigravity.google) safely to your everyday
 
 ## Key Capabilities
 
-- **Multi-Agent Chrome Use & Isolated Colored Tab Groups**: Run multiple Antigravity conversations, subagents, or `/swarm` workers concurrently in Chromium. Solo sessions use the classic blue `Antigravity` Tab Group; parallel or named sessions (`session` parameter or automatic `PreToolUse` caller attribution) each receive their own color-coded Chrome Tab Group (8-color palette, customizable naming format in the Side Panel `...` menu) with matching in-page overlay accents and strict per-session ownership (`TAB_OWNED_BY_OTHER_SESSION`). Unshared tabs fail closed with `TAB_NOT_IN_GROUP`, and `browser_request_access` prompts you in Chromium with an explicit **Allow / Deny** flow before sharing an active tab.
+- **Multi-Agent Chrome Use & Isolated Colored Tab Groups**: Run multiple Antigravity conversations, subagents, or `/swarm` workers concurrently in Chromium. Solo sessions use the classic blue Tab Group; parallel or named sessions (`session` parameter or automatic `PreToolUse` caller attribution) each receive their own color-coded Chrome Tab Group (8-color palette) with matching in-page overlay accents and strict per-session ownership (`TAB_OWNED_BY_OTHER_SESSION`). Customize the Tab Group prefix (`Antigravity`, `AGY`, `None`, or custom text) and label style (`Prefix • Label` / `Label (Prefix)`) in Side Panel **Settings → Tab Groups**, and choose whether agents can configure prefixes via `browser_configure_tab_group` (**Off**, **Temporary** per-session only, or **Temp & perm**). Unshared tabs fail closed with `TAB_NOT_IN_GROUP`, and `browser_request_access` prompts you in Chromium with an explicit **Allow / Deny** flow before sharing an active tab.
 - **Multi-Window Confirmation (`confirm.html`)**: When multiple Chrome windows are open without an unambiguous `Antigravity` group, `browser_open_tab` and `browser_request_access` open lightweight confirmation tabs so you choose the exact target window—automatically opening the Side Panel there and closing remaining confirmation tabs.
 - **In-Page Visual Indicator, Smooth Scroll & Targeted Takeover**: Controlled tabs render a closed Shadow DOM overlay with a session-colored viewport border, live cursor/action feedback, smooth progressive `browser_scroll` with ease-in-out inertia and `[eN]` `ref` container targeting (for modals, side panels, feeds, and tables without guessing `(x, y)`), and instant targeted **Stop `<agent>`** / **Stop all** takeover controls (in-page, Extension Popup, live Side Panel capsule, and per-group **Tab groups** popover rows) that detach `chrome.debugger`, cancel in-flight MCP calls (`USER_TAKEOVER`), and abort any active Side Panel `agy` turn.
 - **Live Streaming Side Panel Chat (`agy` stream-json)**:
@@ -98,9 +98,9 @@ Never pass `--dangerously-skip-permissions`. To allow headless `agy` Side Panel 
 
 ## Included MCP Tools (`browser-community_mcp`)
 
-| Category | Tools (19) |
+| Category | Tools (20) |
 | --- | --- |
-| **Connection & Tabs** | `browser_status`, `browser_list_tabs`, `browser_request_access`, `browser_open_tab`, `browser_close_tab`, `browser_release_tab`, `browser_navigate` |
+| **Connection & Tabs** | `browser_status`, `browser_list_tabs`, `browser_request_access`, `browser_open_tab`, `browser_close_tab`, `browser_release_tab`, `browser_configure_tab_group`, `browser_navigate` |
 | **Inspection** | `browser_snapshot` (noise-filtered AXTree + `[eN]` refs + `(scrollable)` markers), `browser_screenshot`, `browser_console_logs`, `browser_network_requests`, `browser_evaluate` |
 | **Interaction** | `browser_click` (`ref` or `x, y`), `browser_hover`, `browser_type`, `browser_press_key`, `browser_select`, `browser_scroll` (viewport or `ref` container), `browser_wait` |
 

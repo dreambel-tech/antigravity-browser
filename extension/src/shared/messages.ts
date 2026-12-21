@@ -2,10 +2,19 @@ export const STORAGE_TOKEN_KEY = 'antigravityExtensionToken';
 export const STORAGE_MODEL_KEY = 'antigravitySelectedModel';
 export const STORAGE_CHAT_FONT_SIZE_KEY = 'antigravityChatFontSize';
 export const STORAGE_TAB_GROUP_FORMAT_KEY = 'antigravityTabGroupFormat';
+export const STORAGE_TAB_GROUP_PREFIX_KEY = 'antigravityTabGroupPrefix';
+export const STORAGE_AGENT_PREFIX_POLICY_KEY = 'antigravityAgentTabGroupPrefixPolicy';
 export const STORAGE_MUTE_GROUP_TABS_KEY = 'antigravityMuteGroupTabs';
 export const STORAGE_COLLAPSE_NEW_GROUPS_KEY = 'antigravityCollapseNewGroups';
 
-export type TabGroupNameFormat = 'antigravity_dot' | 'agy_dot' | 'label_agy';
+export type TabGroupNameFormat =
+  | 'prefix_dot'
+  | 'label_prefix'
+  | 'antigravity_dot'
+  | 'agy_dot'
+  | 'label_agy';
+
+export type AgentTabGroupPrefixPolicy = 'off' | 'temporary' | 'permanent';
 
 export type AgentTabGroupColor =
   | 'blue'
@@ -109,6 +118,8 @@ export interface ExtensionStatus {
   pendingAccessRequest: PendingAccessRequest | null;
   pendingAccessRequests?: PendingAccessRequest[];
   tabGroupFormat?: TabGroupNameFormat;
+  tabGroupPrefix?: string;
+  agentTabGroupPrefixPolicy?: AgentTabGroupPrefixPolicy;
   muteGroupTabs?: boolean;
   collapseNewGroups?: boolean;
 }
@@ -230,6 +241,8 @@ export type ExtensionRuntimeMessage =
   | { type: 'OPEN_SIDE_PANEL' }
   | { type: 'EMERGENCY_STOP'; sessionKey?: string }
   | { type: 'SET_TAB_GROUP_FORMAT'; format: TabGroupNameFormat }
+  | { type: 'SET_TAB_GROUP_PREFIX'; prefix: string }
+  | { type: 'SET_AGENT_PREFIX_POLICY'; policy: AgentTabGroupPrefixPolicy }
   | { type: 'SET_MUTE_GROUP_TABS'; enabled: boolean }
   | { type: 'SET_COLLAPSE_NEW_GROUPS'; enabled: boolean }
   | { type: 'PAIR_WITH_CODE'; code: string }

@@ -41,22 +41,28 @@ import {
   clearTabOwner,
   ensureAntigravityTabGroup,
   findAntigravityGroups,
+  getAgentTabGroupPrefixPolicy,
   getAntigravitySharedTabs,
   getCollapseNewGroups,
   getManagedGroupMeta,
   getMuteGroupTabs,
   getSessionTabIds,
   getTabGroupFormat,
+  getTabGroupPrefix,
   getTabOwner,
   isManagedTabGroupTitle,
   isTabInAntigravityGroup,
+  normalizeAgentTabGroupPrefixPolicy,
   normalizeCollapseNewGroups,
   normalizeMuteGroupTabs,
   normalizeTabGroupFormat,
+  normalizeTabGroupPrefix,
   restoreTabMuteIfExtensionMuted,
+  setAgentTabGroupPrefixPolicy,
   setCollapseNewGroups,
   setMuteGroupTabs,
   setTabGroupFormat,
+  setTabGroupPrefix,
   syncManagedGroupColor,
   unshareAllTabs,
   unshareTab,
@@ -1035,7 +1041,14 @@ function isRuntimeMessage(value: unknown): value is ExtensionRuntimeMessage {
   if (typeof value !== 'object' || value === null) {
     return false;
   }
-  const candidate = value as { type?: unknown; code?: unknown; tabId?: unknown; format?: unknown };
+  const candidate = value as {
+    type?: unknown;
+    code?: unknown;
+    tabId?: unknown;
+    format?: unknown;
+    prefix?: unknown;
+    policy?: unknown;
+  };
   switch (candidate.type) {
     case 'GET_STATUS':
     case 'SHARE_ACTIVE_TAB':
@@ -1058,6 +1071,10 @@ function isRuntimeMessage(value: unknown): value is ExtensionRuntimeMessage {
       return true;
     case 'SET_TAB_GROUP_FORMAT':
       return typeof candidate.format === 'string';
+    case 'SET_TAB_GROUP_PREFIX':
+      return typeof candidate.prefix === 'string';
+    case 'SET_AGENT_PREFIX_POLICY':
+      return typeof candidate.policy === 'string';
     case 'SET_MUTE_GROUP_TABS':
       return typeof (candidate as { enabled?: unknown }).enabled === 'boolean';
     case 'SET_COLLAPSE_NEW_GROUPS':
@@ -1114,12 +1131,16 @@ export async function getExtensionStatus(): Promise<ExtensionStatus> {
     { groups, tabs: sharedTabsRaw },
     activeTab,
     tabGroupFormat,
+    tabGroupPrefix,
+    agentTabGroupPrefixPolicy,
     muteGroupTabs,
     collapseNewGroups,
   ] = await Promise.all([
     getAntigravitySharedTabs(),
     queryActiveTab(),
     getTabGroupFormat(),
+    getTabGroupPrefix(),
+    getAgentTabGroupPrefixPolicy(),
     getMuteGroupTabs(),
     getCollapseNewGroups(),
   ]);
@@ -1127,6 +1148,16 @@ export async function getExtensionStatus(): Promise<ExtensionStatus> {
   const groupsById = new Map(groups.map((group) => [group.id, group]));
   const extractGroupLabelFromTitle = (title?: string): string | null => {
     if (!title) return null;
+    if (tabGroupPrefix) {
+      const dotPrefix = `${tabGroupPrefix} • `;
+      if (title.startsWith(dotPrefix)) {
+        return title.slice(dotPrefix.length).trim() || null;
+      }
+      const parenSuffix = ` (${tabGroupPrefix})`;
+      if (title.endsWith(parenSuffix)) {
+        return title.slice(0, -parenSuffix.length).trim() || null;
+      }
+    }
     if (title.startsWith('Antigravity • ')) {
       return title.slice('Antigravity • '.length).trim() || null;
     }
@@ -1220,6 +1251,8 @@ export async function getExtensionStatus(): Promise<ExtensionStatus> {
     pendingAccessRequest: pendingAccessRequests[0] ?? null,
     pendingAccessRequests,
     tabGroupFormat,
+    tabGroupPrefix,
+    agentTabGroupPrefixPolicy,
     muteGroupTabs,
     collapseNewGroups,
   };
@@ -1543,6 +1576,14 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
         return { ok: true, status: await handleEmergencyStop(rawMessage.sessionKey) };
       case 'SET_TAB_GROUP_FORMAT':
         await setTabGroupFormat(normalizeTabGroupFormat(rawMessage.format));
+        return { ok: true, status: await getExtensionStatus() };
+      case 'SET_TAB_GROUP_PREFIX':
+        await setTabGroupPrefix(normalizeTabGroupPrefix(rawMessage.prefix));
+        return { ok: true, status: await getExtensionStatus() };
+      case 'SET_AGENT_PREFIX_POLICY':
+        await setAgentTabGroupPrefixPolicy(
+          normalizeAgentTabGroupPrefixPolicy(rawMessage.policy)
+        );
         return { ok: true, status: await getExtensionStatus() };
       case 'SET_MUTE_GROUP_TABS':
         await setMuteGroupTabs(normalizeMuteGroupTabs(rawMessage.enabled));

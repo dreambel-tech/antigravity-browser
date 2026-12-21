@@ -1,8 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Icon } from '../../components/Icon';
 import { t } from '../../i18n';
-import type { TabGroupNameFormat } from '../../shared/messages';
+import type {
+  AgentTabGroupPrefixPolicy,
+  TabGroupNameFormat,
+} from '../../shared/messages';
 import './SettingsView.scss';
+
+const MAX_PREFIX_CHARS = 16;
 
 export interface SettingsViewProps {
   version: string;
@@ -11,6 +16,8 @@ export interface SettingsViewProps {
   maxFontSize: number;
   defaultFontSize: number;
   tabGroupFormat: TabGroupNameFormat;
+  tabGroupPrefix: string;
+  agentTabGroupPrefixPolicy: AgentTabGroupPrefixPolicy;
   muteGroupTabs: boolean;
   collapseNewGroups: boolean;
   isConnected: boolean;
@@ -18,6 +25,8 @@ export interface SettingsViewProps {
   isBusy: boolean;
   onChangeFontSize: (next: number) => void;
   onChangeTabGroupFormat: (next: TabGroupNameFormat) => void;
+  onChangeTabGroupPrefix: (next: string) => void;
+  onChangeAgentTabGroupPrefixPolicy: (next: AgentTabGroupPrefixPolicy) => void;
   onChangeMuteGroupTabs: (next: boolean) => void;
   onChangeCollapseNewGroups: (next: boolean) => void;
   onRestartBridge: () => void;
@@ -25,15 +34,37 @@ export interface SettingsViewProps {
   onClose: () => void;
 }
 
-function formatPreviewGroupLabel(format: TabGroupNameFormat): string {
+function normalizeDraftPrefix(raw: string): string {
+  const clean = raw
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clean.length <= MAX_PREFIX_CHARS
+    ? clean
+    : clean.slice(0, MAX_PREFIX_CHARS).trimEnd();
+}
+
+function normalizeDisplayFormat(
+  format: TabGroupNameFormat
+): 'prefix_dot' | 'label_prefix' {
+  return format === 'label_prefix' || format === 'label_agy'
+    ? 'label_prefix'
+    : 'prefix_dot';
+}
+
+function formatPreviewGroupLabel(
+  format: TabGroupNameFormat,
+  rawPrefix: string
+): string {
   const sample = t('settings.tabGroupPreviewSample');
-  if (format === 'agy_dot') {
-    return `AGY • ${sample}`;
+  const prefix = normalizeDraftPrefix(rawPrefix);
+  if (!prefix) {
+    return sample;
   }
-  if (format === 'label_agy') {
-    return `${sample} (AGY)`;
+  if (normalizeDisplayFormat(format) === 'label_prefix') {
+    return `${sample} (${prefix})`;
   }
-  return `Antigravity • ${sample}`;
+  return `${prefix} • ${sample}`;
 }
 
 export function SettingsView({
@@ -43,6 +74,8 @@ export function SettingsView({
   maxFontSize,
   defaultFontSize,
   tabGroupFormat,
+  tabGroupPrefix,
+  agentTabGroupPrefixPolicy,
   muteGroupTabs,
   collapseNewGroups,
   isConnected,
@@ -50,6 +83,8 @@ export function SettingsView({
   isBusy,
   onChangeFontSize,
   onChangeTabGroupFormat,
+  onChangeTabGroupPrefix,
+  onChangeAgentTabGroupPrefixPolicy,
   onChangeMuteGroupTabs,
   onChangeCollapseNewGroups,
   onRestartBridge,
@@ -57,6 +92,54 @@ export function SettingsView({
   onClose,
 }: SettingsViewProps) {
   const [confirmUnpair, setConfirmUnpair] = useState(false);
+  const [prefixDraft, setPrefixDraft] = useState(tabGroupPrefix);
+  const prefixTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastCommittedPrefixRef = useRef(tabGroupPrefix);
+
+  useEffect(() => {
+    lastCommittedPrefixRef.current = tabGroupPrefix;
+    setPrefixDraft(tabGroupPrefix);
+  }, [tabGroupPrefix]);
+
+  useEffect(() => {
+    return () => {
+      if (prefixTimerRef.current !== null) {
+        clearTimeout(prefixTimerRef.current);
+      }
+    };
+  }, []);
+
+  const commitPrefix = (raw: string) => {
+    if (prefixTimerRef.current !== null) {
+      clearTimeout(prefixTimerRef.current);
+      prefixTimerRef.current = null;
+    }
+    const normalized = normalizeDraftPrefix(raw);
+    if (normalized !== lastCommittedPrefixRef.current) {
+      lastCommittedPrefixRef.current = normalized;
+      onChangeTabGroupPrefix(normalized);
+    }
+  };
+
+  const handlePrefixInputChange = (nextRaw: string) => {
+    setPrefixDraft(nextRaw);
+    if (prefixTimerRef.current !== null) {
+      clearTimeout(prefixTimerRef.current);
+    }
+    prefixTimerRef.current = setTimeout(() => {
+      prefixTimerRef.current = null;
+      const normalized = normalizeDraftPrefix(nextRaw);
+      if (normalized !== lastCommittedPrefixRef.current) {
+        lastCommittedPrefixRef.current = normalized;
+        onChangeTabGroupPrefix(normalized);
+      }
+    }, 220);
+  };
+
+  const handleSelectPresetPrefix = (presetValue: string) => {
+    setPrefixDraft(presetValue);
+    commitPrefix(presetValue);
+  };
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -75,11 +158,38 @@ export function SettingsView({
     };
   }, [confirmUnpair, onClose]);
 
-  const formatOptions: ReadonlyArray<{ id: TabGroupNameFormat; label: string }> = [
-    { id: 'antigravity_dot', label: t('settings.tabGroupFormatAntigravityDot') },
-    { id: 'agy_dot', label: t('settings.tabGroupFormatAgyDot') },
-    { id: 'label_agy', label: t('settings.tabGroupFormatLabelAgy') },
+  const normalizedDraft = normalizeDraftPrefix(prefixDraft);
+  const activeFormat = normalizeDisplayFormat(tabGroupFormat);
+
+  const prefixPresets: ReadonlyArray<{ value: string; label: string }> = [
+    { value: 'Antigravity', label: t('settings.tabGroupPrefixPresetAntigravity') },
+    { value: 'AGY', label: t('settings.tabGroupPrefixPresetAgy') },
+    { value: '', label: t('settings.tabGroupPrefixPresetNone') },
   ];
+
+  const formatOptions: ReadonlyArray<{
+    id: 'prefix_dot' | 'label_prefix';
+    label: string;
+  }> = [
+    { id: 'prefix_dot', label: t('settings.tabGroupFormatPrefixDot') },
+    { id: 'label_prefix', label: t('settings.tabGroupFormatLabelPrefix') },
+  ];
+
+  const agentPolicyOptions: ReadonlyArray<{
+    id: AgentTabGroupPrefixPolicy;
+    label: string;
+  }> = [
+    { id: 'off', label: t('settings.agentPrefixPolicyOff') },
+    { id: 'temporary', label: t('settings.agentPrefixPolicyTemporary') },
+    { id: 'permanent', label: t('settings.agentPrefixPolicyPermanent') },
+  ];
+
+  const agentPolicyHelper =
+    agentTabGroupPrefixPolicy === 'off'
+      ? t('settings.agentPrefixPolicyHelperOff')
+      : agentTabGroupPrefixPolicy === 'permanent'
+        ? t('settings.agentPrefixPolicyHelperPermanent')
+        : t('settings.agentPrefixPolicyHelperTemporary');
 
   return (
     <section className="settings-view" aria-label={t('settings.title')}>
@@ -169,6 +279,66 @@ export function SettingsView({
               <div
                 className="settings-view__segmented"
                 role="group"
+                aria-label={t('settings.tabGroupPrefixPresetsAria')}
+              >
+                {prefixPresets.map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    className={`settings-view__segment${
+                      normalizedDraft === preset.value
+                        ? ' settings-view__segment--active'
+                        : ''
+                    }`}
+                    aria-pressed={normalizedDraft === preset.value}
+                    onClick={() => handleSelectPresetPrefix(preset.value)}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="settings-view__input-row">
+                <input
+                  type="text"
+                  className="settings-view__input"
+                  value={prefixDraft}
+                  maxLength={MAX_PREFIX_CHARS}
+                  placeholder={t('settings.tabGroupPrefixPlaceholder')}
+                  aria-label={t('settings.tabGroupPrefixInputAria')}
+                  onChange={(event) => handlePrefixInputChange(event.target.value)}
+                  onBlur={() => {
+                    const normalized = normalizeDraftPrefix(prefixDraft);
+                    setPrefixDraft(normalized);
+                    commitPrefix(normalized);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      const normalized = normalizeDraftPrefix(prefixDraft);
+                      setPrefixDraft(normalized);
+                      commitPrefix(normalized);
+                      event.currentTarget.blur();
+                    }
+                  }}
+                />
+                {prefixDraft.length > 0 ? (
+                  <button
+                    type="button"
+                    className="settings-view__input-clear"
+                    aria-label={t('settings.tabGroupPrefixClearAria')}
+                    title={t('settings.tabGroupPrefixClearAria')}
+                    onClick={() => handleSelectPresetPrefix('')}
+                  >
+                    <Icon name="close" size={14} />
+                  </button>
+                ) : null}
+              </div>
+
+              <div
+                className={`settings-view__segmented settings-view__segmented--two${
+                  !normalizedDraft ? ' settings-view__segmented--disabled' : ''
+                }`}
+                role="group"
                 aria-label={t('settings.tabGroupFormatAria')}
               >
                 {formatOptions.map((opt) => (
@@ -176,11 +346,10 @@ export function SettingsView({
                     key={opt.id}
                     type="button"
                     className={`settings-view__segment${
-                      tabGroupFormat === opt.id
-                        ? ' settings-view__segment--active'
-                        : ''
+                      activeFormat === opt.id ? ' settings-view__segment--active' : ''
                     }`}
-                    aria-pressed={tabGroupFormat === opt.id}
+                    aria-pressed={activeFormat === opt.id}
+                    disabled={!normalizedDraft}
                     onClick={() => onChangeTabGroupFormat(opt.id)}
                   >
                     {opt.label}
@@ -193,12 +362,47 @@ export function SettingsView({
                   {t('settings.tabGroupPreviewLabel')}
                 </span>
                 <span className="settings-view__preview-group">
-                  {formatPreviewGroupLabel(tabGroupFormat)}
+                  {formatPreviewGroupLabel(activeFormat, prefixDraft)}
                 </span>
                 <span className="settings-view__preview-tab">
                   <span>{t('settings.tabGroupPreviewTab')}</span>
                   {muteGroupTabs ? <Icon name="volume_off" size={13} /> : null}
                 </span>
+              </div>
+            </div>
+
+            <div className="settings-view__divider" />
+
+            <div className="settings-view__block">
+              <div className="settings-view__row-copy">
+                <span className="settings-view__row-title">
+                  {t('settings.agentPrefixPolicy')}
+                </span>
+                <span className="settings-view__row-helper">
+                  {agentPolicyHelper}
+                </span>
+              </div>
+
+              <div
+                className="settings-view__segmented"
+                role="group"
+                aria-label={t('settings.agentPrefixPolicyAria')}
+              >
+                {agentPolicyOptions.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`settings-view__segment${
+                      agentTabGroupPrefixPolicy === opt.id
+                        ? ' settings-view__segment--active'
+                        : ''
+                    }`}
+                    aria-pressed={agentTabGroupPrefixPolicy === opt.id}
+                    onClick={() => onChangeAgentTabGroupPrefixPolicy(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
             </div>
 
